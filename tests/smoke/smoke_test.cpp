@@ -1,0 +1,131 @@
+// Smoke tests for the sourcequery binary: run a few basic invocations of the real
+// program and check its exit status and output. Each invocation is its own process,
+// so a crash fails only that test.
+#include <gtest/gtest.h>
+
+#include <sys/wait.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <string>
+
+#ifndef SOURCEQUERY_BIN
+#error "SOURCEQUERY_BIN must be the path of the sourcequery binary (the makefile sets it)"
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+struct RunResult {
+  // -1 when the program did not exit normally, e.g. it was killed by a signal.
+  int exit_status;
+  // stdout and stderr combined.
+  std::string output;
+};
+
+std::string shell_quote(const std::string &arg) {
+  std::string quoted = "'";
+  for (char c : arg)
+    quoted += (c == '\'') ? std::string("'\\''") : std::string(1, c);
+  return quoted + "'";
+}
+
+RunResult run(std::initializer_list<std::string> args) {
+  std::string command = shell_quote(SOURCEQUERY_BIN);
+  for (const auto &arg : args)
+    command += " " + shell_quote(arg);
+  command += " 2>&1";
+
+  RunResult result{-1, ""};
+  FILE *pipe = popen(command.c_str(), "r");
+  if (pipe == nullptr)
+    return result;
+  char buffer[4096];
+  size_t n;
+  while ((n = std::fread(buffer, 1, sizeof buffer, pipe)) > 0)
+    result.output.append(buffer, n);
+  const int status = pclose(pipe);
+  if (status != -1 && WIFEXITED(status))
+    result.exit_status = WEXITSTATUS(status);
+  return result;
+}
+
+bool starts_with(const std::string &s, const std::string &prefix) {
+  return s.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool ends_with(const std::string &s, const std::string &suffix) {
+  return s.size() >= suffix.size() &&
+         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+class SmokeTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    const auto *info = ::testing::UnitTest::GetInstance()->current_test_info();
+    root_ = fs::temp_directory_path() / "sourcequery-tests" / info->test_suite_name() /
+            info->name();
+    src_ = root_ / "src";
+    out_ = root_ / "out.scf";
+    fs::remove_all(root_);
+    fs::create_directories(src_ / "sub");
+    std::ofstream(src_ / "main.cpp") << "int main() { return 0; }\n";
+    std::ofstream(src_ / "sub" / "helper.cpp") << "void helper() {}\n";
+  }
+
+  void TearDown() override { fs::remove_all(root_); }
+
+  fs::path root_;
+  fs::path src_;
+  fs::path out_;
+};
+
+TEST_F(SmokeTest, NoArgumentsStartsTheServerOnTheDefaults) {
+  const RunResult r = run({});
+  EXPECT_EQ(r.exit_status, 0) << r.output;
+  EXPECT_EQ(r.output, "Starting server at host: 127.0.0.1 at port: 8000\n");
+}
+
+TEST_F(SmokeTest, HostAndPortAreHonoured) {
+  const RunResult r = run({"--host", "0.0.0.0", "--port", "9000"});
+  EXPECT_EQ(r.exit_status, 0) << r.output;
+  EXPECT_EQ(r.output, "Starting server at host: 0.0.0.0 at port: 9000\n");
+}
+
+TEST_F(SmokeTest, ScfModeRunsWithEveryOptionSet) {
+  const RunResult r = run({"-d", src_.string(), "-o", out_.string(), "-r", "2"});
+  EXPECT_EQ(r.exit_status, 0) << r.output;
+  EXPECT_EQ(r.output, "Reading dir: " + src_.string() + " and outputting to: " +
+                          out_.string() + " with recursion depth: 2\n");
+}
+
+TEST_F(SmokeTest, ScfModeRunsWithOnlyAnInputDir) {
+  const RunResult r = run({"-d", src_.string()});
+  EXPECT_EQ(r.exit_status, 0) << r.output;
+  EXPECT_TRUE(starts_with(r.output, "Reading dir: " + src_.string() + " and outputting to: "))
+      << r.output;
+  EXPECT_TRUE(ends_with(r.output, " with recursion depth: 0\n")) << r.output;
+}
+
+TEST_F(SmokeTest, UnknownArgumentIsRejected) {
+  const RunResult r = run({"--bogus"});
+  EXPECT_EQ(r.exit_status, 1) << r.output;
+  EXPECT_EQ(r.output, "Error: Unknown argument:--bogus\n");
+}
+
+TEST_F(SmokeTest, FlagWithoutAValueIsRejected) {
+  const RunResult r = run({"--port"});
+  EXPECT_EQ(r.exit_status, 1) << r.output;
+  EXPECT_TRUE(starts_with(r.output, "Error: ")) << r.output;
+}
+
+TEST_F(SmokeTest, ServerAndScfOptionsTogetherAreRejected) {
+  const RunResult r = run({"-d", src_.string(), "--port", "9000"});
+  EXPECT_EQ(r.exit_status, 1) << r.output;
+  EXPECT_EQ(r.output, "Error: Cannot use host and port arguments in ScfMode\n");
+}
+
+} // namespace

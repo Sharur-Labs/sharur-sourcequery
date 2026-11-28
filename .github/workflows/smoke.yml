@@ -1,0 +1,23 @@
+name: Smoke tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Smoke tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the binary and the smoke tests
+        run: make -j"$(nproc)" smoke
+
+      - name: Run smoke_test
+        run: build/tests/smoke/smoke_test

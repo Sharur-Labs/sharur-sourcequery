@@ -1,0 +1,49 @@
+# Lint rules for this project. utils/run_lint.sh and the Lint workflow
+# (.github/workflows/lint.yml) both run clang-tidy with this file.
+#
+# Enables the check groups most C++ projects use, then turns off the checks that
+# are commonly disabled because they are noisy or only about style:
+#   bugprone-easily-swappable-parameters            any two adjacent parameters of the same type
+#   cppcoreguidelines-avoid-magic-numbers,
+#   readability-magic-numbers                       ordinary constants such as the default port
+#   cppcoreguidelines-pro-bounds-pointer-arithmetic argv[i], which argument parsing can't avoid
+#   misc-include-cleaner                            strict include-what-you-use; varies by version
+#   misc-no-recursion                               recursion such as walk_dir's is intended
+#   modernize-use-trailing-return-type              style only
+#   readability-braces-around-statements            style only; one-line ifs omit braces here
+#   readability-identifier-length                   short names such as i and e
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  clang-analyzer-*,
+  clang-diagnostic-*,
+  concurrency-*,
+  cppcoreguidelines-*,
+  misc-*,
+  modernize-*,
+  performance-*,
+  portability-*,
+  readability-*,
+  -bugprone-easily-swappable-parameters,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -misc-include-cleaner,
+  -misc-no-recursion,
+  -modernize-use-trailing-return-type,
+  -readability-braces-around-statements,
+  -readability-identifier-length,
+  -readability-magic-numbers
+
+CheckOptions:  
+  readability-function-cognitive-complexity.Threshold: 50
+
+# Every finding fails the lint.
+WarningsAsErrors: '*'
+
+# Check the project's own headers too, not only the .cpp files.
+HeaderFilterRegex: '.*'
+
+# Compiler flags for parsing; -Wall -Wextra warnings are reported as
+# clang-diagnostic-* findings.
+ExtraArgs: ['-std=c++17', '-Wall', '-Wextra']

@@ -1,0 +1,30 @@
+name: Unit tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the unit tests
+        id: build
+        run: make -j"$(nproc)" unit
+
+      # Each suite runs even if the other one fails, as long as the build succeeded.
+      - name: Run args_test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: build/tests/unit/args_test
+
+      - name: Run utils_test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: build/tests/unit/utils_test
