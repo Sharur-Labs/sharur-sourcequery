@@ -325,7 +325,8 @@ ReturnValue return_value(TSNode node, TSNode value, const ScriptSyntax &syntax) 
           offset,
           syntax.identifiers(value, node),
           result_call(value, syntax),
-          lifecycle_syntax::branches(present(value) ? value : node)};
+          lifecycle_syntax::branches(present(value) ? value : node),
+          ts_node_end_byte(present(value) ? value : node)};
 }
 
 void append_returns(Function &function, TSNode node, TSNode value, const ScriptSyntax &syntax) {

@@ -225,4 +225,137 @@ TEST(NativeLifecycle, StopsRepeatedRecursiveBindings) {
   EXPECT_TRUE(std::any_of(result.visits.begin(), result.visits.end(),
                           [](const auto &visit) { return visit.status == "call_cycle"; }));
 }
+
+TEST(NativeLifecycle, NestedResultsBindOnlyAtTheExactEntireArgumentSite) {
+  const auto source = sq::parse_file("labels.js", R"(function label(text) { return text; }
+function display(title) { return title; }
+function page(name, other) {
+  display(label(name));
+  display(label(other));
+  display(label(name) + "!");
+}
+)",
+                                     "javascript");
+  ASSERT_FALSE(source.has_errors);
+  const sq::LifecycleIndex index({source});
+  const auto name = formal(source, 2, 0);
+  EXPECT_TRUE(index.walk(name, argument(source, 2, 0, "label(name)")).reached);
+  EXPECT_FALSE(index.walk(name, argument(source, 2, 2, "label(other)")).reached);
+  EXPECT_FALSE(index.walk(name, argument(source, 2, 4, "label(name) + \"!\"")).reached);
+  EXPECT_TRUE(index.walk(name, formal(source, 1, 0)).reached);
+}
+
+TEST(NativeLifecycle, AConstantNestedResultDoesNotForwardItsInput) {
+  const auto source = sq::parse_file("labels.js", R"(function label(text) { return "fixed"; }
+function display(title) { return title; }
+function page(name) { display(label(name)); }
+)",
+                                     "javascript");
+  ASSERT_FALSE(source.has_errors);
+  const sq::LifecycleIndex index({source});
+  EXPECT_FALSE(index.walk(formal(source, 2, 0), formal(source, 1, 0)).reached);
+}
+
+TEST(NativeLifecycle, StopsAfterUnconditionalAndExhaustiveSiblingReturns) {
+  const auto source = sq::parse_file("labels.js", R"(function display(title) { return title; }
+function bare(name) { return; display(name); }
+function exhausted(name, flag) {
+  if (flag) { return; } else { return; }
+  display(name);
+}
+
+function one(name, flag) {
+  if (flag) {
+    return;
+  }
+  display(name);
+}
+)",
+                                     "javascript");
+  ASSERT_FALSE(source.has_errors);
+  const sq::LifecycleIndex index({source});
+  EXPECT_EQ(index.walk(formal(source, 1, 0), {}).visits.size(), 1U);
+  EXPECT_EQ(index.walk(formal(source, 2, 0), {}).visits.size(), 1U);
+  EXPECT_FALSE(index.walk(formal(source, 2, 0), argument(source, 2, 0, "name")).reached);
+  EXPECT_TRUE(index.walk(formal(source, 3, 0), formal(source, 0, 0)).reached);
+
+  const auto receivers = index.walk(formal(source, 0, 0), {});
+  EXPECT_TRUE(std::any_of(receivers.visits.begin(), receivers.visits.end(), [](const auto &visit) {
+    return visit.point.kind == "call_result" && visit.point.function == "one";
+  }));
+  EXPECT_FALSE(std::any_of(receivers.visits.begin(), receivers.visits.end(), [](const auto &visit) {
+    return visit.point.function == "bare" || visit.point.function == "exhausted";
+  }));
+}
+
+TEST(NativeLifecycle, AnUnobservedElifArmCanStillReachTheContinuation) {
+  const auto source = sq::parse_file("labels.py", R"(def page(name, first, second):
+    if first:
+        return
+    elif second:
+        pass
+    else:
+        return
+    display(name)
+)",
+                                     "python");
+  ASSERT_FALSE(source.has_errors);
+  const sq::LifecycleIndex index({source});
+  EXPECT_TRUE(index.walk(formal(source, 0, 0), argument(source, 0, 0, "name")).reached);
+}
+
+TEST(NativeLifecycle, CompletesDirectCompoundAndConditionalReturnExpressions) {
+  const auto source = sq::parse_file("labels.js", R"(function label(text) { return text; }
+function display(title) { return title; }
+function direct(name) {
+  return display(label(name));
+}
+function compound(name) {
+  return display(label(name)) +
+         display(label(name));
+  display(name);
+}
+function pick(name, flag) {
+  return flag ? display(label(name)) : display(label(name));
+  display(name);
+}
+)",
+                                     "javascript");
+  ASSERT_FALSE(source.has_errors);
+  const sq::LifecycleIndex index({source});
+  const auto direct = index.walk(formal(source, 2, 0), {});
+  EXPECT_TRUE(std::any_of(direct.visits.begin(), direct.visits.end(), [](const auto &visit) {
+    return visit.point.kind == "return" && visit.point.function == "direct";
+  }));
+  for (const auto function : {3U, 4U}) {
+    const auto result = index.walk(formal(source, function, 0), {});
+    EXPECT_EQ(std::count_if(result.visits.begin(), result.visits.end(),
+                            [](const auto &visit) {
+                              return visit.point.kind == "parameter" &&
+                                     visit.point.function == "display";
+                            }),
+              2);
+  }
+}
+
+TEST(NativeLifecycle, PreservesCompiledCompoundReturnCallsBeforeTheExit) {
+  const auto source = sq::parse_file("labels.cpp", R"(int label(int text) { return text; }
+int display(int title) { return title; }
+int page(int name) {
+  return display(label(name)) +
+         display(label(name));
+  display(name);
+}
+)",
+                                     "cpp");
+  ASSERT_FALSE(source.has_errors);
+  const sq::LifecycleIndex index({source});
+  const auto result = index.walk(formal(source, 2, 0), {});
+  EXPECT_EQ(std::count_if(result.visits.begin(), result.visits.end(),
+                          [](const auto &visit) {
+                            return visit.point.kind == "parameter" &&
+                                   visit.point.function == "display";
+                          }),
+            2);
+}
 } // namespace
