@@ -22,7 +22,9 @@ At the `sourcequery>` prompt, use `.schema` to list the tables and `.help`
 to list shell commands. End queries with a semicolon and use `.quit` to exit.
 
 ```sql
-SELECT language, count(*) AS files FROM files GROUP BY language;
+OVERVIEW;
+DEFINITIONS 'greet';
+CALLS TO 'display';
 TRACE PARAMETER 'name' IN 'greet';
 ```
 
@@ -40,8 +42,8 @@ build/sourcequery examples/forwarding \
   -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
 ```
 
-See the [query guide](docs/querying.md) for named bindings, schema joins,
-the scope of parameter tracing and the stop statuses.
+See the [query guide](docs/querying.md) for navigation commands, named bindings,
+schema joins, and the scope and stop statuses of parameter tracing.
 
 ## Reading a trace
 
@@ -84,7 +86,8 @@ program behavior and whether the path can execute.
 The [native implementation](native/) uses Tree-sitter for syntax and an
 in-memory SQLite index for queries. Build the tests with `make tests` and
 run them with `utils/run_unit.sh` and `utils/run_smoke.sh`. The example tours
-cover [local tracing](examples/greetings/tour.sql) and
+cover [native navigation](examples/greetings/navigation.sql),
+[local tracing](examples/greetings/tour.sql) and
 [multi-file tracing](examples/forwarding/tour.sql).
 
 The [legacy C++ prototype options](docs/cpp-prototype.md) are available

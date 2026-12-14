@@ -278,7 +278,100 @@ ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id, wa
          step.argument_id)sql");
   return sql;
 }
+
+constexpr std::string_view definitions_sql = R"sql(
+SELECT file.path, definition.line, definition.column, definition.end_line,
+       definition.name AS function_name
+FROM functions AS definition
+JOIN files AS file ON file.id = definition.file_id
+WHERE definition.name = :name)sql";
+
+constexpr std::string_view calls_sql = R"sql(
+SELECT file.path, call.line, call.column, definition.name AS caller, call.callee
+FROM calls AS call
+JOIN functions AS definition ON definition.id = call.function_id
+JOIN files AS file ON file.id = definition.file_id
+WHERE )sql";
+
+constexpr auto overview_sql = R"sql(
+SELECT file.language, count(*) AS files,
+       sum((SELECT count(*) FROM functions WHERE file_id = file.id)) AS definitions,
+       sum((SELECT count(*) FROM functions
+            JOIN calls ON calls.function_id = functions.id
+            WHERE functions.file_id = file.id)) AS call_sites,
+       sum(file.has_errors) AS files_with_parse_errors
+FROM files AS file
+GROUP BY file.language
+ORDER BY file.language)sql";
+
 } // namespace
+
+std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  const auto first = lexer.next();
+  if (keyword(first, "OVERVIEW")) {
+    auto token = lexer.next();
+    if (token.kind == Kind::punctuation && token.text == ";") {
+      token = lexer.next();
+    }
+    if (token.kind != Kind::end) {
+      throw QueryError("Expected OVERVIEW with no clauses.");
+    }
+    return TraceQuery{overview_sql, {}, false};
+  }
+
+  const bool definitions = keyword(first, "DEFINITIONS");
+  std::string_view command = "DEFINITIONS";
+  bool calls_from = false;
+  if (!definitions) {
+    if (!keyword(first, "CALLS")) {
+      return std::nullopt;
+    }
+    const auto direction = lexer.next();
+    calls_from = keyword(direction, "FROM");
+    if (!calls_from && !keyword(direction, "TO")) {
+      throw QueryError("Expected CALLS TO or CALLS FROM.");
+    }
+    command = calls_from ? "CALLS FROM" : "CALLS TO";
+  }
+
+  Bindings bindings{{"name", read_text(lexer.next(), parameters, command)}};
+  auto token = lexer.next();
+  if (keyword(token, "FILE")) {
+    auto path = read_text(lexer.next(), parameters, command);
+    if (path.empty() || path.find('\0') != std::string::npos) {
+      throw QueryError(std::string(command) + " requires a nonempty path without null bytes.");
+    }
+    bindings.emplace("path", std::move(path));
+    token = lexer.next();
+  }
+  if (keyword(token, "LIMIT")) {
+    bindings.emplace(
+        "limit", read_integer(lexer.next(), "LIMIT", 0, std::numeric_limits<std::int64_t>::max(),
+                              command));
+    token = lexer.next();
+  }
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(command) + " value [FILE value] [LIMIT n].");
+  }
+
+  std::string sql(definitions ? definitions_sql : calls_sql);
+  if (!definitions) {
+    sql += calls_from ? "definition.name = :name" : "call.callee = :name";
+  }
+  if (bindings.count("path") != 0) {
+    sql += " AND file.path = :path";
+  }
+  sql += definitions ? " ORDER BY file.path, definition.line, definition.column, definition.id"
+                     : " ORDER BY file.path, call.line, call.column, call.id";
+  if (bindings.count("limit") != 0) {
+    sql += " LIMIT :limit";
+  }
+  return TraceQuery{std::move(sql), std::move(bindings), false};
+}
 
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters) {
   Lexer lexer(input);

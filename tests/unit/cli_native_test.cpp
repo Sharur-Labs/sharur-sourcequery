@@ -137,6 +137,28 @@ TEST_F(NativeCliTest, PipedStatementsAndBindings) {
   EXPECT_EQ(result.output.find("sourcequery>"), std::string::npos);
 }
 
+TEST_F(NativeCliTest, NavigationWorksInOneShotAndPipedModes) {
+  write_greetings();
+  const auto single = invoke({"--param", "name=greet", "--param", "path=compose.js", "-q",
+                              "CALLS FROM :name FILE :path"});
+  EXPECT_EQ(single.status, 0) << single.errors;
+  EXPECT_TRUE(single.errors.empty());
+  EXPECT_NE(single.output.find("compose.js"), std::string::npos);
+  EXPECT_NE(single.output.find("addSalutation"), std::string::npos);
+  EXPECT_EQ(single.output.find("preview.js"), std::string::npos);
+
+  const auto piped = invoke({}, ".param name=greet\n.param path=compose.js\n"
+                                "CALLS FROM :name\n  FILE :path;\n");
+  EXPECT_EQ(piped.status, 0) << piped.errors;
+  EXPECT_TRUE(piped.errors.empty());
+  EXPECT_EQ(piped.output, single.output);
+
+  const auto help = invoke({}, ".help\n");
+  EXPECT_NE(help.output.find("DEFINITIONS value [FILE value] [LIMIT n]"), std::string::npos);
+  EXPECT_NE(help.output.find("CALLS TO value"), std::string::npos);
+  EXPECT_NE(help.output.find("OVERVIEW"), std::string::npos);
+}
+
 TEST_F(NativeCliTest, DecodesScalarsAndPreservesTextBindings) {
   const auto result =
       invoke({"--param", "label=\"caf\\u00e9\\n\"", "--param", "amount=1.25e1", "--param",

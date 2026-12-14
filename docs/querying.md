@@ -17,7 +17,7 @@ paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
-## Look up definitions and callers
+## Look up definitions and call sites
 
 The shell accepts read-only SQLite `SELECT` and `WITH` statements. Use
 `.schema` to inspect the available columns. Enter a complete statement with a
@@ -25,10 +25,52 @@ semicolon or continue it over multiple lines. You can run one statement with
 `-q`/`--query` or feed multiple UTF-8 statements into standard input.
 
 ```sh
-build/sourcequery examples/greetings < examples/greetings/tour.sql
+build/sourcequery examples/greetings < examples/greetings/navigation.sql
 ```
 
-List function definitions by name.
+Use `OVERVIEW` to see which languages were indexed and how many files,
+definitions, call sites and files with parse errors each language has.
+The forwarding example has four JavaScript files, four definitions,
+three call sites and no files with parse errors.
+
+```sql
+OVERVIEW;
+```
+
+These commands accept the same single-quoted values and named text bindings
+as `TRACE`.
+
+```text
+DEFINITIONS value [FILE value] [LIMIT n]
+CALLS TO value [FILE value] [LIMIT n]
+CALLS FROM value [FILE value] [LIMIT n]
+```
+
+`DEFINITIONS` lists every indexed definition with the exact function name.
+Each row has the path, start line and byte column, end line, and function
+name. In the forwarding example, `DEFINITIONS 'greet';` returns definitions
+in both `compose.js` and `preview.js`.
+
+`CALLS TO` selects call sites by exact written callee expression. In the
+forwarding example, `CALLS TO 'frame';` returns the sites in `preview.js`
+and `salutation.js`. `CALLS FROM` selects call sites by the exact name of
+their enclosing function. `CALLS FROM 'greet' FILE 'compose.js';` returns
+the call to `addSalutation` at `compose.js:5:12`. Both forms return one
+row per call site, even for calls with no arguments or several arguments.
+Each row has the path, line and byte column of the call, its caller and
+its written callee expression. A query for `console.log` matches that
+spelling in the greetings example. A query for `log` returns no matches.
+These commands can match the same spelling at unrelated sites and leave
+aliases as written. Use `argument_links` or `TRACE` with `DEPTH` to inspect
+supported argument-to-parameter links.
+
+`FILE` selects the exact index-relative path holding the definition or call
+site. Paths must contain at least one character and be free of null bytes.
+Rows are ordered by path, line and byte column. `LIMIT` takes a nonnegative
+integer and bounds the number of rows returned.
+
+Use SQL to customize the result. For example, this query projects the
+location and name of each `greet` definition.
 
 ```sql
 SELECT files.path, functions.line, functions.name
@@ -37,22 +79,6 @@ JOIN files ON files.id = functions.file_id
 WHERE functions.name = 'greet'
 ORDER BY files.path, functions.line;
 ```
-
-Find call sites for an exact callee expression and the enclosing function.
-
-```sql
-SELECT files.path, calls.line, functions.name AS caller, calls.callee
-FROM calls
-JOIN functions ON functions.id = calls.function_id
-JOIN files ON files.id = functions.file_id
-WHERE calls.callee = 'display'
-ORDER BY files.path, calls.line;
-```
-
-Calls store their callee expression as written, such as `display` or
-`console.log`. Exact name searches may return several definitions or call
-sites. To inspect an argument-to-parameter link, use `argument_links` or
-trace with `DEPTH`.
 
 ## Follow a named parameter into call arguments
 
