@@ -2,14 +2,23 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QDialog>
 #include <QFile>
+#include <QFileDialog>
 #include <QLabel>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTabWidget>
+#include <QTableView>
+#include <QTimer>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBrowser>
@@ -17,6 +26,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -458,6 +469,310 @@ void verifyUnicodePositions() {
   std::cout << "Qt Unicode preview checks passed for BOM definitions and calls and U+2029.\n";
 }
 
+struct ReaderGate {
+  std::atomic<bool> holdNext{false};
+  std::atomic<bool> failNextIndex{false};
+  std::atomic<bool> held{false};
+  std::mutex mutex;
+  std::condition_variable released;
+};
+
+class HeldSnapshot final : public sq::gui::QuerySnapshot {
+public:
+  HeldSnapshot(std::shared_ptr<const sq::gui::QuerySnapshot> snapshot, ReaderGate &gate)
+      : snapshot_(std::move(snapshot)), gate_(gate) {}
+
+  std::unique_ptr<sq::QueryEngine> reader() const override {
+    if (gate_.holdNext.exchange(false)) {
+      std::unique_lock lock(gate_.mutex);
+      gate_.held = true;
+      if (!gate_.released.wait_for(lock, std::chrono::seconds(5), [this] { return !gate_.held; })) {
+        throw std::runtime_error("Held reader was not released");
+      }
+    }
+    return snapshot_->reader();
+  }
+
+private:
+  std::shared_ptr<const sq::gui::QuerySnapshot> snapshot_;
+  ReaderGate &gate_;
+};
+
+class HoldingBackend final : public sq::gui::Backend {
+public:
+  explicit HoldingBackend(ReaderGate &gate) : gate_(gate), native_(sq::gui::makeBackend()) {}
+
+  sq::gui::Workspace index(const QString &directory) override {
+    if (gate_.failNextIndex.exchange(false)) throw sq::QueryError("Fixture reload failed");
+    return native_->index(directory);
+  }
+  sq::gui::TraceResult trace(const sq::gui::Parameter &parameter, int depth) override {
+    return native_->trace(parameter, depth);
+  }
+  std::shared_ptr<const sq::gui::QuerySnapshot> snapshot() const override {
+    const auto snapshot = native_->snapshot();
+    return snapshot ? std::make_shared<HeldSnapshot>(snapshot, gate_) : nullptr;
+  }
+
+private:
+  ReaderGate &gate_;
+  std::unique_ptr<sq::gui::Backend> native_;
+};
+
+void verifyQueryWorkspace(const QString &binary, const QString &root, const QString &images) {
+  ReaderGate gate;
+  sq::gui::Window window(std::make_unique<HoldingBackend>(gate));
+  window.show();
+  window.activateWindow();
+  auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  auto &editor = control<QPlainTextEdit>(window, "queryEditor");
+  auto &run = control<QPushButton>(window, "runQuery");
+  auto &reload = control<QPushButton>(window, "reloadWorkspace");
+  auto &history = control<QTreeWidget>(window, "queryHistory");
+  auto &table = control<QTableView>(window, "queryResults");
+  auto &tree = control<QTreeWidget>(window, "queryTree");
+  auto &notices = control<QPlainTextEdit>(window, "queryNotice");
+  auto &source = control<QPlainTextEdit>(window, "querySourcePreview");
+  auto &sourceLocation = control<QLabel>(window, "querySourceLocation");
+  auto &metadata = control<QLabel>(window, "queryMetadata");
+  tabs.setCurrentWidget(&control<QWidget>(window, "queryWorkspace"));
+  const auto submit = [&](const QString &text) {
+    editor.setPlainText(text);
+    run.click();
+    return history.topLevelItem(0);
+  };
+  const auto finish = [&](QTreeWidgetItem *request, int count) {
+    waitFor([&] { return request->childCount() == count; }, "Query request did not finish");
+  };
+
+  auto *request = submit(QStringLiteral("DANGEROUS 'strcpy';"));
+  finish(request, 1);
+  require(table.model()->rowCount() >= 2 && table.model()->index(0, 1).data().toString().contains(QStringLiteral("strcpy")),
+          "Exact offline migration lookup requires a root");
+  request = submit(QStringLiteral("DANGEROUS 'unknown_local_example';"));
+  finish(request, 1);
+  require(table.model()->rowCount() == 2 && table.model()->index(0, 1).data().toString().contains(QStringLiteral("No reference entry")),
+          "Unknown offline API returned the wrong coverage message");
+
+  window.openWorkspace(root);
+  waitFor([&] { return reload.isEnabled(); }, "Query workspace did not index fixture");
+  require(metadata.text().contains(QStringLiteral("Generation 1")), "Initial query generation missing");
+  request = submit(QStringLiteral("WITH fixture AS (SELECT :missing) SELECT * FROM fixture;"));
+  finish(request, 1);
+  require(notices.toPlainText().contains(QStringLiteral("missing"), Qt::CaseInsensitive),
+          "Missing binding was not reported");
+
+  QTimer::singleShot(0, &window, [&] {
+    control<QLineEdit>(window, "bindingName").setText(QStringLiteral("typed"));
+    control<QComboBox>(window, "bindingType").setCurrentText(QStringLiteral("INTEGER"));
+    control<QPlainTextEdit>(window, "bindingValue").setPlainText(QStringLiteral("17"));
+    control<QPushButton>(window, "setBinding").click();
+    auto *apply = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+    if (apply) apply->accept();
+  });
+  control<QPushButton>(window, "queryBindings").click();
+  request = submit(QStringLiteral("SELECT :typed AS n, NULL AS missing, 'NULL' AS text, char(10) AS control;"));
+  finish(request, 1);
+  const auto *model = table.model();
+  require(model->index(0, 0).data(Qt::UserRole + 2).toLongLong() == 17 &&
+          model->index(0, 0).data(Qt::UserRole + 3).toString() == QStringLiteral("INTEGER") &&
+          !model->index(0, 1).data(Qt::UserRole + 2).isValid() &&
+          model->index(0, 2).data(Qt::UserRole + 3).toString() == QStringLiteral("TEXT") &&
+          model->index(0, 3).data().toString() == QStringLiteral("\\x0a"), "Typed cells or escaping differ");
+
+  request = submit(QStringLiteral("DEFINITIONS 'browse'; CALLS FROM 'browse'; LOCATE 'catalog/card.py' LINE 6;"));
+  finish(request, 3);
+  require(model->rowCount() == 1 && sourceLocation.text() == QStringLiteral("catalog/card.py:4:1"),
+          "Definition result did not navigate to the indexed byte location");
+  history.setCurrentItem(request->child(1));
+  require(model->rowCount() == 2 && source.toPlainText().contains(QStringLiteral("render(title)")),
+          "Call-site results or source location differ");
+  history.setCurrentItem(request->child(2));
+  require(model->rowCount() >= 1 && sourceLocation.text().startsWith(QStringLiteral("catalog/card.py:6")),
+          "LOCATE evidence did not link to the source line");
+  request = submit(QStringLiteral("TRACE PARAMETER 'label' IN 'browse' FILE 'catalog/card.py' DEPTH 4;"));
+  finish(request, 1);
+  require(tree.isVisible() && tree.topLevelItem(0)->childCount() == 2 &&
+          tree.topLevelItem(0)->text(0) == QStringLiteral("browse(label)"), "Workspace trace lost branch topology");
+  tree.setCurrentItem(tree.topLevelItem(0)->child(0));
+  require(sourceLocation.text() == QStringLiteral("catalog/card.py:6:5"), "Tree did not preview the call site");
+  control<QComboBox>(window, "queryTraceFormat").setCurrentIndex(1);
+  require(model->rowCount() == 5, "Classic view lost trace evidence");
+
+  const auto script = QStringLiteral("-- id: architecture\nSELECT count(*) AS total FROM files;\n"
+                                     "-- id: broken\nSELECT missing FROM files;\n"
+                                     "-- id: zero\nSELECT id FROM files WHERE 0;\n");
+  QTemporaryDir pack;
+  write(QDir(pack.path()), "pack.sql", script.toUtf8());
+  const auto packfile = QDir(pack.path()).filePath(QStringLiteral("pack.sql"));
+  QTimer::singleShot(0, &window, [&] {
+    auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+    if (dialog) {
+      dialog->selectFile(packfile);
+      QMetaObject::invokeMethod(dialog, "accept");
+    }
+  });
+  control<QPushButton>(window, "openQueryScript").click();
+  require(editor.toPlainText() == script, "Open script did not load the original statements");
+  control<QSpinBox>(window, "queryJobs").setValue(2);
+  control<QCheckBox>(window, "queryStrict").setChecked(true);
+  run.click();
+  request = history.topLevelItem(0);
+  finish(request, 3);
+  require(request->text(1) == QStringLiteral("Strict failed"), "Strict request lost partial coverage or invalid query");
+  control<QPushButton>(window, "copyQueryStatus").click();
+  const auto desktop = QApplication::clipboard()->text().toUtf8().trimmed().split('\n');
+  QProcess native;
+  native.start(binary, {root, QStringLiteral("--pack"), packfile, QStringLiteral("--jobs"),
+                        QStringLiteral("2"), QStringLiteral("--strict"), QStringLiteral("--status-json")});
+  require(native.waitForFinished(5000) && native.exitCode() == 1, "Strict CLI pack exit status differs");
+  const auto cli = native.readAllStandardOutput().trimmed().split('\n');
+  require(desktop.size() == 4 && desktop.size() == cli.size(), "Pack status count differs from CLI");
+  for (qsizetype line = 0; line < cli.size(); ++line) {
+    const auto nativeRecord = QJsonDocument::fromJson(cli.at(line));
+    const auto guiRecord = QJsonDocument::fromJson(desktop.at(line));
+    require(nativeRecord.isObject() && nativeRecord == guiRecord, "CLI and desktop pack records differ");
+  }
+
+  const auto selection = editor.document()->find(QStringLiteral("SELECT id FROM files WHERE 0;"));
+  require(!selection.isNull(), "Could not select the loaded script statement");
+  editor.setTextCursor(selection);
+  run.click();
+  request = history.topLevelItem(0);
+  finish(request, 1);
+  control<QPushButton>(window, "copyQueryStatus").click();
+  const auto selectedStatus = QApplication::clipboard()->text().toUtf8().trimmed().split('\n');
+  const auto selectedRecord = QJsonDocument::fromJson(selectedStatus.last()).object();
+  require(selectedRecord.value(QStringLiteral("source")).toString() == packfile &&
+          selectedRecord.value(QStringLiteral("line")).toInt() == 6,
+          "Selected statements lost the source script line number");
+  control<QSpinBox>(window, "queryJobs").setValue(1);
+  control<QCheckBox>(window, "queryContinueOnError").setChecked(false);
+  request = submit(QStringLiteral("-- id: query-2\nSELECT 1;\nSELECT 2;"));
+  finish(request, 1);
+  require(notices.toPlainText().contains(QStringLiteral("duplicate query ID")),
+          "Serial fail-fast skipped whole-pack identifier validation");
+  control<QCheckBox>(window, "queryContinueOnError").setChecked(true);
+  gate.holdNext = true;
+  auto *old = submit(QStringLiteral("SELECT count(*) FROM files;"));
+  waitFor([&] { return gate.held.load(); }, "First request did not retain a held reader");
+  auto *fast = submit(QStringLiteral("SELECT 99;"));
+  finish(fast, 1);
+  require(old->childCount() == 0, "Held request blocked or contaminated fast request");
+  write(QDir(root), "after_reload.py", "def more(label):\n    print(label)\n");
+  reload.click();
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 2")); }, "Reload generation did not advance");
+  auto *fresh = submit(QStringLiteral("SELECT count(*) FROM files;"));
+  finish(fresh, 1);
+  require(model->index(0, 0).data(Qt::UserRole + 2).toInt() == 9, "New reader missed reloaded file");
+  {
+    const std::lock_guard lock(gate.mutex);
+    gate.held = false;
+  }
+  gate.released.notify_all();
+  finish(old, 1);
+  history.setCurrentItem(old->child(0));
+  require(model->index(0, 0).data(Qt::UserRole + 2).toInt() == 8 && old->toolTip(0).contains(QStringLiteral("generation 1")),
+          "Held reader did not finish on its original generation");
+  window.openWorkspace(QDir(root).filePath(QStringLiteral("missing")));
+  waitFor([&] { return reload.isEnabled(); }, "Bad folder attempt did not reset controls");
+  require(metadata.text().contains(QStringLiteral("Generation 2")), "Bad folder discarded successful generation");
+  gate.failNextIndex = true;
+  reload.click();
+  waitFor([&] { return reload.isEnabled(); }, "Failed reload did not reset controls");
+  require(metadata.text().contains(QStringLiteral("Generation 2")), "Failed reload discarded successful generation");
+  request = submit(QStringLiteral("SELECT :typed;"));
+  finish(request, 1);
+  require(model->index(0, 0).data(Qt::UserRole + 2).toInt() == 17, "Binding did not survive reload");
+  control<QCheckBox>(window, "queryStrict").setChecked(false);
+  reload.click();
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 3")); }, "Fixture did not reload for final layout");
+  request = submit(QStringLiteral("DEFINITIONS 'browse';"));
+  finish(request, 1);
+  for (const auto &size : {QSize(960, 620), QSize(1440, 900)}) {
+    window.resize(size);
+    QTest::qWait(20);
+    require(window.size() == size && run.isVisible() && editor.isVisible() && table.isVisible() && source.isVisible(),
+            "Query workspace does not fit the supported viewport");
+    if (!images.isEmpty()) {
+      require(window.grab().save(QDir(images).filePath(QStringLiteral("query-workspace-%1x%2.png")
+                    .arg(size.width()).arg(size.height()))), "Could not capture query workspace");
+    }
+  }
+  QTemporaryDir lifecycle;
+  require(lifecycle.isValid(), "Could not create lifecycle fixture");
+  const QDir lifecycleRoot(lifecycle.path());
+  write(lifecycleRoot, "app.js", "import { caption } from './layout.js';\nimport { show } from './board.js';\n\n"
+      "export function publish(title, compact) {\n  let label = caption(title);\n"
+      "  if (compact) {\n    label = '…';\n  } else {\n    show(label);\n  }\n  show(label);\n}\n");
+  write(lifecycleRoot, "layout.js", "export function caption(text) {\n  let rendered = text;\n  return rendered;\n}\n");
+  write(lifecycleRoot, "board.js", "export function show(item) {\n  return item;\n}\n");
+  window.openWorkspace(lifecycle.path());
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 4")); },
+          "Lifecycle fixture did not index");
+  QTimer::singleShot(0, &window, [&] {
+    control<QComboBox>(window, "builderCommand").setCurrentText(QStringLiteral("Lifecycle"));
+    control<QLineEdit>(window, "builderFile").setText(QStringLiteral("app.js"));
+    control<QSpinBox>(window, "builderLine").setValue(4);
+    control<QSpinBox>(window, "builderColumn").setValue(25);
+    control<QLineEdit>(window, "builderTarget").setText(QStringLiteral("board.js"));
+    control<QSpinBox>(window, "builderTargetColumn").setValue(22);
+    control<QSpinBox>(window, "builderDepth").setValue(32);
+    if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->accept();
+  });
+  control<QPushButton>(window, "queryBuilder").click();
+  require(editor.toPlainText() == QStringLiteral("LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 "
+                                                 "TO 'board.js' LINE 1 COLUMN 22 DEPTH 32;"),
+          "Lifecycle builder altered a coordinate");
+  run.click();
+  request = history.topLevelItem(0);
+  finish(request, 1);
+  native.start(binary, {lifecycle.path(), QStringLiteral("-q"), editor.toPlainText()});
+  require(native.waitForFinished(5000) && native.exitCode() == 0, "CLI lifecycle command failed");
+  const auto lifecycleRows = native.readAllStandardOutput().trimmed().split('\n');
+  require(model->rowCount() > 0 && model->rowCount() == lifecycleRows.size() - 2,
+          "Desktop and CLI lifecycle result counts differ");
+  int destinationRow = -1;
+  for (int row = 0; row < model->rowCount(); ++row) {
+    for (int column = 0; column < model->columnCount(); ++column) {
+      if (model->headerData(column, Qt::Horizontal).toString() == QStringLiteral("path") &&
+          model->index(row, column).data().toString() == QStringLiteral("board.js")) destinationRow = row;
+    }
+  }
+  require(destinationRow >= 0, "Lifecycle did not display selected destination evidence");
+  table.setCurrentIndex(model->index(destinationRow, 0));
+  require(sourceLocation.text().startsWith(QStringLiteral("board.js:1:22")),
+          "Lifecycle destination did not link to its exact source coordinate");
+  const auto noMatches = QStringLiteral("SELECT path FROM files WHERE 0;");
+  control<QCheckBox>(window, "queryStrict").setChecked(true);
+  const auto verifyStrictEmpty = [&](const QString &directory, bool empty) {
+    request = submit(noMatches);
+    finish(request, 1);
+    require(request->text(1) == (empty ? QStringLiteral("Strict failed") : QStringLiteral("Done")) &&
+            request->child(0)->text(1) == QStringLiteral("ok") && model->rowCount() == 0,
+            "Desktop conflated empty coverage with a zero-row query");
+    control<QPushButton>(window, "copyQueryStatus").click();
+    const auto guiLines = QApplication::clipboard()->text().toUtf8().trimmed().split('\n');
+    native.start(binary, {directory, QStringLiteral("-q"), noMatches,
+                          QStringLiteral("--strict"), QStringLiteral("--status-json")});
+    require(native.waitForFinished(5000) && native.exitCode() == (empty ? 1 : 0),
+            "CLI strict coverage status differs from desktop");
+    const auto cliLines = native.readAllStandardOutput().trimmed().split('\n');
+    require(guiLines.size() == 2 && cliLines.size() == 2, "Strict zero-row coverage records missing");
+    const auto guiCoverage = QJsonDocument::fromJson(guiLines.front());
+    const auto cliCoverage = QJsonDocument::fromJson(cliLines.front());
+    require(guiCoverage == cliCoverage && guiCoverage.object().value(QStringLiteral("complete")).toBool() == !empty,
+            "Desktop strict coverage record differs from native CLI");
+  };
+  verifyStrictEmpty(lifecycle.path(), false);
+  QTemporaryDir emptyProject;
+  require(emptyProject.isValid(), "Could not create empty project");
+  window.openWorkspace(emptyProject.path());
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 5")); }, "Empty root did not create an index");
+  verifyStrictEmpty(emptyProject.path(), true);
+  std::cout << "Desktop query parity passed for typed values, navigation, trace tree/table, strict pack records, retained generations and lifecycle coordinates.\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -476,6 +791,7 @@ int main(int argc, char **argv) {
     verifyUnicodePositions();
     verifyWidgets(fixture.path(), images);
     verifyStress(fixture.path());
+    verifyQueryWorkspace(args.at(1), fixture.path(), images);
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "GUI A/B failed: " << error.what() << '\n';
