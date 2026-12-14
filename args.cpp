@@ -44,7 +44,10 @@ Command parse_args(int argc, char **argv) {
       throw std::runtime_error("Cannot use host and port arguments in ScfMode");
     }
 
-    return ScfMode{*dir, *output_path, *recurse_depth};
+    const ScfMode defaults{};
+    return ScfMode{dir.value_or(defaults.dir),
+                   output_path.value_or(defaults.output_path),
+                   recurse_depth.value_or(defaults.recurse_depth)};
   }
 
   ServerMode srv;

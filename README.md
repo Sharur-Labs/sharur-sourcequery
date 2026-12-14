@@ -1,15 +1,12 @@
 # Sharur Sourcequery
 
-Sharur Sourcequery is a tool for querying source code, built to support
-vulnerability research, code tracing, and similar analysis. It walks a source
-tree and describes each function as an **SCF record**: where the function is
-defined, its definition, and the symbols it uses (for example `malloc()`,
-`new()` and `delete()`). Records are collected by following calls outward from
-`main`, so the output covers the code reachable from the program's entry point.
+Sharur Sourcequery aims to help developers explore a repository, understand
+how functions relate to each other and trace values through code. The C++ CLI
+walks source directories and includes a formatter for **SCF records** describing
+a function, its location and the symbols it uses.
 
-> **Status: early development.** Argument parsing is in place. Generating and
-> formatting SCF records, and the server, are not implemented yet; see
-> [Project status](#project-status).
+> **Status** The C++ CLI builds and parses both modes. Generating SCF records
+> from source code and running a server are still planned.
 
 ## SCF output
 
@@ -35,13 +32,16 @@ The example record from `scf.hpp`:
 
 `scf.hpp` declares two functions for producing this output:
 
-- `o_create_scf(dirs)` builds the `Scf` records for the files found in the input directory.
-- `format_scf(record)` turns one record into the text written to the `.scf` file.
+- `o_create_scf(dirs)` is intended to build the `Scf` records for the files found in the input directory.
+- `format_scf(record)` returns the text representation of a record.
 
-`write_output_file` (in `utils.cpp`) appends each formatted record to the output
-file, so an `.scf` file is a sequence of records like the one above.
+Given a record and a path, `write_output_file` in `utils.cpp` can append the
+formatted record to a file.
 
-## Usage
+## C++ prototype usage
+
+These commands print the selected configuration. SCF mode also walks the
+directory. Neither mode currently writes records or opens a network socket.
 
 ```sh
 build/sourcequery                                # server mode on 127.0.0.1:8000
@@ -49,8 +49,7 @@ build/sourcequery --host 0.0.0.0 --port 9000     # server mode on a chosen addre
 build/sourcequery -d src/ -o project.scf -r 3    # SCF mode
 ```
 
-The program runs in one of two modes. Giving `-d` or `-o` selects SCF mode;
-otherwise it runs in server mode.
+Giving `-d` or `-o` selects SCF mode. Otherwise the CLI selects server mode.
 
 ### Server mode
 
@@ -66,8 +65,8 @@ otherwise it runs in server mode.
 | Option | Default | Description |
 |---|---|---|
 | `-d`, `--input-dir <dir>` | `.` | Source directory to analyse |
-| `-o`, `--output-path <path>` | not set yet; intended to be `current_working_dir.scf` | File the SCF records are written to |
-| `-r`, `--recurse-depth <n>` | `0` | How many levels of calls to follow from `main`; `0` means no limit |
+| `-o`, `--output-path <path>` | `(unset)` | Proposed output file |
+| `-r`, `--recurse-depth <n>` | `0` | Planned call depth from `main` (0 means unlimited) |
 
 Host and port options can't be combined with SCF mode options. Unknown
 arguments, and options given without a value, are rejected. Errors are printed
@@ -136,8 +135,6 @@ requests into `main` or `develop`. Lint runs on every push to any branch.
 
 - **Argument parsing:** implemented for both modes.
 - **Server mode:** prints the address it would listen on; no server yet.
-- **SCF mode:** walks the input directory. `o_create_scf` and `format_scf` are
-  declared in `scf.hpp` but not written yet (`scf.cpp` is empty), so the program
-  doesn't link: `make`, `make smoke` and `make all` fail until `format_scf` has
-  a definition. `make unit` works, because the unit tests supply their own
-  stand-in `format_scf`.
+- **SCF mode:** walks the input directory, keeping paths relative to the
+  root and skipping symlinks. The formatter and append helper work with
+  supplied records. The CLI does not yet extract records or write a file.

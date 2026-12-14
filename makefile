@@ -42,7 +42,7 @@ $(BIN): $(SRC_OBJS)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(BUILD)/tests/unit/args_test: $(OBJ)/tests/unit/args_test.o $(OBJ)/args.o $(GTEST_OBJS)
-$(BUILD)/tests/unit/utils_test: $(OBJ)/tests/unit/utils_test.o $(OBJ)/utils.o $(GTEST_OBJS)
+$(BUILD)/tests/unit/utils_test: $(OBJ)/tests/unit/utils_test.o $(OBJ)/utils.o $(OBJ)/scf.o $(GTEST_OBJS)
 # The smoke tests run the real binary, so building them builds it as well.
 $(SMOKE_TEST): $(OBJ)/tests/smoke/smoke_test.o $(GTEST_OBJS) | $(BIN)
 $(UNIT_TESTS) $(SMOKE_TEST):

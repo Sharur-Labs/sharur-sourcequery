@@ -21,5 +21,5 @@ struct Scf {
   std::vector<std::string_view> symbols;
 };
 
-std::string format_scf(Scf input);
+std::string format_scf(const Scf &input);
 std::vector<Scf> o_create_scf(std::vector<std::string> dirs);
