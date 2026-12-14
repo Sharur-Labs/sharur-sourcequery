@@ -133,7 +133,8 @@ function page() {
   show(heading);
 }
 function other() {
-  const heading = missing();
+  return;
+  const heading = caption();
   show(heading);
 })", "javascript")});
   const auto result = engine.query("LIFECYCLE FROM 'titles.js' LINE 1 COLUMN 33 SYMBOL 'text' "
