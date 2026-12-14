@@ -158,11 +158,25 @@ void print_row(std::string_view decision, const Site &site, std::string_view cal
 
 void compare(const Snapshot &before, const Snapshot &after) {
   std::cout << "Decision\tCall site\tCallee\tBefore\tAfter\n";
+  if (before.empty() || after.empty()) {
+    if (before.empty()) {
+      sq::detail::diagnostic(std::cerr, "warning",
+                             "The before snapshot has no indexed JavaScript call sites.");
+    }
+    if (after.empty()) {
+      sq::detail::diagnostic(std::cerr, "warning",
+                             "The after snapshot has no indexed JavaScript call sites.");
+    }
+    return;
+  }
+
+  bool shared = false;
   for (const auto &[site, earlier] : before) {
     const auto current = after.find(site);
     if (current == after.end()) {
       continue;
     }
+    shared = true;
     if (earlier.size() != 1 || current->second.size() != 1) {
       print_row("Ambiguous call site", site, "", "", "");
       continue;
@@ -180,12 +194,19 @@ void compare(const Snapshot &before, const Snapshot &after) {
     }
     print_row(decision, site, left.callee, describe(left), describe(right));
   }
+  if (!shared) {
+    sq::detail::diagnostic(
+        std::cerr, "warning",
+        "No shared JavaScript call site coordinates. Comparison requires the "
+        "same relative path, enclosing function start, and call line and byte column.");
+  }
 }
 } // namespace
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    std::cerr << "Usage: retarget BEFORE_DIRECTORY AFTER_DIRECTORY\n";
+    std::cerr << "Usage: retarget BEFORE_DIRECTORY AFTER_DIRECTORY\n"
+                 "Compare indexed JavaScript call sites in two snapshots.\n";
     return 2;
   }
   try {

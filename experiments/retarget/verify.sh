@@ -35,6 +35,35 @@ diff -u <(tail -n +2 "$before/app.js") <(tail -n +2 "$temp/after/app.js")
 "$binary" "$before" "$temp/ambiguous" > "$temp/ambiguous.tsv"
 "$binary" "$before" "$temp/edited" > "$temp/edited.tsv"
 
+mkdir "$temp/typed-before" "$temp/typed-after"
+cat > "$temp/typed-before/app.ts" <<'TS'
+function display(label: string): string {
+  return label;
+}
+
+export function preview(): string {
+  return display("Mira");
+}
+TS
+cp "$temp/typed-before/app.ts" "$temp/typed-after/app.ts"
+cp -R -- "$before" "$temp/moved"
+mv -- "$temp/moved/app.js" "$temp/moved/preview.js"
+
+"$binary" "$temp/typed-before" "$temp/typed-after" > "$temp/typed.tsv" 2> "$temp/typed.err"
+"$binary" "$temp/typed-before" "$before" > "$temp/no-before.tsv" 2> "$temp/no-before.err"
+"$binary" "$before" "$temp/typed-after" > "$temp/no-after.tsv" 2> "$temp/no-after.err"
+"$binary" "$before" "$temp/moved" > "$temp/moved.tsv" 2> "$temp/moved.err"
+
+printf 'Decision\tCall site\tCallee\tBefore\tAfter\n' > "$temp/header.tsv"
+for table in typed no-before no-after moved; do
+  diff -u "$temp/header.tsv" "$temp/$table.tsv"
+done
+grep -Fxq 'warning: The before snapshot has no indexed JavaScript call sites.' "$temp/typed.err"
+grep -Fxq 'warning: The after snapshot has no indexed JavaScript call sites.' "$temp/typed.err"
+grep -Fxq 'warning: The before snapshot has no indexed JavaScript call sites.' "$temp/no-before.err"
+grep -Fxq 'warning: The after snapshot has no indexed JavaScript call sites.' "$temp/no-after.err"
+grep -Fq 'warning: No shared JavaScript call site coordinates.' "$temp/moved.err"
+
 expect_row() {
   local table=$1 decision=$2 site=$3 callee=$4 left=$5 right=$6 expected
   printf -v expected '%s\t%s\t%s\t%s\t%s' "$decision" "$site" "$callee" "$left" "$right"
