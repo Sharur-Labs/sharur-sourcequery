@@ -108,8 +108,9 @@ Each C++ CI workflow has a script in `utils/` that runs the same steps locally:
 | `utils/run_smoke.sh` | Smoke tests (`smoke.yml`) | Builds the program and runs the smoke tests against it |
 | `utils/run_lint.sh` | Lint (`lint.yml`) | Runs `clang-tidy` with the rules in `.clang-tidy` |
 
-- **Unit tests** (`tests/unit/`) test `parse_args`, `walk_dir` and
-  `write_output_file` directly.
+- **Unit tests** (`tests/unit/`) cover CLI options, file handling, parsing,
+  value tracking, SQL execution and tree rendering. The unit workflow also
+  runs the synthetic navigation and reload benchmarks.
 - **Smoke tests** (`tests/smoke/`) run the real `build/sourcequery` binary
   with basic arguments and check its exit status and output.
 - **Lint** uses the check groups common to C++ projects (`bugprone`, `cert`,
