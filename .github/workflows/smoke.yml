@@ -24,6 +24,8 @@ jobs:
 
       - name: Package and exercise the native CLI
         run: |
+          # A local untracked source must never enter the release build.
+          echo '#error unexpected untracked input' > native/local_draft.cpp
           utils/package_release.sh
           cd build
           sha256sum -c sourcequery-*.tar.gz.sha256

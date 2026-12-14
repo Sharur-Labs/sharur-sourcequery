@@ -31,6 +31,9 @@ first build downloads and verifies the pinned Tree-sitter sources. Run
 `utils/run_smoke.sh` to run them.
 
 To prepare a Linux package from a clean checkout after testing, run
-`utils/package_release.sh`. The script builds the CLI if needed, runs an
+`utils/package_release.sh`. The script creates a fresh build of the committed revision, runs an
 example from the staged package and writes a tarball and checksum in
 `build/`. The binary uses the host's C++ runtime, glibc and SQLite.
+Packaging needs Git and network access for the pinned grammar sources.
+Use an absolute path for a custom `SQLITE_DIR`. The archive's `REVISION`
+file records the exact Git commit used to build it.
