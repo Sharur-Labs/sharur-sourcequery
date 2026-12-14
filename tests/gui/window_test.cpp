@@ -780,6 +780,160 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   std::cout << "Desktop query parity passed for typed values, navigation, trace tree/table, strict pack records, retained generations and lifecycle coordinates.\n";
 }
 
+class AmbiguousEventSnapshot final : public sq::gui::QuerySnapshot {
+public:
+  AmbiguousEventSnapshot() : engine_(std::vector<sq::SourceFile>{source()}) {}
+
+  std::unique_ptr<sq::QueryEngine> reader() const override { return engine_.reader(); }
+
+private:
+  static sq::SourceFile source() {
+    sq::Function definition;
+    definition.name = "duplicate_coordinates";
+    definition.line = definition.column = definition.end_line = 1;
+    definition.parameters = {{"alpha", 1, 1, 16}, {"beta", 2, 1, 16}, {"alpha", 3, 1, 16}};
+    return {"same.js", "javascript", {std::move(definition)}, false, {}, {}};
+  }
+
+  sq::QueryEngine engine_;
+};
+
+class AmbiguousEventBackend final : public sq::gui::Backend {
+public:
+  sq::gui::Workspace index(const QString &path) override {
+    return {path, {{QStringLiteral("same.js"), QStringLiteral("javascript"), {}, {}}},
+            {}, 1, {1, 0, 0}};
+  }
+
+  sq::gui::TraceResult trace(const sq::gui::Parameter &, int) override { return {}; }
+
+  std::shared_ptr<const sq::gui::QuerySnapshot> snapshot() const override {
+    return std::make_shared<AmbiguousEventSnapshot>();
+  }
+};
+
+QTreeWidgetItem *pickEvents(sq::gui::Window &window, const QString &path, int line) {
+  QTimer::singleShot(0, &window, [&] {
+    auto &file = control<QComboBox>(window, "eventFile");
+    auto &submit = control<QPushButton>(window, "runEventPicker");
+    file.setEditText(QStringLiteral("unindexed.js"));
+    require(!submit.isEnabled(), "Event picker accepted a path outside the index");
+    file.setEditText(path);
+    control<QSpinBox>(window, "eventLine").setValue(line);
+    submit.click();
+  });
+  control<QPushButton>(window, "findEvents").click();
+  auto *request = control<QTreeWidget>(window, "queryHistory").topLevelItem(0);
+  require(request, "No event request was submitted");
+  waitFor([&] { return request->childCount() == 1; }, "Event request did not finish");
+  return request;
+}
+
+void verifyEventPicker(const QString &binary, const QString &images) {
+  QTemporaryDir fixture;
+  require(fixture.isValid(), "Could not create the event fixture");
+  const auto contents = QByteArray("export function badge(title) {\n"
+      "  const café = title; const card = café;\n"
+      "  show(card);\n  return card;\n}\nfunction show(text) {\n  return text;\n}\n");
+  const QDir root(fixture.path());
+  write(root, "badges.js", contents);
+  write(root, "badge%1's.js", contents);
+  write(root, "same.js", "function same(alpha, beta) {}\n");
+
+  sq::gui::Window window(sq::gui::makeBackend());
+  window.show();
+  auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  tabs.setCurrentWidget(&control<QWidget>(window, "queryWorkspace"));
+  window.openWorkspace(fixture.path());
+  auto &finder = control<QPushButton>(window, "findEvents");
+  waitFor([&] { return finder.isEnabled(); }, "Event picker did not become active");
+  auto &table = control<QTableView>(window, "queryResults");
+  auto &editor = control<QPlainTextEdit>(window, "queryEditor");
+  auto &source = control<QPlainTextEdit>(window, "querySourcePreview");
+  auto &location = control<QLabel>(window, "querySourceLocation");
+  auto &start = control<QPushButton>(window, "useEventStart");
+  auto &destination = control<QPushButton>(window, "useEventDestination");
+  auto &history = control<QTreeWidget>(window, "queryHistory");
+  auto &run = control<QPushButton>(window, "runQuery");
+  auto *model = table.model();
+  const auto value = [&](int row, int column) { return model->index(row, column).data(Qt::UserRole + 2); };
+
+  auto *events = pickEvents(window, QStringLiteral("badges.js"), 2);
+  require(events->text(1) == QStringLiteral("Done") && model->rowCount() == 2 && model->columnCount() == 9,
+          "Event picker did not return two native event rows");
+  require(value(0, 2).toInt() == 9 && value(0, 5).toString() == QStringLiteral("café") &&
+          value(1, 2).toInt() == 30 && value(1, 5).toString() == QStringLiteral("card"),
+          "Event picker changed event symbols or multibyte coordinates");
+  table.setCurrentIndex(model->index(1, 5));
+  auto cursor = source.textCursor();
+  require(location.text() == QStringLiteral("badges.js:2:30") && cursor.blockNumber() == 1 &&
+          cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor, 4) &&
+          cursor.selectedText() == QStringLiteral("card"), "Event source cursor moved to the wrong column");
+  require(start.isEnabled() && !destination.isEnabled(), "Event actions did not reflect a pending start");
+  start.click();
+  require(editor.toPlainText() == QStringLiteral("LIFECYCLE FROM 'badges.js' LINE 2 COLUMN 30;"),
+          "Selecting an event did not load the original native snippet");
+  if (!images.isEmpty()) {
+    window.resize(960, 620);
+    QTest::qWait(20);
+    require(window.size() == QSize(960, 620) && finder.isVisible() && start.isVisible() && destination.isVisible(),
+            "Event controls did not fit the minimum workspace");
+    require(window.grab().save(QDir(images).filePath(QStringLiteral("sourcequery-event-picker.png"))),
+            "Could not capture the event picker");
+  }
+
+  const auto draft = editor.toPlainText();
+  pickEvents(window, QStringLiteral("badges.js"), 4);
+  require(editor.toPlainText() == draft && model->rowCount() == 1 && destination.isEnabled(),
+          "Finding a destination replaced the pending lifecycle draft");
+  destination.click();
+  const auto walk = QStringLiteral("LIFECYCLE FROM 'badges.js' LINE 2 COLUMN 30 TO 'badges.js' LINE 4 COLUMN 3;");
+  require(editor.toPlainText() == walk, "Destination action did not preserve the byte coordinates");
+  run.click();
+  auto *walkRequest = history.topLevelItem(0);
+  waitFor([&] { return walkRequest->childCount() == 1; }, "Composed lifecycle query did not finish");
+  QProcess native;
+  native.start(binary, {fixture.path(), QStringLiteral("-q"), walk});
+  require(native.waitForFinished(5000) && native.exitCode() == 0, "CLI could not run the picker-generated query");
+  const auto cliRows = native.readAllStandardOutput().trimmed().split('\n');
+  require(model->rowCount() > 0 && model->rowCount() == cliRows.size() - 2,
+          "The picker-generated query did not match native CLI results");
+
+  pickEvents(window, QStringLiteral("badge%1's.js"), 2);
+  table.setCurrentIndex(model->index(1, 5));
+  start.click();
+  require(editor.toPlainText() == QStringLiteral("LIFECYCLE FROM 'badge%1''s.js' LINE 2 COLUMN 30;"),
+          "Event picker lost quoting from the native snippet");
+  auto &reload = control<QPushButton>(window, "reloadWorkspace");
+  reload.click();
+  waitFor([&] { return reload.isEnabled(); }, "Event fixture did not reload");
+  require(model->rowCount() == 2 && !start.isEnabled() && !destination.isEnabled(),
+          "An earlier index generation still offered lifecycle actions");
+  pickEvents(window, QStringLiteral("badges.js"), 5);
+  require(model->rowCount() == 0 && !start.isEnabled() && !destination.isEnabled(),
+          "A line with no anchors offered a lifecycle action");
+
+  sq::gui::Window ambiguous(std::make_unique<AmbiguousEventBackend>());
+  ambiguous.show();
+  control<QTabWidget>(ambiguous, "workspaceTabs").setCurrentWidget(&control<QWidget>(ambiguous, "queryWorkspace"));
+  ambiguous.openWorkspace(fixture.path());
+  waitFor([&] { return control<QPushButton>(ambiguous, "findEvents").isEnabled(); },
+          "Ambiguous fixture did not index");
+  pickEvents(ambiguous, QStringLiteral("same.js"), 1);
+  auto &duplicates = control<QTableView>(ambiguous, "queryResults");
+  auto &duplicateStart = control<QPushButton>(ambiguous, "useEventStart");
+  require(duplicates.model()->rowCount() == 3 && !duplicateStart.isEnabled() &&
+          control<QPushButton>(ambiguous, "queryOpenSource").isEnabled(),
+          "Ambiguous event should remain inspectable without offering a snippet");
+  duplicates.setCurrentIndex(duplicates.model()->index(1, 5));
+  require(duplicateStart.isEnabled(), "Symbol-specific event did not expose its snippet");
+  duplicateStart.click();
+  require(control<QPlainTextEdit>(ambiguous, "queryEditor").toPlainText() ==
+              QStringLiteral("LIFECYCLE FROM 'same.js' LINE 1 COLUMN 16 SYMBOL 'beta';"),
+          "Picker did not preserve the required native symbol selector");
+  std::cout << "Desktop event picker passed CLI parity, UTF-8 exact coordinates, quoted paths, empty lines and ambiguities.\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -799,6 +953,7 @@ int main(int argc, char **argv) {
     verifyWidgets(fixture.path(), images);
     verifyStress(fixture.path());
     verifyQueryWorkspace(args.at(1), fixture.path(), images);
+    verifyEventPicker(args.at(1), images);
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "GUI A/B failed: " << error.what() << '\n';

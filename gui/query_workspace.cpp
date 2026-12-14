@@ -9,6 +9,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QCompleter>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFile>
@@ -57,6 +58,7 @@ constexpr int typedValueRole = Qt::UserRole + 2;
 constexpr int sqlTypeRole = Qt::UserRole + 3;
 constexpr int traceRowRole = Qt::UserRole + 4;
 constexpr int traceOriginRole = Qt::UserRole + 5;
+const QString lifecyclePrefix = QStringLiteral("LIFECYCLE FROM ");
 
 QString plain(std::string_view value, std::size_t limit = 300) {
   return QString::fromStdString(detail::display_text(value, limit));
@@ -227,6 +229,7 @@ struct QueryWorkspace::Statement {
   std::optional<Result> result;
   QString error;
   bool omitted = false;
+  bool events = false;
 };
 
 struct QueryWorkspace::Request {
@@ -251,12 +254,15 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   auto *toolbar = new QHBoxLayout;
   auto *open = button(QStringLiteral("Open script"), QStringLiteral("openQueryScript"));
   auto *builder = button(QStringLiteral("Build query"), QStringLiteral("queryBuilder"));
+  findEventsButton_ = button(QStringLiteral("Find events"), QStringLiteral("findEvents"));
+  findEventsButton_->setToolTip(QStringLiteral("Find lifecycle anchors on an exact indexed file and source line"));
   bindingsButton_ = button(QStringLiteral("Bindings"), QStringLiteral("queryBindings"));
   auto *schema = button(QStringLiteral("Schema"), QStringLiteral("querySchema"));
   auto *help = button(QStringLiteral("Help"), QStringLiteral("queryHelp"));
   generationLabel_ = caption(QStringLiteral("No index"), QStringLiteral("queryMetadata"));
   toolbar->addWidget(open);
   toolbar->addWidget(builder);
+  toolbar->addWidget(findEventsButton_);
   toolbar->addWidget(bindingsButton_);
   toolbar->addWidget(schema);
   toolbar->addWidget(help);
@@ -330,6 +336,11 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   resultHeader->addWidget(copyStatus_);
   resultHeader->addWidget(format_);
   resultHeader->addWidget(sourceButton_);
+  useStartButton_ = button(QStringLiteral("Use as start"), QStringLiteral("useEventStart"));
+  useStartButton_->setToolTip(QStringLiteral("Load the selected event as the lifecycle origin"));
+  useDestinationButton_ = button(QStringLiteral("Use as destination"), QStringLiteral("useEventDestination"));
+  resultHeader->addWidget(useStartButton_);
+  resultHeader->addWidget(useDestinationButton_);
   lowerLayout->addLayout(resultHeader);
 
   auto *resultSplit = new QSplitter(Qt::Horizontal);
@@ -400,6 +411,9 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   connect(help, &QPushButton::clicked, this, &QueryWorkspace::showGuide);
   connect(run_, &QPushButton::clicked, this, &QueryWorkspace::runEditor);
   connect(builder, &QPushButton::clicked, this, [this] { buildQuery(); });
+  connect(findEventsButton_, &QPushButton::clicked, this, &QueryWorkspace::findEvents);
+  connect(useStartButton_, &QPushButton::clicked, this, [this] { useEvent(false); });
+  connect(useDestinationButton_, &QPushButton::clicked, this, [this] { useEvent(true); });
   connect(editor_, &QPlainTextEdit::textChanged, this, [this] {
     scriptName_.clear();
     editor_->setToolTip({});
@@ -436,10 +450,14 @@ QueryWorkspace::~QueryWorkspace() {
   workers_.waitForDone();
 }
 
-void QueryWorkspace::setSnapshot(std::uint64_t generation, PackCoverage coverage,
+void QueryWorkspace::setSnapshot(const Workspace &workspace,
                                  std::shared_ptr<const QuerySnapshot> snapshot) {
-  generation_ = generation;
-  coverage_ = coverage;
+  generation_ = workspace.generation;
+  coverage_ = workspace.coverage;
+  indexedPaths_.clear();
+  indexedPaths_.reserve(static_cast<qsizetype>(workspace.files.size()));
+  for (const auto &file : workspace.files) indexedPaths_.push_back(file.path);
+  const auto &coverage = workspace.coverage;
   snapshot_ = std::move(snapshot);
   const auto files = coverage.indexed_files == 1 ? QStringLiteral("1 file")
                        : QStringLiteral("%1 files").arg(coverage.indexed_files);
@@ -450,6 +468,7 @@ void QueryWorkspace::setSnapshot(std::uint64_t generation, PackCoverage coverage
                             : QStringLiteral("%1 discovery warnings").arg(coverage.discovery_warnings);
   generationLabel_->setToolTip(QStringLiteral("%1, %2").arg(partial, warnings));
   if (model_->result()) openSelectedLocation();
+  updateControls();
 }
 
 void QueryWorkspace::focusEditor() { editor_->setFocus(); }
@@ -473,6 +492,75 @@ void QueryWorkspace::openScript() {
   editor_->setPlainText(QString::fromUtf8(bytes));
   scriptName_ = path;
   editor_->setToolTip(path);
+  editor_->setFocus();
+}
+
+void QueryWorkspace::findEvents() {
+  if (!findEventsButton_->isEnabled()) return;
+  QDialog picker(this);
+  picker.setWindowTitle(QStringLiteral("Find lifecycle events"));
+  picker.setMinimumWidth(400);
+  auto *form = new QFormLayout(&picker);
+  auto *path = new QComboBox;
+  path->setObjectName(QStringLiteral("eventFile"));
+  path->setEditable(true);
+  path->setInsertPolicy(QComboBox::NoInsert);
+  path->addItems(indexedPaths_);
+  path->completer()->setFilterMode(Qt::MatchContains);
+  path->lineEdit()->setPlaceholderText(QStringLiteral("Exact index-relative path"));
+  auto *line = makeStepper();
+  line->setObjectName(QStringLiteral("eventLine"));
+  line->setRange(1, std::numeric_limits<int>::max());
+  auto location = Location{lastEventPath_, lastEventLine_, 0};
+  if (const auto *result = model_->result(); result && displayedGeneration_ == generation_) {
+    const auto selected = selectedLocation(*result, false);
+    if (!selected.path.isEmpty()) location = selected;
+  }
+  if (indexedPaths_.contains(location.path)) path->setCurrentText(location.path);
+  line->setValue(std::max(1, location.line));
+  form->addRow(QStringLiteral("Indexed file"), path);
+  form->addRow(QStringLiteral("Source line"), line);
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+  auto *submit = buttons->button(QDialogButtonBox::Ok);
+  submit->setText(QStringLiteral("Find events"));
+  submit->setObjectName(QStringLiteral("runEventPicker"));
+  form->addRow(buttons);
+  const auto validate = [&] { submit->setEnabled(indexedPaths_.contains(path->currentText())); };
+  connect(path, &QComboBox::editTextChanged, &picker, validate);
+  connect(buttons, &QDialogButtonBox::accepted, &picker, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, &picker, &QDialog::reject);
+  validate();
+  if (picker.exec() != QDialog::Accepted || !submit->isEnabled()) return;
+  lastEventPath_ = path->currentText();
+  lastEventLine_ = line->value();
+  launch(QStringLiteral("EVENTS %1 LINE %2;").arg(sqlLiteral(lastEventPath_), QString::number(lastEventLine_)),
+         QStringLiteral("Events"), 1);
+}
+
+QString QueryWorkspace::currentEventCommand() const {
+  if (!displayingEvents_ || displayedGeneration_ != generation_) return {};
+  const auto *result = model_->result();
+  const auto index = table_->currentIndex();
+  if (!result || !index.isValid()) return {};
+  const auto row = static_cast<std::size_t>(index.row());
+  const auto *value = field(*result, row, {"lifecycle_from"});
+  const auto *command = value ? std::get_if<std::string>(value) : nullptr;
+  if (!command) return {};
+  return QString::fromStdString(*command);
+}
+
+void QueryWorkspace::useEvent(bool destination) {
+  auto command = currentEventCommand();
+  if (!command.startsWith(lifecyclePrefix) || !command.endsWith(u';')) return;
+  if (destination) {
+    if (generation_ != lifecycleStartGeneration_ || editor_->toPlainText().trimmed() != lifecycleStart_ ||
+        lifecycleStart_.isEmpty()) return;
+    command = lifecycleStart_.chopped(1) + QStringLiteral(" TO ") + command.mid(lifecyclePrefix.size());
+  } else {
+    lifecycleStart_ = command;
+    lifecycleStartGeneration_ = generation_;
+  }
+  editor_->setPlainText(command);
   editor_->setFocus();
 }
 
@@ -548,7 +636,7 @@ void QueryWorkspace::buildQuery() {
     statement = QStringLiteral("%1 %2").arg(prefixes.at(index), sqlLiteral(name->text()));
     if (!file->text().isEmpty()) statement += QStringLiteral(" FILE %1").arg(fromFile);
   }
-  if (index == 4) statement = QStringLiteral("LOCATE %1 LINE %2").arg(fromFile).arg(line->value());
+  if (index == 4) statement = QStringLiteral("LOCATE %1 LINE %2").arg(fromFile, QString::number(line->value()));
   if (index == 5) {
     statement = QStringLiteral("TRACE PARAMETER %1").arg(sqlLiteral(name->text()));
     if (!file->text().isEmpty()) statement += QStringLiteral(" FILE %1").arg(fromFile);
@@ -556,10 +644,11 @@ void QueryWorkspace::buildQuery() {
   }
   if (index == 6) {
     statement = QStringLiteral("LIFECYCLE FROM %1 LINE %2 COLUMN %3%4")
-                    .arg(fromFile).arg(line->value()).arg(column->value()).arg(symbol);
+                    .arg(fromFile, QString::number(line->value()), QString::number(column->value()), symbol);
     if (!target->text().isEmpty()) {
       statement += QStringLiteral(" TO %1 LINE %2 COLUMN %3")
-                       .arg(sqlLiteral(target->text())).arg(targetLine->value()).arg(targetColumn->value());
+                       .arg(sqlLiteral(target->text()), QString::number(targetLine->value()),
+                            QString::number(targetColumn->value()));
       if (!targetSymbol->text().isEmpty()) {
         statement += QStringLiteral(" SYMBOL %1").arg(sqlLiteral(targetSymbol->text()));
       }
@@ -691,6 +780,8 @@ void QueryWorkspace::showGuide() {
       "DEFINITIONS 'greet' FILE 'compose.js';\n"
       "CALLS TO 'frame';  CALLS FROM 'greet';\n"
       "LOCATE 'compose.js' LINE 5;\n"
+      "EVENTS 'badges.js' LINE 2;  Find the indexed event coordinates on an exact source line.\n"
+      "  Find events opens a picker. Select a usable row and load it as a lifecycle start or destination.\n"
       "TRACE PARAMETER :name IN 'greet' FILE 'compose.js' DEPTH 2;\n"
       "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22;\n"
       "  Optionally add TO 'path' LINE n COLUMN n [SYMBOL 'name'] before DEPTH.\n"
@@ -706,6 +797,20 @@ void QueryWorkspace::updateControls() {
   run_->setEnabled(running_ < maxRequests && !editor_->toPlainText().trimmed().isEmpty());
   const auto *item = history_->currentItem();
   copyStatus_->setEnabled(item && (item->parent() || item->childCount() > 0));
+  findEventsButton_->setEnabled(snapshot_ && !indexedPaths_.empty() && running_ < maxRequests);
+  useStartButton_->setVisible(displayingEvents_);
+  useDestinationButton_->setVisible(displayingEvents_);
+  format_->setVisible(!displayingEvents_);
+  const bool available = !currentEventCommand().isEmpty();
+  const bool editableStart = generation_ == lifecycleStartGeneration_ && !lifecycleStart_.isEmpty() &&
+                             editor_->toPlainText().trimmed() == lifecycleStart_;
+  useStartButton_->setEnabled(available);
+  useStartButton_->setToolTip(available ? QStringLiteral("Load the selected event as the lifecycle origin")
+      : (displayedGeneration_ != generation_ ? QStringLiteral("Find this event again on the current index")
+          : QStringLiteral("Choose an event with an available lifecycle selector")));
+  useDestinationButton_->setEnabled(available && editableStart);
+  useDestinationButton_->setToolTip(editableStart ? QStringLiteral("Add the selected event to the lifecycle draft")
+      : QStringLiteral("Set an event as the start before choosing a destination"));
   const auto *result = model_->result();
   sourceButton_->setEnabled(result && !selectedLocation(*result, false).path.isEmpty());
 }
@@ -805,6 +910,9 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
       const PackReceiver receive = [&](std::size_t index, const PackQuery &query, PackOutcome outcome) {
         Statement statement;
         statement.label = plain(query.sql, 65);
+        static const QRegularExpression events(QStringLiteral("^EVENTS\\b"),
+                                               QRegularExpression::CaseInsensitiveOption);
+        statement.events = events.match(QString::fromStdString(query.sql).trimmed()).hasMatch();
         statement.caseId = QString::fromStdString(pack_query_id(query, index));
         statement.source = QString::fromStdString(query.source);
         statement.line = query.line;
@@ -893,7 +1001,7 @@ void QueryWorkspace::finish(std::uint64_t id, std::vector<Statement> statements,
     item->setData(0, requestIdRole, QVariant::fromValue<qulonglong>(id));
     item->setData(0, statementIndexRole, static_cast<int>(index));
     item->setToolTip(0, statement.status == PackStatus::error ? plain(statement.error.toStdString(), 512)
-        : QStringLiteral("%1\n%2:%3").arg(statement.label, statement.source).arg(statement.line));
+        : QStringLiteral("%1\n%2:%3").arg(statement.label, statement.source, QString::number(statement.line)));
   }
   const bool strictFailure = request.strict && (truncated || !pack_coverage_complete(request.coverage));
   auto status = QStringLiteral("Done");
@@ -910,6 +1018,7 @@ void QueryWorkspace::finish(std::uint64_t id, std::vector<Statement> statements,
 }
 
 void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
+  displayingEvents_ = false;
   model_->show(nullptr);
   openSource_({}, generation_);
   output_->setCurrentWidget(notice_);
@@ -943,9 +1052,11 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
     return;
   }
   const auto &result = *statement.result;
+  displayingEvents_ = statement.events;
   const auto rendering = Clock::now();
-  const auto rows = result.rows.size() == 1 ? QStringLiteral("1 row")
-                    : QStringLiteral("%1 rows").arg(result.rows.size());
+  const auto rows = displayingEvents_ ? (result.rows.size() == 1 ? QStringLiteral("1 event")
+                       : QStringLiteral("%1 events").arg(result.rows.size()))
+      : (result.rows.size() == 1 ? QStringLiteral("1 row") : QStringLiteral("%1 rows").arg(result.rows.size()));
   auto status = QStringLiteral("%1 · %2 · %3").arg(meta, statement.caseId, rows);
   if (request.generation > 0 && !pack_coverage_complete(request.coverage)) {
     status += request.coverage.indexed_files == 0 ? QStringLiteral(" · Empty index") : QStringLiteral(" · Partial index");
@@ -961,11 +1072,21 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
   } else {
     output_->setCurrentWidget(table_);
     const auto font = table_->fontMetrics();
+    auto *header = table_->horizontalHeader();
+    // Put the event identity and UTF-8 byte column first, while retaining the native model order.
+    const std::vector<int> eventOrder{5, 4, 2, 7, 0, 1, 3, 6, 8};
+    const bool reorder = displayingEvents_ && model_->columnCount() == static_cast<int>(eventOrder.size());
+    for (int visual = 0; visual < model_->columnCount(); ++visual) {
+      const int logical = reorder ? eventOrder.at(static_cast<std::size_t>(visual)) : visual;
+      if (header->visualIndex(logical) != visual) header->moveSection(header->visualIndex(logical), visual);
+    }
     for (int column = 0; column < model_->columnCount(); ++column) {
       const auto name = model_->headerData(column, Qt::Horizontal, Qt::DisplayRole).toString();
       const auto width = font.horizontalAdvance(name) + 24;
       if (name == QStringLiteral("path") || name.endsWith(QStringLiteral("_path"))) {
         table_->setColumnWidth(column, std::max(width, 148));
+      } else if (displayingEvents_ && (name == QStringLiteral("symbol") || name == QStringLiteral("kind"))) {
+        table_->setColumnWidth(column, std::max(width, 89));
       } else if (name.contains(QStringLiteral("line")) || name.contains(QStringLiteral("column"))) {
         table_->setColumnWidth(column, std::max(width, 60));
       } else {

@@ -2,6 +2,7 @@
 
 #include "backend.hpp"
 
+#include <QStringList>
 #include <QThreadPool>
 #include <QWidget>
 
@@ -33,8 +34,7 @@ public:
                           std::function<void()> reload, QWidget *parent = nullptr);
   ~QueryWorkspace() override;
 
-  void setSnapshot(std::uint64_t generation, PackCoverage coverage,
-                   std::shared_ptr<const QuerySnapshot> snapshot);
+  void setSnapshot(const Workspace &workspace, std::shared_ptr<const QuerySnapshot> snapshot);
   void focusEditor();
   void runEditor();
 
@@ -45,6 +45,9 @@ private:
 
   void openScript();
   void buildQuery();
+  void findEvents();
+  void useEvent(bool destination);
+  [[nodiscard]] QString currentEventCommand() const;
   void configureBindings();
   void showText(const QString &title, const QString &text);
   void showGuide();
@@ -63,6 +66,12 @@ private:
   std::uint64_t nextId_ = 1;
   std::uint64_t generation_ = 0;
   PackCoverage coverage_;
+  QStringList indexedPaths_;
+  QString lastEventPath_;
+  int lastEventLine_ = 1;
+  QString lifecycleStart_;
+  std::uint64_t lifecycleStartGeneration_ = 0;
+  bool displayingEvents_ = false;
   int running_ = 0;
   std::shared_ptr<const QuerySnapshot> snapshot_;
   std::vector<std::unique_ptr<Request>> requests_;
@@ -79,6 +88,9 @@ private:
   QCheckBox *strict_ = nullptr;
   QPushButton *run_ = nullptr;
   QPushButton *bindingsButton_ = nullptr;
+  QPushButton *findEventsButton_ = nullptr;
+  QPushButton *useStartButton_ = nullptr;
+  QPushButton *useDestinationButton_ = nullptr;
   QPushButton *sourceButton_ = nullptr;
   QPushButton *copyStatus_ = nullptr;
   QTreeWidget *history_ = nullptr;

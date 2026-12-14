@@ -51,6 +51,20 @@ evidence that reaches that coordinate. Use **Help** for commands, examples,
 and the native version. An exact offline migration reference works before
 opening a folder. Legacy prototype flags remain CLI-only.
 
+## Find lifecycle events
+
+On the experimental desktop branch, **Find events** takes an exact indexed path
+and a source line. It opens the same event records as `EVENTS 'badges.js' LINE 2`
+against the [example project](../examples/events/). The event table prioritizes
+symbol, kind, and UTF-8 byte column. Select a row to highlight that event in
+source, then choose **Use as start** to load the native lifecycle query into the
+editor. To add a destination, leave that draft in the editor, find the second
+event, and choose **Use as destination**. Review the statement and run it when
+ready.
+
+Rows with unavailable or ambiguous selectors still link to source. Find the
+event again after reloading the index before using it in a lifecycle query.
+
 ## Reading the result
 
 The function selector includes the definition's line and UTF-8 byte column.
