@@ -91,4 +91,36 @@ TEST(LifecycleQuery, IndependentReadersCanStartTheFirstWalkTogether) {
   EXPECT_FALSE(first.empty());
   EXPECT_EQ(first, two.get());
 }
+TEST(LifecycleQuery, CycleIntoOriginKeepsAnExplicitSourceRow) {
+  sq::QueryEngine engine({sq::parse_file("again.js", "function again(x) { return again(x); }",
+                                         "javascript")});
+  const auto result = engine.query("LIFECYCLE FROM 'again.js' LINE 1 COLUMN 21");
+  ASSERT_GE(result.rows.size(), 3U);
+  const auto &source = result.rows.front();
+  EXPECT_EQ(std::get<std::int64_t>(source[0]), 0);
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(source[1]));
+  EXPECT_EQ(std::get<std::string>(source[2]), "source");
+  bool cycle = false;
+  for (const auto &row : result.rows) {
+    cycle |= std::get<std::int64_t>(row[0]) == 0 && std::get<std::string>(row[2]) == "cycle";
+  }
+  EXPECT_TRUE(cycle);
+}
+
+TEST(LifecycleQuery, KeepsThePathWhenTheDestinationWouldFallPastTheOutputCap) {
+  std::string text = "function feed(x) {\n";
+  for (int i = 0; i < 1001; ++i) {
+    text += "  log(x);\n";
+  }
+  text += "  done(x); }";
+  sq::QueryEngine engine({sq::parse_file("stack.js", text, "javascript")});
+  const auto result = engine.query(
+      "LIFECYCLE FROM 'stack.js' LINE 1 COLUMN 15 TO 'stack.js' LINE 1003 COLUMN 8");
+  ASSERT_EQ(result.rows.size(), 1000U);
+  EXPECT_TRUE(result.truncated);
+  EXPECT_EQ(std::get<std::string>(result.rows[0][2]), "source");
+  EXPECT_EQ(std::get<std::int64_t>(result.rows[1][1]), 0);
+  EXPECT_EQ(std::get<std::int64_t>(result.rows[1][7]), 1003);
+  EXPECT_EQ(std::get<std::string>(result.rows[1][12]), "destination");
+}
 } // namespace

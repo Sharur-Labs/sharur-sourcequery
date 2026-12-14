@@ -115,7 +115,8 @@ PackCoverage pack_coverage(const std::vector<SourceFile> &files, std::size_t dis
 }
 
 bool pack_coverage_complete(const PackCoverage &coverage) {
-  return coverage.parse_error_files == 0 && coverage.discovery_warnings == 0;
+  return coverage.indexed_files != 0 && coverage.parse_error_files == 0 &&
+         coverage.discovery_warnings == 0;
 }
 
 std::vector<PackQuery> parse_query_pack(std::string_view contents, std::string_view source) {
