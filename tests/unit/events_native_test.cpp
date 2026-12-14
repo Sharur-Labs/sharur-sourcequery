@@ -80,6 +80,55 @@ TEST(NativeEvents, AddsSymbolOnlyWhenItSelectsOneEvent) {
   EXPECT_EQ(walk.rows.front()[5], sq::Value(std::string("beta")));
 }
 
+TEST(NativeEvents, PreservesMultilineSymbolsWithoutOfferingUncopyableCommands) {
+  sq::QueryEngine engine({sq::parse_file("nested.js",
+                                         "function page(name) { render(label(\n"
+                                         "    name\n"
+                                         "  )); }\n"
+                                         "function label(x){return x;}\n",
+                                         "javascript")});
+  const auto events = engine.query("EVENTS 'nested.js' LINE 1");
+  ASSERT_EQ(events.rows.size(), 4U);
+  const auto &argument = events.rows[2];
+  const auto &call = events.rows[3];
+  EXPECT_EQ(argument[2], sq::Value(30));
+  EXPECT_EQ(argument[4], sq::Value(std::string("argument")));
+  EXPECT_EQ(argument[5], sq::Value(std::string("label(\n    name\n  )")));
+  EXPECT_EQ(argument[7], sq::Value(std::string("unavailable")));
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(argument[8]));
+
+  EXPECT_EQ(call[2], argument[2]);
+  EXPECT_EQ(call[4], sq::Value(std::string("call_result")));
+  EXPECT_EQ(call[7], sq::Value(std::string("ready")));
+  const auto &command = std::get<std::string>(call[8]);
+  EXPECT_EQ(command, "LIFECYCLE FROM 'nested.js' LINE 1 COLUMN 30 SYMBOL 'label';");
+  const auto call_walk = engine.query(command);
+  ASSERT_FALSE(call_walk.rows.empty());
+  EXPECT_EQ(call_walk.rows.front()[4], call[4]);
+
+  const auto argument_walk = engine.query(
+      "LIFECYCLE FROM 'nested.js' LINE 1 COLUMN 30 SYMBOL :symbol;", {{"symbol", argument[5]}});
+  ASSERT_FALSE(argument_walk.rows.empty());
+  EXPECT_EQ(argument_walk.rows.front()[4], argument[4]);
+}
+
+TEST(NativeEvents, TabInPathKeepsTypedAnchorButOmitsTheCommand) {
+  const std::string path = "tab\tpath.js";
+  sq::QueryEngine engine({sq::parse_file(path, "function label(x){return x;}\n", "javascript")});
+  const sq::Bindings bindings{{"path", path}};
+  const auto result = engine.query("EVENTS :path LINE 1", bindings);
+  ASSERT_EQ(result.rows.size(), 2U);
+  for (const auto &row : result.rows) {
+    EXPECT_EQ(row[0], sq::Value(path));
+    EXPECT_EQ(row[7], sq::Value(std::string("unavailable")));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(row[8]));
+  }
+  const auto walk = engine.query("LIFECYCLE FROM :path LINE 1 COLUMN 16;", bindings);
+  ASSERT_FALSE(walk.rows.empty());
+  EXPECT_EQ(walk.rows.front()[6], sq::Value(path));
+  EXPECT_EQ(walk.rows.front()[4], sq::Value(std::string("parameter")));
+}
+
 TEST(NativeEvents, SkipsInactiveAnchorsAfterAModeledReturn) {
   sq::QueryEngine engine({sq::parse_file("badge.js",
                                          "function badge(title) {\n"

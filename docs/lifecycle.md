@@ -62,10 +62,23 @@ LIFECYCLE FROM 'badges.js' LINE 2 COLUMN 30;
 `EVENTS` reports active parameters, assignments, call results, call arguments
 and returns from the same graph used by `LIFECYCLE`. It skips events that
 are inactive in the model, such as statements after an unconditional return.
-A ready command
-includes `SYMBOL` when a symbol selects exactly one of several events at
-the same byte position. An ambiguous event has an `ambiguous` status and a
-null command. Lines with no modeled anchor events return zero rows.
+A ready command includes `SYMBOL` when a symbol selects exactly one of
+several events at the same byte position. An ambiguous event has an
+`ambiguous` status and a null command. Lines with no modeled anchor
+events return zero rows.
+
+If the terminal would escape a required path or symbol, the command is
+null and the status is `unavailable`. Use a named binding for the exact
+text. For example, a tab in a path can be represented in a JSON-quoted
+shell binding.
+
+```text
+.param path="tab\tpath.js"
+LIFECYCLE FROM :path LINE 1 COLUMN 16;
+```
+
+Use the same technique with `SYMBOL :symbol` if a required symbol contains
+newlines. The JSON escape `\n` supplies a newline to the binding.
 
 ## Reading the results
 

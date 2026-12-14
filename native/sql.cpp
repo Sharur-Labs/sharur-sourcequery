@@ -1,5 +1,6 @@
 #include "sql.hpp"
 
+#include "cli.hpp"
 #include "flow.hpp"
 #include "trace.hpp"
 
@@ -552,12 +553,17 @@ struct QueryEngine::Lifetime {
       }
       return quoted + '\'';
     };
+    // Only offer literals the shell can display without changing their bytes.
+    const auto copyable = [](std::string_view value) {
+      return detail::display_text(value, std::string_view::npos) == value;
+    };
+    const bool copyable_path = copyable(request.path);
     std::size_t remaining = max_result_bytes;
     for (const auto &event : events.sites) {
       std::optional<std::string> from;
       std::string_view status = "ambiguous";
       if (!event.ambiguous) {
-        if (event.needs_symbol && event.symbol.find('\0') != std::string_view::npos) {
+        if (!copyable_path || (event.needs_symbol && !copyable(event.symbol))) {
           status = "unavailable";
         } else {
           status = "ready";
