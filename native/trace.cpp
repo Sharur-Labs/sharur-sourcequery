@@ -150,7 +150,7 @@ std::int64_t read_integer(Token token, std::string_view clause, std::int64_t min
 
 void add_order_and_limit(std::string &sql, const Bindings &bindings, std::string_view order) {
   const auto limit = bindings.find("limit");
-  // A LIMIT 0 lookahead checks existence without sorting rows that will never be displayed.
+  // There is no output to sort for LIMIT 0.
   if (limit == bindings.end() || std::get<std::int64_t>(limit->second) != 0) {
     sql += order;
   }
