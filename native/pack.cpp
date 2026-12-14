@@ -4,6 +4,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <future>
 #include <set>
@@ -51,6 +52,29 @@ void read_id(std::string_view comment, std::string &id, std::string_view source,
   id = requested;
 }
 
+void read_expect_rows(std::string_view comment, std::optional<std::int64_t> &expected_rows,
+                      std::string_view source, std::size_t line) {
+  constexpr std::string_view prefix = "expect-rows:";
+  const auto text = trim(comment);
+  if (text.substr(0, prefix.size()) != prefix) {
+    return;
+  }
+  if (expected_rows.has_value()) {
+    pack_error(source, line, "more than one row expectation before a statement");
+  }
+  const auto requested = trim(text.substr(prefix.size()));
+  if (!requested.empty() && requested.front() >= '0' && requested.front() <= '9') {
+    std::int64_t count = 0;
+    const auto *end = requested.data() + requested.size();
+    const auto parsed = std::from_chars(requested.data(), end, count);
+    if (parsed.ec == std::errc{} && parsed.ptr == end) {
+      expected_rows = count;
+      return;
+    }
+  }
+  pack_error(source, line, "expect-rows must be a nonnegative 64-bit decimal integer");
+}
+
 std::size_t quoted_end(std::string_view contents, std::size_t start) {
   const char opener = contents[start];
   const char closer = opener == '[' ? ']' : opener;
@@ -66,11 +90,13 @@ std::size_t quoted_end(std::string_view contents, std::size_t start) {
 }
 
 void append_statement(std::vector<PackQuery> &queries, std::string sql, std::string_view source,
-                      std::size_t line, std::string &id) {
+                      std::size_t line, std::string &id,
+                      std::optional<std::int64_t> &expected_rows) {
   if (queries.size() >= max_pack_queries) {
     pack_error(source, line, "query pack exceeds 256 statements");
   }
-  queries.push_back({std::move(sql), std::string(source), line, std::exchange(id, {})});
+  queries.push_back({std::move(sql), std::string(source), line, std::exchange(id, {}),
+                     std::exchange(expected_rows, std::nullopt)});
 }
 
 PackOutcome execute(QueryEngine &engine, const Bindings &bindings, const PackQuery &query) {
@@ -119,7 +145,67 @@ bool pack_coverage_complete(const PackCoverage &coverage) {
          coverage.discovery_warnings == 0;
 }
 
-std::vector<PackQuery> parse_query_pack(std::string_view contents, std::string_view source) {
+void require_pack_expectations(const std::vector<PackQuery> &queries) {
+  if (std::none_of(queries.begin(), queries.end(),
+                   [](const PackQuery &query) { return query.expected_rows.has_value(); })) {
+    throw std::invalid_argument("Checking row expectations requires at least one -- expect-rows: N "
+                                "comment before a statement");
+  }
+}
+
+std::optional<PackExpectation> pack_expectation(const PackQuery &query, const PackOutcome &outcome,
+                                                const PackCoverage &coverage) {
+  if (!query.expected_rows.has_value()) {
+    return std::nullopt;
+  }
+  const auto expected = *query.expected_rows;
+  const auto *result = std::get_if<Result>(&outcome);
+  if (result == nullptr) {
+    return PackExpectation{PackExpectationStatus::incomplete, expected, std::nullopt,
+                           "query error"};
+  }
+  const auto returned = static_cast<std::int64_t>(result->rows.size());
+  if (result->truncated) {
+    return PackExpectation{PackExpectationStatus::incomplete, expected, returned,
+                           "truncated result"};
+  }
+  if (!pack_coverage_complete(coverage)) {
+    return PackExpectation{PackExpectationStatus::incomplete, expected, returned,
+                           "incomplete index"};
+  }
+  const auto status =
+      returned == expected ? PackExpectationStatus::passed : PackExpectationStatus::failed;
+  return PackExpectation{status, expected, returned, {}};
+}
+
+std::string_view pack_expectation_status_name(PackExpectationStatus status) {
+  switch (status) {
+  case PackExpectationStatus::passed:
+    return "passed";
+  case PackExpectationStatus::failed:
+    return "failed";
+  case PackExpectationStatus::incomplete:
+    return "incomplete";
+  }
+  return "incomplete";
+}
+
+std::string pack_expectation_message(const PackExpectation &expectation) {
+  auto message = "Row expectation " +
+                 std::string(pack_expectation_status_name(expectation.status)) + " (expected " +
+                 std::to_string(expectation.expected_rows);
+  message += expectation.actual_rows.has_value()
+                 ? ", returned " + std::to_string(*expectation.actual_rows)
+                 : ", row count unavailable";
+  if (!expectation.reason.empty()) {
+    message += ", ";
+    message += expectation.reason;
+  }
+  return message + ')';
+}
+
+std::vector<PackQuery> parse_query_pack(std::string_view contents, std::string_view source,
+                                        bool check_expectations) {
   if (contents.size() > max_pack_bytes) {
     pack_error(source, 1, "query pack exceeds 1 MiB");
   }
@@ -136,6 +222,7 @@ std::vector<PackQuery> parse_query_pack(std::string_view contents, std::string_v
   std::size_t start_line = 1;
   std::vector<PackQuery> queries;
   std::string id;
+  std::optional<std::int64_t> expected_rows;
   const auto advance = [&](std::size_t next) {
     const auto consumed = contents.substr(offset, next - offset);
     line += static_cast<std::size_t>(std::count(consumed.begin(), consumed.end(), '\n'));
@@ -147,7 +234,11 @@ std::vector<PackQuery> parse_query_pack(std::string_view contents, std::string_v
     if (prefix == "--") {
       const auto end = std::min(contents.find('\n', offset + 2), contents.size());
       if (start == std::string_view::npos) {
-        read_id(contents.substr(offset + 2, end - offset - 2), id, source, line);
+        const auto comment = contents.substr(offset + 2, end - offset - 2);
+        read_id(comment, id, source, line);
+        if (check_expectations) {
+          read_expect_rows(comment, expected_rows, source, line);
+        }
       }
       advance(end);
       continue;
@@ -168,7 +259,7 @@ std::vector<PackQuery> parse_query_pack(std::string_view contents, std::string_v
       if (start != std::string_view::npos) {
         std::string statement(contents.substr(start, offset + 1 - start));
         if (sqlite3_complete(statement.c_str()) != 0) {
-          append_statement(queries, std::move(statement), source, start_line, id);
+          append_statement(queries, std::move(statement), source, start_line, id, expected_rows);
           start = std::string_view::npos;
         }
       }
@@ -193,14 +284,17 @@ std::vector<PackQuery> parse_query_pack(std::string_view contents, std::string_v
     }
   }
   if (start != std::string_view::npos) {
-    append_statement(queries, std::string(contents.substr(start)), source, start_line, id);
+    append_statement(queries, std::string(contents.substr(start)), source, start_line, id,
+                     expected_rows);
   } else if (!id.empty()) {
     pack_error(source, line, "query ID must precede a statement");
+  } else if (expected_rows.has_value()) {
+    pack_error(source, line, "row expectation must precede a statement");
   }
   return queries;
 }
 
-std::vector<PackQuery> read_query_pack(const std::filesystem::path &path) {
+std::vector<PackQuery> read_query_pack(const std::filesystem::path &path, bool check_expectations) {
   std::ifstream stream(path, std::ios::binary);
   const auto source = path.string();
   if (!stream) {
@@ -215,7 +309,7 @@ std::vector<PackQuery> read_query_pack(const std::filesystem::path &path) {
   if (stream.bad() || !stream.eof()) {
     pack_error(source, 1, "could not read query pack");
   }
-  auto queries = parse_query_pack(contents, source);
+  auto queries = parse_query_pack(contents, source, check_expectations);
   if (queries.empty()) {
     pack_error(source, 1, "query pack contains no statements");
   }

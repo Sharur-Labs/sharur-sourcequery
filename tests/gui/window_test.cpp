@@ -780,6 +780,95 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   std::cout << "Desktop query parity passed for typed values, navigation, trace tree/table, strict pack records, retained generations and lifecycle coordinates.\n";
 }
 
+void verifyRowExpectations(const QString &binary) {
+  QTemporaryDir project;
+  QTemporaryDir pack;
+  require(project.isValid() && pack.isValid(), "Could not create row expectation fixtures");
+  const QDir root(project.path());
+  write(root, "cards.js", "function browse(label) { render(label); }\n");
+  const auto script = QStringLiteral("-- id: render\n-- expect-rows: 1\nCALLS TO 'render';\n"
+                                     "-- id: preview\n-- expect-rows: 0\nCALLS TO 'preview';\n");
+  write(QDir(pack.path()), "counts.sql", script.toUtf8());
+  const auto path = QDir(pack.path()).filePath(QStringLiteral("counts.sql"));
+  sq::gui::Window window(sq::gui::makeBackend());
+  window.show();
+  window.activateWindow();
+  auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  tabs.setCurrentWidget(&control<QWidget>(window, "queryWorkspace"));
+  auto &metadata = control<QLabel>(window, "queryMetadata");
+  auto &expectations = control<QCheckBox>(window, "queryExpectations");
+  auto &history = control<QTreeWidget>(window, "queryHistory");
+  auto &editor = control<QPlainTextEdit>(window, "queryEditor");
+  require(!expectations.isChecked() && !expectations.accessibleName().isEmpty(),
+          "Row expectations must be accessible and opt-in");
+
+  window.openWorkspace(project.path());
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 1")); },
+          "Row expectation fixture did not index");
+  QTimer::singleShot(0, &window, [&] {
+    if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+      dialog->selectFile(path);
+      QMetaObject::invokeMethod(dialog, "accept");
+    }
+  });
+  control<QPushButton>(window, "openQueryScript").click();
+  require(editor.toPlainText() == script, "Expectations were not loaded from the pack");
+
+  const auto compare = [&](int jobs, const QString &summary, int expectedExit,
+                           const QString &statementStatus) {
+    control<QSpinBox>(window, "queryJobs").setValue(jobs);
+    control<QPushButton>(window, "runQuery").click();
+    auto *request = history.topLevelItem(0);
+    waitFor([&] { return request->childCount() == 2; }, "Row expectation request did not finish");
+    require(request->text(1) == summary && request->child(0)->text(1) == statementStatus,
+            "Desktop did not show the row expectation outcome");
+    if (expectations.isChecked()) {
+      require(request->child(0)->toolTip(0).contains(QStringLiteral("expected 1, returned")),
+              "Desktop did not show the expected and returned counts");
+    }
+    control<QPushButton>(window, "copyQueryStatus").click();
+    const auto guiRecords = QApplication::clipboard()->text().toUtf8().trimmed().split('\n');
+
+    QProcess cli;
+    QStringList arguments{project.path(), QStringLiteral("--pack"), path, QStringLiteral("--jobs"),
+                          QString::number(jobs), QStringLiteral("--status-json")};
+    if (expectations.isChecked()) arguments.push_back(QStringLiteral("--check-expectations"));
+    cli.start(binary, arguments);
+    require(cli.waitForFinished(5000) && cli.exitCode() == expectedExit,
+            "CLI row expectation exit status differs");
+    const auto cliRecords = cli.readAllStandardOutput().trimmed().split('\n');
+    require(guiRecords.size() == 3 && guiRecords.size() == cliRecords.size(),
+            "Row expectation status count differs");
+    for (qsizetype i = 0; i < cliRecords.size(); ++i) {
+      require(QJsonDocument::fromJson(guiRecords.at(i)) == QJsonDocument::fromJson(cliRecords.at(i)),
+              "Desktop and CLI row expectation status records differ");
+    }
+  };
+
+  compare(1, QStringLiteral("Done"), 0, QStringLiteral("ok"));
+  expectations.setFocus();
+  QTest::keyClick(&expectations, Qt::Key_Space);
+  require(expectations.isChecked(), "The row expectation checkbox could not be enabled by keyboard");
+  for (const auto jobs : {1, 3}) {
+    compare(jobs, QStringLiteral("Expectations passed"), 0, QStringLiteral("ok · expectation passed"));
+  }
+
+  write(root, "cards.js", "function browse(label) { preview(label); }\n");
+  window.openWorkspace(project.path());
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 2")); },
+          "Changed fixture did not index");
+  for (const auto jobs : {1, 3}) {
+    compare(jobs, QStringLiteral("Expectations failed"), 1, QStringLiteral("ok · expectation failed"));
+  }
+
+  write(root, "partial.py", "def broken(:\n  pass\n");
+  window.openWorkspace(project.path());
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 3")); },
+          "Partial fixture did not index");
+  compare(3, QStringLiteral("Expectations incomplete"), 1, QStringLiteral("ok · expectation incomplete"));
+  std::cout << "Desktop row expectations match the CLI across readers and coverage states.\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -799,6 +888,7 @@ int main(int argc, char **argv) {
     verifyWidgets(fixture.path(), images);
     verifyStress(fixture.path());
     verifyQueryWorkspace(args.at(1), fixture.path(), images);
+    verifyRowExpectations(args.at(1));
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "GUI A/B failed: " << error.what() << '\n';

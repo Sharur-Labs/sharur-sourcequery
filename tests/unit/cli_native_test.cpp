@@ -238,6 +238,92 @@ TEST_F(NativeCliTest, StrictModeRejectsResultTruncationButAllowsExplicitLimits) 
   EXPECT_NE(limited.output.find("\"rows\":0"), std::string::npos);
 }
 
+TEST_F(NativeCliTest, RowExpectationsDetectChangedResultsAtMultipleWorkerCounts) {
+  write("cards.js", "function browse(label) { render(label); }\n");
+  write("checks.sql", "-- id: render\n-- expect-rows: 1\nCALLS TO 'render';\n"
+                      "-- id: preview\n-- expect-rows: 0\nCALLS TO 'preview';\n");
+  const auto path = (root_ / "checks.sql").string();
+  const auto checked = [&](const char *jobs) {
+    return invoke({"--pack", path, "--check-expectations", "--status-json", "--jobs", jobs});
+  };
+  const auto serial = checked("1");
+  const auto parallel = checked("3");
+  ASSERT_EQ(serial.status, 0) << serial.errors;
+  EXPECT_EQ(parallel.status, 0) << parallel.errors;
+  EXPECT_EQ(serial.output, parallel.output);
+  EXPECT_NE(
+      serial.output.find(R"("expectation":{"status":"passed","expected_rows":1,"actual_rows":1})"),
+      std::string::npos);
+  EXPECT_NE(
+      serial.output.find(R"("expectation":{"status":"passed","expected_rows":0,"actual_rows":0})"),
+      std::string::npos);
+
+  write("cards.js", "function browse(label) { preview(label); }\n");
+  const auto unchecked = invoke({"--pack", path, "--strict", "--status-json"});
+  EXPECT_EQ(unchecked.status, 0) << unchecked.errors;
+  EXPECT_EQ(unchecked.output.find("expectation"), std::string::npos);
+  const auto failed = checked("3");
+  EXPECT_EQ(failed.status, 1);
+  EXPECT_EQ(failed.output, checked("1").output);
+  EXPECT_NE(failed.output.find(R"("id":"render","index":1,"status":"ok")"), std::string::npos);
+  EXPECT_NE(
+      failed.output.find(R"("expectation":{"status":"failed","expected_rows":1,"actual_rows":0})"),
+      std::string::npos);
+  EXPECT_NE(
+      failed.output.find(R"("expectation":{"status":"failed","expected_rows":0,"actual_rows":1})"),
+      std::string::npos);
+  EXPECT_NE(failed.errors.find("Row expectation failed (expected 1, returned 0)"),
+            std::string::npos);
+}
+
+TEST_F(NativeCliTest, RowExpectationsRequireCompleteEvidence) {
+  write("cards.js", "function browse(label) { render(label); }\n");
+  write("checks.sql", "-- expect-rows: 1000\n"
+                      "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1001) "
+                      "SELECT x FROM n;\n"
+                      "-- expect-rows: 0\nSELECT missing FROM files;\n");
+  const auto path = (root_ / "checks.sql").string();
+  const auto checked = [&] {
+    return invoke({"--pack", path, "--check-expectations", "--status-json", "--jobs", "2"});
+  };
+  const auto unavailable = checked();
+  EXPECT_EQ(unavailable.status, 1);
+  EXPECT_NE(
+      unavailable.output.find(
+          R"("status":"incomplete","expected_rows":1000,"actual_rows":1000,"reason":"truncated result")"),
+      std::string::npos);
+  EXPECT_NE(
+      unavailable.output.find(
+          R"("status":"incomplete","expected_rows":0,"actual_rows":null,"reason":"query error")"),
+      std::string::npos);
+
+  write("partial.py", "def broken(:\n  pass\n");
+  write("skipped.js", std::string(1, static_cast<char>(0xff)));
+  write("checks.sql", "-- expect-rows: 0\nSELECT path FROM files WHERE 0;\n");
+  const auto partial = checked();
+  EXPECT_EQ(partial.status, 1);
+  EXPECT_NE(
+      partial.output.find(
+          R"("status":"incomplete","expected_rows":0,"actual_rows":0,"reason":"incomplete index")"),
+      std::string::npos);
+  EXPECT_NE(
+      partial.errors.find("Row expectation incomplete (expected 0, returned 0, incomplete index)"),
+      std::string::npos);
+}
+
+TEST_F(NativeCliTest, RowExpectationOptInRequiresAnAnnotatedPack) {
+  const auto standalone = invoke({"--check-expectations", "-q", "SELECT 1"});
+  EXPECT_NE(standalone.status, 0);
+  EXPECT_NE(standalone.errors.find("--check-expectations requires --pack"), std::string::npos);
+
+  write("missing.sql", "-- expect-row: 1\nSELECT 1;\n");
+  const auto path = (root_ / "missing.sql").string();
+  const auto rejected = invoke({"--pack", path, "--check-expectations"});
+  EXPECT_NE(rejected.status, 0);
+  EXPECT_NE(rejected.errors.find("requires at least one -- expect-rows:"), std::string::npos);
+  EXPECT_TRUE(rejected.output.empty());
+}
+
 TEST_F(NativeCliTest, PipedStatementsAndBindings) {
   const auto result = invoke({}, ".help\n"
                                  ".param title=blue;berry\n"
