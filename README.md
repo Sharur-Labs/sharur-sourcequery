@@ -34,6 +34,12 @@ that alias into `display(label)`. Run one statement with `-q`, or
 start the shell with a directory as its first argument. Without arguments,
 `build/sourcequery` opens the current directory.
 
+Run several checks against one index with a query pack.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql --jobs 2
+```
+
 Supply `DEPTH` to follow a parameter across resolved calls. This trace
 starts at `greet(name)` in `compose.js`, follows `addSalutation(person)` in
 `salutation.js`, and ends at `frame(text)` in `frame.js`.

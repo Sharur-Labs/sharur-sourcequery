@@ -84,6 +84,26 @@ TEST_F(SmokeTest, NoArgumentsReadsQueriesFromStdin) {
   EXPECT_NE(r.output.find("query-ready"), std::string::npos) << r.output;
 }
 
+TEST_F(SmokeTest, QueryPackReportsErrorsAndRunsLaterQueries) {
+  const auto pack = root_ / "checks pack.sql";
+  std::ofstream(pack) << "-- SQL pack with a middle failure\n"
+                         "SELECT 'before; failure' AS first;\n"
+                         "SELECT missing FROM files;\n"
+                         "SELECT 'recovered' AS last;\n";
+  const RunResult r = run({src_.string(), "--pack", pack.string(), "--jobs", "2"});
+  EXPECT_EQ(r.exit_status, 1) << r.output;
+  const auto first = r.output.find("== Query 1 (");
+  const auto failure = r.output.find("error: Query 2 (");
+  const auto last = r.output.find("== Query 3 (");
+  ASSERT_NE(first, std::string::npos) << r.output;
+  ASSERT_NE(failure, std::string::npos) << r.output;
+  ASSERT_NE(last, std::string::npos) << r.output;
+  EXPECT_LT(first, failure) << r.output;
+  EXPECT_LT(failure, last) << r.output;
+  EXPECT_NE(r.output.find("before; failure"), std::string::npos) << r.output;
+  EXPECT_NE(r.output.find("recovered"), std::string::npos) << r.output;
+}
+
 TEST_F(SmokeTest, FollowsAParameterThroughTwoFiles) {
   std::ofstream(src_ / "send.cpp") << "void send(int x) { int label = x; render(label); }\n";
   std::ofstream(src_ / "sub" / "render.cpp") << "void render(int text) { display(text); }\n";
