@@ -1,5 +1,6 @@
 #include "window.hpp"
 
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QCheckBox>
@@ -379,6 +380,73 @@ private:
   const sq::gui::Location location_{QStringLiteral("a.py"), 1, 1};
   const std::shared_ptr<SlowIndexState> slow_;
 };
+
+void verifyCapturedContextWorkspace() {
+  QTemporaryDir directory;
+  require(directory.isValid(), "Could not create context fixture directory");
+  const auto name = QStringLiteral("gallery%1\u00a0note.js");
+  const auto writeCard = [&](const QByteArray &callee) {
+    QFile file(QDir(directory.path()).filePath(name));
+    require(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "Could not write context fixture");
+    file.write("// Original gallery heading\n\nfunction display(text) { return text; }\n"
+               "function render(title) {\n  " + callee + "(title);\n}\n");
+  };
+  writeCard("display");
+  sq::gui::Window window(sq::gui::makeBackend());
+  window.show();
+  auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  tabs.setCurrentWidget(&control<QWidget>(window, "queryWorkspace"));
+  auto &capture = control<QCheckBox>(window, "captureSourceContext");
+  require(!capture.isChecked(), "Source context capture was enabled by default");
+  capture.setChecked(true);
+  window.openWorkspace(directory.path());
+  auto &reload = control<QPushButton>(window, "reloadWorkspace");
+  waitFor([&] { return reload.isEnabled(); }, "Context fixture index did not finish");
+
+  auto &editor = control<QPlainTextEdit>(window, "queryEditor");
+  auto &run = control<QPushButton>(window, "runQuery");
+  auto &history = control<QTreeWidget>(window, "queryHistory");
+  auto &tree = control<QTreeWidget>(window, "queryTree");
+  auto &table = control<QTableView>(window, "queryResults");
+  editor.setPlainText(QStringLiteral("TRACE PARAMETER 'title' IN 'render' FILE '%1' DEPTH 2;").arg(name));
+  run.click();
+  auto *traceRequest = history.topLevelItem(0);
+  waitFor([&] { return traceRequest->childCount() == 1 && tree.topLevelItemCount() == 1; },
+          "Context fixture trace did not finish");
+  auto *origin = tree.topLevelItem(0);
+  require(origin->childCount() == 1, "Context fixture trace lost its call");
+  tree.setCurrentItem(origin->child(0));
+  auto &context = control<QAction>(window, "queryContextHere");
+  context.trigger();
+  const auto command = QStringLiteral("CONTEXT '%1' LINE 5;").arg(name);
+  require(editor.document()->toRawText() == command, "Context action changed the literal source path");
+
+  writeCard("changed");
+  run.click();
+  auto *contextRequest = history.topLevelItem(0);
+  waitFor([&] { return contextRequest->childCount() == 1; }, "Context query did not finish");
+  const auto *model = table.model();
+  require(model->rowCount() == 6 && model->index(3, 1).data().toString().contains("display(title)") &&
+              model->index(3, 2).data().toString() == QStringLiteral("1"),
+          "Qt did not show the selected original source from the indexed snapshot");
+
+  reload.click();
+  waitFor([&] { return reload.isEnabled(); }, "Context fixture reload did not finish");
+  history.setCurrentItem(traceRequest->child(0));
+  tree.setCurrentItem(tree.topLevelItem(0)->child(0));
+  editor.setPlainText(QStringLiteral("OVERVIEW;"));
+  context.trigger();
+  require(editor.document()->toRawText() == QStringLiteral("OVERVIEW;"),
+          "An earlier generation silently loaded context from the current index");
+
+  editor.setPlainText(command);
+  run.click();
+  contextRequest = history.topLevelItem(0);
+  waitFor([&] { return contextRequest->childCount() == 1; }, "Reloaded context query did not finish");
+  require(model->index(3, 1).data().toString().contains("changed(title)"),
+          "Reload did not capture the replacement source");
+  std::cout << "Desktop source context passed for indexed bytes, literal paths and stale results.\n";
+}
 
 void verifyStress(const QString &directory) {
   {
@@ -797,6 +865,7 @@ int main(int argc, char **argv) {
     sq::gui::applyAppearance();
     verifyUnicodePositions();
     verifyWidgets(fixture.path(), images);
+    verifyCapturedContextWorkspace();
     verifyStress(fixture.path());
     verifyQueryWorkspace(args.at(1), fixture.path(), images);
     return 0;

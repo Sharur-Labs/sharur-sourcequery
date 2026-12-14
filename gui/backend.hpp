@@ -73,6 +73,9 @@ class Backend {
 public:
   virtual ~Backend() = default;
   virtual Workspace index(const QString &directory) = 0;
+  virtual Workspace indexWithContext(const QString &) {
+    throw QueryError("Source context capture is unavailable in this workspace.");
+  }
   virtual TraceResult trace(const Parameter &parameter, int depth) = 0;
   [[nodiscard]] virtual std::shared_ptr<const QuerySnapshot> snapshot() const { return {}; }
 };

@@ -2,6 +2,7 @@
 #include "window.hpp"
 
 #include "../native/cli.hpp"
+#include "../native/context.hpp"
 #include "../native/pack.hpp"
 
 #include <QAbstractTableModel>
@@ -82,6 +83,11 @@ QFont editorFont() {
                   : QFontDatabase::systemFont(QFontDatabase::FixedFont);
   font.setPixelSize(13);
   return font;
+}
+
+QString inputText(const QPlainTextEdit &edit) {
+  // Qt's plain-text convenience API folds non-breaking spaces into ordinary spaces.
+  return edit.document()->toRawText().replace(QChar::ParagraphSeparator, u'\n');
 }
 
 QString typeOf(const Value &value) {
@@ -200,6 +206,12 @@ public:
 
   QVariant data(const QModelIndex &index, int role) const override {
     if (!index.isValid() || !result_) return {};
+    if (result_->source_context && (role == Qt::DisplayRole || role == Qt::ToolTipRole)) {
+      const auto &value = result_->rows.at(static_cast<std::size_t>(index.row()))
+                              .at(static_cast<std::size_t>(index.column()));
+      const auto text = displayValue(value, std::numeric_limits<std::size_t>::max());
+      return role == Qt::DisplayRole ? text : QStringLiteral("%1 · %2").arg(typeOf(value), text);
+    }
     const auto &value = result_->rows.at(static_cast<std::size_t>(index.row()))
                             .at(static_cast<std::size_t>(index.column()));
     if (role == Qt::DisplayRole) return displayValue(value);
@@ -262,6 +274,11 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   toolbar->addWidget(help);
   toolbar->addStretch();
   toolbar->addWidget(generationLabel_);
+  captureContext_ = new QCheckBox(QStringLiteral("Capture context"));
+  captureContext_->setObjectName(QStringLiteral("captureSourceContext"));
+  captureContext_->setToolTip(QStringLiteral("Capture limited original source for CONTEXT the next "
+                                              "time you open or reload a project."));
+  toolbar->addWidget(captureContext_);
   layout->addLayout(toolbar);
 
   auto *vertical = new QSplitter(Qt::Vertical);
@@ -422,6 +439,15 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   table_->setContextMenuPolicy(Qt::ActionsContextMenu);
   auto *openTarget = table_->addAction(QStringLiteral("Open target or origin source"));
   connect(openTarget, &QAction::triggered, this, [this] { openSelectedLocation(true); });
+  traceTree_->setContextMenuPolicy(Qt::ActionsContextMenu);
+  auto *contextHere = table_->addAction(QStringLiteral("Load context query for this location"));
+  auto *contextTarget = table_->addAction(QStringLiteral("Load context query for target or origin"));
+  contextHere->setObjectName(QStringLiteral("queryContextHere"));
+  contextTarget->setObjectName(QStringLiteral("queryContextTarget"));
+  traceTree_->addAction(contextHere);
+  traceTree_->addAction(contextTarget);
+  connect(contextHere, &QAction::triggered, this, [this] { loadSourceContext(false); });
+  connect(contextTarget, &QAction::triggered, this, [this] { loadSourceContext(true); });
   auto *copy = new QShortcut(QKeySequence::Copy, table_);
   copy->setContext(Qt::WidgetWithChildrenShortcut);
   connect(copy, &QShortcut::activated, this, &QueryWorkspace::copySelectedCells);
@@ -454,6 +480,8 @@ void QueryWorkspace::setSnapshot(std::uint64_t generation, PackCoverage coverage
 
 void QueryWorkspace::focusEditor() { editor_->setFocus(); }
 
+bool QueryWorkspace::captureSourceContext() const { return captureContext_->isChecked(); }
+
 void QueryWorkspace::openScript() {
   const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("Open a query script"), {},
                                                  QStringLiteral("SQL scripts (*.sql);;All files (*)"));
@@ -484,7 +512,8 @@ void QueryWorkspace::buildQuery() {
   command->setObjectName(QStringLiteral("builderCommand"));
   command->addItems({QStringLiteral("Overview"), QStringLiteral("Definitions"), QStringLiteral("Calls to"),
                      QStringLiteral("Calls from"), QStringLiteral("Locate"), QStringLiteral("Parameter trace"),
-                     QStringLiteral("Lifecycle"), QStringLiteral("Offline API reference")});
+                     QStringLiteral("Lifecycle"), QStringLiteral("Offline API reference"),
+                     QStringLiteral("Source context")});
   form->addRow(QStringLiteral("Command"), command);
   auto *name = new QLineEdit;
   auto *file = new QLineEdit;
@@ -502,6 +531,10 @@ void QueryWorkspace::buildQuery() {
   auto *targetSymbol = new QLineEdit;
   auto *depth = makeStepper();
   depth->setObjectName(QStringLiteral("builderDepth"));
+  auto *radius = makeStepper();
+  radius->setObjectName(QStringLiteral("builderRadius"));
+  radius->setRange(0, max_context_radius);
+  radius->setValue(default_context_radius);
   for (auto *coordinate : {line, column, targetLine, targetColumn}) coordinate->setRange(1, 2'000'000'000);
   depth->setRange(1, 64);
   depth->setValue(3);
@@ -515,21 +548,23 @@ void QueryWorkspace::buildQuery() {
   form->addRow(QStringLiteral("Destination byte column"), targetColumn);
   form->addRow(QStringLiteral("Destination symbol (optional)"), targetSymbol);
   form->addRow(QStringLiteral("Depth"), depth);
+  form->addRow(QStringLiteral("Context radius"), radius);
   auto *actions = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
   actions->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Load in editor"));
   form->addRow(actions);
   connect(actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
   connect(actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
   const auto fields = [=, &dialog](int index) {
-    form->setRowVisible(name, index != 0 && index != 4);
+    form->setRowVisible(name, index != 0 && index != 4 && index != 8);
     form->setRowVisible(file, index != 0 && index != 7);
-    form->setRowVisible(line, index == 4 || index == 6);
+    form->setRowVisible(line, index == 4 || index == 6 || index == 8);
     form->setRowVisible(column, index == 6);
     form->setRowVisible(target, index == 6);
     form->setRowVisible(targetLine, index == 6);
     form->setRowVisible(targetColumn, index == 6);
     form->setRowVisible(targetSymbol, index == 6);
     form->setRowVisible(depth, index == 5 || index == 6);
+    form->setRowVisible(radius, index == 8);
     depth->setMaximum(index == 5 ? 16 : 64);
     dialog.adjustSize();
   };
@@ -567,6 +602,10 @@ void QueryWorkspace::buildQuery() {
     statement += QStringLiteral(" DEPTH %1").arg(depth->value());
   }
   if (index == 7) statement = QStringLiteral("DANGEROUS %1").arg(sqlLiteral(name->text()));
+  if (index == 8) {
+    statement = QStringLiteral("CONTEXT %1 LINE %2 RADIUS %3")
+                    .arg(fromFile, QString::number(line->value()), QString::number(radius->value()));
+  }
   scriptName_.clear();
   editor_->setToolTip({});
   editor_->setPlainText(statement + u';');
@@ -699,6 +738,8 @@ void QueryWorkspace::showGuide() {
       "Bindings sets, lists, replaces or unsets named values. Schema shows the index definition.\n"
       "Closing discards queued requests and waits for active requests on their retained generation.\n\n");
   text += usage(helpOption);
+  text += QStringLiteral("\nIn this workspace, enable Capture context and reload before running CONTEXT.\n"
+                         "Right-click a result location to load a context query for it.\n");
   showText(QStringLiteral("Sourcequery commands and version"), text);
 }
 
@@ -712,10 +753,10 @@ void QueryWorkspace::updateControls() {
 
 void QueryWorkspace::runEditor() {
   if (!run_->isEnabled()) return;
-  auto script = editor_->textCursor().selectedText();
-  const bool selection = editor_->textCursor().hasSelection();
-  if (selection) script.replace(QChar::ParagraphSeparator, u'\n');
-  else script = editor_->toPlainText();
+  const auto cursor = editor_->textCursor();
+  const bool selection = cursor.hasSelection();
+  auto script = inputText(*editor_);
+  if (selection) script = script.mid(cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart());
   const auto command = script.trimmed();
   if (command == QStringLiteral(".reload")) {
     reload_();
@@ -1047,7 +1088,11 @@ Location QueryWorkspace::selectedLocation(const Result &result, bool target) con
   if (!item->data(0, traceOriginRole).toBool()) return sourceLocation(result, row, target);
   const auto &trace = result.trace_rows.at(row);
   auto location = sourceLocation(result, row, false);
-  if (const auto *origin = field(result, row, {"origin_path"})) location.path = displayValue(*origin);
+  if (const auto *origin = field(result, row, {"origin_path"})) {
+    if (const auto *path = std::get_if<std::string>(origin)) {
+      location.path = QString::fromStdString(*path);
+    }
+  }
   location.line = static_cast<int>(trace.origin_line);
   location.column = static_cast<int>(trace.origin_column);
   return location;
@@ -1056,6 +1101,20 @@ Location QueryWorkspace::selectedLocation(const Result &result, bool target) con
 void QueryWorkspace::openSelectedLocation(bool target) {
   const auto *result = model_->result();
   if (result) openSource_(selectedLocation(*result, target), displayedGeneration_);
+}
+
+void QueryWorkspace::loadSourceContext(bool target) {
+  const auto *result = model_->result();
+  if (result == nullptr) return;
+  if (displayedGeneration_ != generation_) {
+    resultStatus_->setText(QStringLiteral("Run the query again on the current index to load context."));
+    return;
+  }
+  const auto location = selectedLocation(*result, target);
+  if (location.path.isEmpty() || location.line < 1) return;
+  editor_->setPlainText(QStringLiteral("CONTEXT %1 LINE %2;")
+                            .arg(sqlLiteral(location.path), QString::number(location.line)));
+  editor_->setFocus();
 }
 
 void QueryWorkspace::copyRequestStatus() {

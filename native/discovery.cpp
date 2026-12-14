@@ -95,7 +95,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
       warn(errors, root, source_path, "source is not UTF-8");
     } else {
       if (observe) {
-        observe(source);
+        observe(relative, source);
       }
       auto language = language_for(relative);
       files.push_back(parse_file(std::move(relative), source, std::move(language)));

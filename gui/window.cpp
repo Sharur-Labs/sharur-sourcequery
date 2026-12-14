@@ -967,9 +967,10 @@ void Window::openWorkspace(const QString &path) {
   }
   setBusy(true);
   setStatus(QStringLiteral("Indexing %1…").arg(QDir::toNativeSeparators(path)));
-  QMetaObject::invokeMethod(worker_, [this, path] {
+  const bool captureContext = queryWorkspace_->captureSourceContext();
+  QMetaObject::invokeMethod(worker_, [this, path, captureContext] {
     try {
-      auto workspace = backend_->index(path);
+      auto workspace = captureContext ? backend_->indexWithContext(path) : backend_->index(path);
       QMetaObject::invokeMethod(this, [this, workspace = std::move(workspace)]() mutable {
         const bool sameRoot = workspace_.root == workspace.root;
         const auto file = fileBox_->currentText();

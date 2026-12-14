@@ -1,4 +1,5 @@
 #include "sql.hpp"
+#include "context.hpp"
 
 #include "flow.hpp"
 #include "trace.hpp"
@@ -623,7 +624,8 @@ struct QueryEngine::Lifetime {
   }
 };
 
-QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_shared<Lifetime>()) {
+QueryEngine::QueryEngine(std::vector<SourceFile> files, std::shared_ptr<const SourceContext> context)
+    : lifetime_(std::make_shared<Lifetime>()), context_(std::move(context)) {
   if (use_disk(files)) {
     storage_ = std::make_shared<Storage>();
   }
@@ -652,7 +654,7 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_sh
 }
 
 QueryEngine::QueryEngine(ReaderTag, const QueryEngine &source)
-    : lifetime_(source.lifetime_), storage_(source.storage_) {
+    : lifetime_(source.lifetime_), context_(source.context_), storage_(source.storage_) {
   const char *name = storage_ ? storage_->path.c_str() : ":memory:";
   const int flags = storage_ ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
   const int opened = sqlite3_open_v2(name, &db_, flags, nullptr);
@@ -695,6 +697,17 @@ std::string QueryEngine::schema() { return index_schema; }
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto lookup = reference(sql, parameters)) {
     return std::move(*lookup);
+  }
+  if (const auto context = compile_context(sql, parameters)) {
+    if (context_ == nullptr) {
+      throw QueryError("Source context is unavailable. Enable capture and rebuild the index.");
+    }
+    const auto match = run_query(db_, "SELECT 1 FROM files WHERE path = :path",
+                                 {{"path", context->path}});
+    if (match.rows.empty()) {
+      throw QueryError("No indexed file matches this exact source context path.");
+    }
+    return context_->read(context->path, context->line, context->radius);
   }
   if (auto walk = compile_lifecycle(sql, parameters)) {
     return lifetime_->run(*walk);

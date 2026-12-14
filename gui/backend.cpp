@@ -1,6 +1,7 @@
 #include "backend.hpp"
 
 #include "cli.hpp"
+#include "context.hpp"
 #include "sql.hpp"
 
 #include <QCryptographicHash>
@@ -52,7 +53,8 @@ TraceNode readNode(const Result &result, std::size_t index) {
 
 class LocalSnapshot final : public QuerySnapshot {
 public:
-  explicit LocalSnapshot(std::vector<SourceFile> sources) : engine_(std::move(sources)) {}
+  LocalSnapshot(std::vector<SourceFile> sources, std::shared_ptr<const SourceContext> context)
+      : engine_(std::move(sources), std::move(context)) {}
 
   std::unique_ptr<QueryEngine> reader() const override {
     const std::lock_guard lock(readerMutex_);
@@ -70,7 +72,11 @@ class LocalBackend final : public Backend {
   std::uint64_t generation_ = 0;
 
 public:
-  Workspace index(const QString &directory) override {
+  Workspace index(const QString &directory) override { return index(directory, false); }
+  Workspace indexWithContext(const QString &directory) override { return index(directory, true); }
+
+private:
+  Workspace index(const QString &directory, bool captureContext) {
     Workspace workspace;
     workspace.root = QDir(directory).canonicalPath();
     if (directory.isEmpty() || workspace.root.isEmpty()) {
@@ -78,10 +84,15 @@ public:
     }
     std::ostringstream warnings;
     std::vector<QByteArray> digests;
+    auto context = captureContext ? std::make_shared<SourceContext>() : nullptr;
     auto sources = discover(
-        QFile::encodeName(workspace.root).toStdString(), warnings, [&](std::string_view bytes) {
+        QFile::encodeName(workspace.root).toStdString(), warnings,
+        [&](std::string_view path, std::string_view bytes) {
           const QByteArrayView view(bytes.data(), static_cast<qsizetype>(bytes.size()));
           digests.push_back(QCryptographicHash::hash(view, QCryptographicHash::Sha256));
+          if (context != nullptr) {
+            context->capture(path, bytes);
+          }
         });
     workspace.files.reserve(sources.size());
     const auto discoveryWarnings = warnings.str();
@@ -107,7 +118,7 @@ public:
     }
     workspace.warnings = QString::fromStdString(warnings.str()).trimmed();
     // Only replace a working session after the entire index is available.
-    auto replacement = std::make_shared<LocalSnapshot>(std::move(sources));
+    auto replacement = std::make_shared<LocalSnapshot>(std::move(sources), std::move(context));
     {
       const std::lock_guard lock(snapshotMutex_);
       active_ = std::move(replacement);
@@ -116,6 +127,7 @@ public:
     return workspace;
   }
 
+public:
   std::shared_ptr<const QuerySnapshot> snapshot() const override {
     const std::lock_guard lock(snapshotMutex_);
     return active_;

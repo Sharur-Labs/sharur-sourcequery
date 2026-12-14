@@ -12,8 +12,8 @@ int run(int argc, char **argv);
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
         bool interactive = false);
 
-// Called once per indexed file in result order, while the original bytes are available.
-using SourceObserver = std::function<void(std::string_view)>;
+// Provides the exact index-relative path and original bytes, in index order.
+using SourceObserver = std::function<void(std::string_view, std::string_view)>;
 std::vector<SourceFile> discover(const std::filesystem::path &path, std::ostream &errors,
                                  const SourceObserver &observe = {});
 

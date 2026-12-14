@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "context.hpp"
 #include "pack.hpp"
 #include "sql.hpp"
 #include "tree.hpp"
@@ -37,6 +38,7 @@ Query a local source directory. PATH defaults to the current directory.
   --jobs N              Run up to N queries in parallel (1–8, default: 1)
   --strict              Fail a batch on incomplete indexing or truncated results
   --status-json         Write coverage and ordered query statuses as JSON lines
+  --source-context      Capture limited indexed source for CONTEXT queries
   -p, --param NAME=VALUE
                         Bind a named value (repeatable)
   --format tree|classic
@@ -77,6 +79,10 @@ Additional commands
 LOCATE value LINE n
 Find functions containing a positive source line and arguments of calls starting there.
 Use an exact index-relative path, for example LOCATE 'py/greetings.py' LINE 7;
+
+CONTEXT value LINE n [RADIUS n]
+Show numbered lines from captured indexed source. Start with --source-context.
+RADIUS accepts 0–20 and defaults to 3. Use an exact index-relative path.
 
 DANGEROUS value
 Look up migration guidance for one API by exact name, e.g. DANGEROUS 'strcpy';
@@ -362,6 +368,7 @@ struct Options {
   std::vector<QueryInput> queries;
   Bindings bindings;
   TraceFormat format = TraceFormat::tree;
+  bool source_context = false;
   std::optional<std::size_t> jobs;
   bool strict = false;
   bool status_json = false;
@@ -382,6 +389,10 @@ Options parse_options(int argc, char **argv) {
     if (flags && !argument.empty() && argument.front() == '-') {
       const auto equals = argument.find('=');
       const auto name = argument.substr(0, equals);
+      if (argument == "--source-context") {
+        options.source_context = true;
+        continue;
+      }
       if (argument == "--help" || argument == "-h") {
         options.help = true;
         return options;
@@ -485,7 +496,27 @@ std::size_t display_width(std::string_view cell) {
       std::count_if(cell.begin(), cell.end(), [](unsigned char c) { return (c & 0xc0) != 0x80; }));
 }
 
+void print_source_context(std::ostream &output, const Result &result) {
+  if (result.rows.empty()) {
+    return;
+  }
+  const auto width = std::to_string(std::get<std::int64_t>(result.rows.back().front())).size();
+  for (const auto &row : result.rows) {
+    const auto number = std::to_string(std::get<std::int64_t>(row.at(0)));
+    const bool selected = std::get<std::int64_t>(row.at(2)) != 0;
+    const bool clipped = std::get<std::int64_t>(row.at(3)) != 0;
+    output << (selected ? "> " : "  ") << std::string(width - number.size(), ' ') << number
+           << " | " << detail::display_text(std::get<std::string>(row.at(1)),
+                                            std::numeric_limits<std::size_t>::max())
+           << (clipped ? "…\n" : "\n");
+  }
+}
+
 void print_table(std::ostream &output, const Result &result) {
+  if (result.source_context) {
+    print_source_context(output, result);
+    return;
+  }
   if (result.columns.empty()) {
     return;
   }
@@ -701,18 +732,35 @@ int print_query_pack(QueryEngine &engine, const Options &options,
   return failed ? 1 : 0;
 }
 
+struct IndexedSources {
+  std::vector<SourceFile> files;
+  std::shared_ptr<const SourceContext> context;
+};
+
+IndexedSources load_sources(const std::filesystem::path &root, std::ostream &errors,
+                            bool source_context) {
+  if (!source_context) {
+    return {discover(root, errors), nullptr};
+  }
+  auto context = std::make_shared<SourceContext>();
+  auto files = discover(root, errors, [&](std::string_view path, std::string_view bytes) {
+    context->capture(path, bytes);
+  });
+  return {std::move(files), std::move(context)};
+}
+
 int query_pack(const std::filesystem::path &root, const Options &options,
                const std::vector<PackQuery> &queries, std::ostream &output, std::ostream &errors) {
   std::unique_ptr<QueryEngine> engine;
   PackCoverage coverage;
   {
     std::ostringstream discovery;
-    auto files = discover(root, discovery);
+    auto sources = load_sources(root, discovery, options.source_context);
     const auto warnings = discovery.str();
     errors << warnings;
     coverage = pack_coverage(
-        files, static_cast<std::size_t>(std::count(warnings.begin(), warnings.end(), '\n')));
-    engine = std::make_unique<QueryEngine>(std::move(files));
+        sources.files, static_cast<std::size_t>(std::count(warnings.begin(), warnings.end(), '\n')));
+    engine = std::make_unique<QueryEngine>(std::move(sources.files), std::move(sources.context));
   }
   return print_query_pack(*engine, options, queries, coverage, output, errors);
 }
@@ -770,8 +818,10 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
 }
 
 int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
-          Bindings &bindings, TraceFormat format, std::istream &input, std::ostream &output,
+          Options &options, std::istream &input, std::ostream &output,
           std::ostream &errors, bool interactive) {
+  auto &bindings = options.bindings;
+  auto format = options.format;
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -817,7 +867,9 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
       if (trimmed == ".reload") {
         try {
-          auto replacement = std::make_unique<QueryEngine>(discover(root, errors));
+          auto sources = load_sources(root, errors, options.source_context);
+          auto replacement = std::make_unique<QueryEngine>(std::move(sources.files),
+                                                            std::move(sources.context));
           engine.swap(replacement);
         } catch (const std::exception &error) {
           fail("could not reload index: " + std::string(error.what()));
@@ -929,14 +981,14 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     if (!queries.empty()) {
       return query_pack(root, options, queries, output, errors);
     }
-    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
+    auto sources = load_sources(root, errors, options.source_context);
+    auto engine = std::make_unique<QueryEngine>(std::move(sources.files), std::move(sources.context));
     if (standalone) {
       print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
                    options.format);
       return 0;
     }
-    return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
-                 interactive);
+    return shell(std::move(engine), root, options, input, output, errors, interactive);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;
