@@ -451,6 +451,11 @@ QueryEngine::QueryEngine(const std::vector<SourceFile> &files) {
   }
 }
 
+Result QueryEngine::trace_parameter(std::int64_t parameter_id, int depth) {
+  const auto trace = compile_origin_trace(parameter_id, depth);
+  return run_query(db_, trace.sql, trace.bindings, TraceRun{true, std::nullopt});
+}
+
 QueryEngine::~QueryEngine() { sqlite3_close(db_); }
 
 std::string QueryEngine::schema() { return index_schema; }

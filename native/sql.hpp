@@ -37,6 +37,8 @@ class QueryEngine {
 public:
   explicit QueryEngine(const std::vector<SourceFile> &files);
   ~QueryEngine();
+  // Parameter IDs belong to the current in-memory index.
+  Result trace_parameter(std::int64_t parameter_id, int depth);
   QueryEngine(const QueryEngine &) = delete;
   QueryEngine &operator=(const QueryEngine &) = delete;
   QueryEngine(QueryEngine &&) = delete;

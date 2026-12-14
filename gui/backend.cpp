@@ -108,8 +108,8 @@ AND p.name = :param AND p.position = :pos
       throw QueryError("The selected parameter is unavailable. Reload the project.");
     }
     const auto id = std::get<std::int64_t>(origin.rows.front().front());
-    const auto result = engine_->query(
-        "TRACE PARAMETER :param IN :fn FILE :path DEPTH " + std::to_string(depth), bindings);
+    // Scope in SQL before the result cap. A busy overload must not hide this one.
+    const auto result = engine_->trace_parameter(id, depth);
     TraceResult tree;
     tree.root.name = signature(parameter.function, parameter.name);
     tree.root.location = parameter.location;

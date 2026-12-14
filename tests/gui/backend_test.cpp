@@ -45,5 +45,21 @@ int main(int argc, char **argv) {
   const auto b = backend->trace(functions.at(1).parameters.at(0), 2);
   assert(a.root.children.size() == 2 && a.root.children.at(1).callee == "second");
   assert(b.root.children.size() == 1 && b.root.children.at(0).callee == "third");
+  if (!source.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    return 1;
+  }
+  source.write("void present(int x) {\n");
+  for (int call = 0; call < 1002; ++call) {
+    source.write("first(x);\n");
+  }
+  source.write("}\nvoid present(double x) { selected(x); }\n");
+  source.close();
+  const auto large = backend->index(directory.path());
+  const auto &choices = large.files.at(0).functions;
+  const auto busy = backend->trace(choices.at(0).parameters.front(), 1);
+  assert(busy.truncated && busy.root.children.size() == 1000);
+  const auto selected = backend->trace(choices.at(1).parameters.front(), 1);
+  assert(!selected.truncated && selected.root.children.size() == 1);
+  assert(selected.root.children.front().callee == "selected");
   return 0;
 }
