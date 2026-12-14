@@ -61,6 +61,11 @@ With examples/greetings open, run
 With examples/forwarding open, run
   TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
 
+LIFECYCLE FROM path LINE n COLUMN n [SYMBOL value]
+          [TO path LINE n COLUMN n [SYMBOL value]] [DEPTH n]
+Use one-based UTF-8 byte positions. Omit TO to inspect all observed branches.
+DEPTH accepts 1–64 steps and defaults to 32.
+
 Additional commands
 LOCATE value LINE n
 Find functions containing a positive source line and arguments of calls starting there.

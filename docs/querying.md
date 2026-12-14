@@ -82,6 +82,9 @@ ORDER BY files.path, functions.line;
 
 ## Follow a named parameter into call arguments
 
+For a specific variable, argument or return location, use the [lifecycle query](lifecycle.md).
+
+
 ```text
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 ```

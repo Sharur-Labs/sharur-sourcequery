@@ -37,7 +37,7 @@ struct QueryError : std::runtime_error {
 };
 class QueryEngine {
 public:
-  explicit QueryEngine(const std::vector<SourceFile> &files);
+  explicit QueryEngine(std::vector<SourceFile> files);
   ~QueryEngine();
   // Create readers before dispatch. Give each worker its own connection.
   [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;
@@ -53,6 +53,8 @@ public:
 
 private:
   static constexpr int max_sql_bytes = 100'000;
+  struct Lifetime;
+  std::shared_ptr<Lifetime> lifetime_;
   struct Storage;
   struct ReaderTag {};
   QueryEngine(ReaderTag, const QueryEngine &source);
