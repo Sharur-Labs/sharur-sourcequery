@@ -5,6 +5,7 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -545,33 +546,77 @@ struct QueryEngine::Lifetime {
     result.columns = {"id", "parent", "via", "hop", "kind", "symbol", "path", "line",
                       "column", "function_name", "position", "branches", "status", "destination",
                       "detail"};
-    std::unordered_map<std::size_t, std::vector<const LifecycleTransition *>> parents;
+    // The walker appends a visit at first discovery. Preserve that predecessor
+    // even when another edge later leads back to the source or to a join.
+    struct Row {
+      const LifecycleVisit *node;
+      const LifecycleTransition *edge;
+      std::size_t bytes;
+      bool witness = false;
+    };
+    std::vector<Row> rows;
+    std::vector<std::vector<const LifecycleTransition *>> parents(walk.visits.size());
     for (const auto &edge : walk.transitions) {
-      parents[edge.to].push_back(&edge);
+      parents.at(edge.to).push_back(&edge);
+    }
+    std::size_t total = 0;
+    std::vector<std::size_t> first(walk.visits.size());
+    const auto append = [&](const LifecycleVisit &node, const LifecycleTransition *edge) {
+      const auto &point = node.point;
+      const auto bytes = point.kind.size() + point.symbol.size() + point.path.size() +
+                         point.function.size() + point.branches.size() + point.detail.size() +
+                         node.status.size() + verdict.size() + (edge ? edge->kind.size() : 6) + 48;
+      rows.push_back({&node, edge, bytes});
+      total += bytes;
+    };
+    for (const auto &node : walk.visits) {
+      first.at(node.id) = rows.size();
+      if (node.id == 0) {
+        append(node, nullptr);
+      }
+      for (const auto *edge : parents.at(node.id)) {
+        append(node, edge);
+      }
+    }
+    if (walk.reached && (rows.size() > max_rows || total > max_result_bytes)) {
+      // Keep one complete shortest explanation when a wide branch would
+      // otherwise hide the destination. Keep all IDs and other rows stable.
+      const auto destination = std::find_if(walk.visits.begin(), walk.visits.end(),
+                                            [](const auto &v) { return v.status == "destination"; });
+      if (destination == walk.visits.end()) {
+        throw QueryError("Lifecycle destination is missing from the walk.");
+      }
+      for (auto id = destination->id;;) {
+        auto &row = rows.at(first.at(id));
+        row.witness = true;
+        if (id == 0) {
+          break;
+        }
+        if (row.edge == nullptr || row.edge->from >= id) {
+          throw QueryError("Incomplete lifecycle path.");
+        }
+        id = row.edge->from;
+      }
+      std::stable_partition(rows.begin(), rows.end(), [](const Row &r) { return r.witness; });
     }
     std::size_t remaining = max_result_bytes;
-    for (const auto &node : walk.visits) {
-      const auto &point = node.point;
-      auto &incoming = parents[node.id];
-      if (incoming.empty()) {
-        incoming.push_back(nullptr);
-      }
-      for (const auto *edge : incoming) {
-        const auto bytes = point.kind.size() + point.symbol.size() + point.path.size() +
-                           point.function.size() + point.branches.size() + point.detail.size() +
-                           node.status.size() + verdict.size() + (edge ? edge->kind.size() : 6) + 48;
-        if (result.rows.size() == max_rows || bytes > remaining) {
-          result.truncated = true;
-          return result;
+    for (const auto &row : rows) {
+      if (result.rows.size() == max_rows || row.bytes > remaining) {
+        if (row.witness) {
+          throw QueryError("The lifecycle path exceeds the result size limit.");
         }
-        remaining -= bytes;
-        result.rows.push_back({
-            static_cast<std::int64_t>(node.id),
-            edge ? Value{static_cast<std::int64_t>(edge->from)} : Value{},
-            edge ? edge->kind : "source", static_cast<std::int64_t>(node.hop), point.kind,
-            point.symbol, point.path, point.line, point.column, point.function, point.position,
-            point.branches, node.status, verdict, point.detail});
+        result.truncated = true;
+        return result;
       }
+      remaining -= row.bytes;
+      const auto &node = *row.node;
+      const auto &point = node.point;
+      result.rows.push_back({
+          static_cast<std::int64_t>(node.id),
+          row.edge ? Value{static_cast<std::int64_t>(row.edge->from)} : Value{},
+          row.edge ? row.edge->kind : "source", static_cast<std::int64_t>(node.hop), point.kind,
+          point.symbol, point.path, point.line, point.column, point.function, point.position,
+          point.branches, node.status, verdict, point.detail});
     }
     result.truncated = walk.limited;
     return result;

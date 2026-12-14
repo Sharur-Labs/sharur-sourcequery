@@ -65,3 +65,10 @@ The session keeps parsed facts until the first lifecycle walk. It builds the
 graph once for the indexed snapshot and shares it with concurrent readers.
 This first walk can use additional time and memory. Reload the project to
 include edits made since the snapshot was built.
+
+The first row always records the source with a null parent, even when a
+cycle leads back to that event. For a capped result that reaches the
+selected destination, the output puts one complete path to it first, then
+fills remaining space in discovery order. Event IDs stay unchanged. The
+first column can therefore skip numbers. If even a single complete path
+exceeds the byte budget, the query reports an error.
