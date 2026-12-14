@@ -127,11 +127,13 @@ class QueryTests(unittest.TestCase):
             "TRACE PARAMETER 'title' TO 'emit' IN 'present'",
             "TRACE PARAMETER 'title'; SELECT 1;",
             "SELECT :missing",
+            "SELECT FROM files",
         ):
             with self.subTest(statement=statement), self.assertRaises(QueryError):
                 self.engine.query(statement)
         with self.assertRaisesRegex(QueryError, "must be text"):
             self.engine.query("TRACE PARAMETER :name", {"name": 1})
+        self.assertEqual(self.engine.query("SELECT COUNT(*) FROM files").rows, ((3,),))
 
     def test_mutation_and_multiple_statements_are_rejected(self):
         for statement in (
@@ -140,10 +142,11 @@ class QueryTests(unittest.TestCase):
             "PRAGMA query_only = OFF",
             "ATTACH DATABASE ':memory:' AS extra",
             "SELECT load_extension('unused')",
-            "SELECT 1; SELECT 2;",
         ):
             with self.subTest(statement=statement), self.assertRaises(QueryError):
                 self.engine.query(statement)
+        with self.assertRaisesRegex(QueryError, "one statement at a time"):
+            self.engine.query("SELECT 1; SELECT 2;")
         self.assertEqual(self.engine.query("SELECT COUNT(*) FROM files").rows, ((3,),))
 
     def test_errors_escape_terminal_control_characters(self):

@@ -160,7 +160,7 @@ class _ScriptExtractor:
             node = binding
         return node
 
-    def identifiers(self, expr: Node | None) -> tuple[str, ...]:
+    def identifiers(self, expr: Node | None, owner: Node) -> tuple[str, ...]:
         if expr is None:
             return ()
         names = {}
@@ -189,7 +189,26 @@ class _ScriptExtractor:
                 pending.extend(reversed(node.children_by_field_name("attribute")))
             elif kind not in {"jsx_closing_element", "type", "type_annotation", "type_arguments"}:
                 pending.extend(reversed(node.named_children))
+        if self.python and names:
+            for name in self.comprehension_bindings(owner):
+                names.pop(name, None)
         return tuple(names)
+
+    def comprehension_bindings(self, node: Node) -> Iterator[str]:
+        parent = node.parent
+        while parent is not None and parent.type not in self.nested:
+            if parent.type in _COMPREHENSIONS:
+                # The body follows every iteration clause at runtime. The
+                # iterable and filters in a clause see earlier targets only.
+                in_body = node == parent.child_by_field_name("body")
+                for clause in parent.named_children:
+                    if clause == node and not in_body:
+                        break
+                    if clause.type == "for_in_clause":
+                        target = clause.child_by_field_name("left")
+                        if target is not None:
+                            yield from (self.text(name) for name in self.local_bindings(target))
+            node, parent = parent, parent.parent
 
     def call(self, node: Node) -> Call | None:
         field = "constructor" if node.type == "new_expression" else "function"
@@ -204,7 +223,7 @@ class _ScriptExtractor:
                 if child.type != "comment" and not child.is_missing:
                     values.append(Argument(
                         self.text(child), len(values) + 1, *_coordinates(child),
-                        child.start_byte, self.identifiers(child),
+                        child.start_byte, self.identifiers(child, node),
                     ))
         return Call(self.text(callee), *_coordinates(node), tuple(values))
 
@@ -265,11 +284,39 @@ class _ScriptExtractor:
         if target is None:
             return
         simple = _unwrap_parentheses(target).type == "identifier"
-        references = self.identifiers(value) if simple else ()
+        references = self.identifiers(value, node) if simple else ()
         for name in self.local_bindings(target):
             text = self.text(name)
             inputs = (text, *references) if augmented and text not in references else references
             yield Assignment(text, inputs, owner.end_byte, scope_end)
+
+    def iteration_or_handler_bindings(self, node: Node) -> Iterator[Assignment]:
+        kind = node.type
+        scope_end = 0
+        if kind == "for_in_statement" or (kind == "for_statement" and self.python):
+            target = node.child_by_field_name("left")
+            start_from = node.child_by_field_name("right")
+            declaration = node.child_by_field_name("kind")
+            if declaration is not None and declaration.type in {"let", "const"}:
+                # Lexical loop variables also shadow outer names in the iterable.
+                scope_end = node.end_byte
+                start_from = target
+        elif kind == "catch_clause":
+            target = node.child_by_field_name("parameter")
+            start_from = target
+            scope_end = node.end_byte
+        elif kind == "except_clause":
+            value = node.child_by_field_name("value")
+            if value is None or value.type != "as_pattern":
+                return
+            alias = value.child_by_field_name("alias")
+            target = _first_child(alias) if alias is not None else None
+            start_from = value
+        else:
+            return
+        if target is not None and start_from is not None:
+            for name in self.local_bindings(target):
+                yield Assignment(self.text(name), (), start_from.end_byte, scope_end)
 
     def function(self, node: Node) -> Function | None:
         body = node.child_by_field_name("body")
@@ -286,6 +333,7 @@ class _ScriptExtractor:
                     calls.append(call)
             else:
                 assignments.extend(self.assignment(child))
+                assignments.extend(self.iteration_or_handler_bindings(child))
         assignments.sort(key=lambda item: item.offset)
         return Function(
             name, *_coordinates(start), node.end_point.row + 1,

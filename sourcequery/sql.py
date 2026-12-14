@@ -272,7 +272,8 @@ class QueryEngine:
                     return Result(columns, tuple(rows), truncated=False)
             finally:
                 self._connection.set_progress_handler(None, 0)
-        except sqlite3.Error as error:
+        # Python 3.10 raises sqlite3.Warning for multiple statements.
+        except (sqlite3.Error, sqlite3.Warning) as error:
             if budget_exceeded:
                 raise QueryError("Query exceeded the SQLite execution budget.") from error
             if "not authorized" in str(error):
