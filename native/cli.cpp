@@ -39,7 +39,7 @@ TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.
 FILE selects the exact index-relative origin path.
 DEPTH 1–16 follows resolved call hops. The local call is hop 1.
-Try TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
+Try TRACE PARAMETER 'name' IN 'greet' TO 'display';
 
 .schema             Show the tables and columns
 .param NAME=VALUE   Bind a value to :NAME
@@ -457,7 +457,11 @@ void print_result(std::ostream &output, std::ostream &errors, const Result &resu
     print_table(output, result);
   }
   if (result.truncated) {
-    errors << "Showing the first " << result.rows.size() << " rows.\n";
+    if (result.rows.empty()) {
+      errors << "No rows shown because the first row exceeds the result size limit.\n";
+    } else {
+      errors << "Showing the first " << result.rows.size() << " rows.\n";
+    }
   }
 }
 
@@ -481,8 +485,7 @@ bool empty_sql(std::string_view text) {
   return true;
 }
 
-bool handle_command(QueryEngine &engine, Bindings &bindings, std::string_view line,
-                    std::ostream &output) {
+bool handle_command(Bindings &bindings, std::string_view line, std::ostream &output) {
   const auto separator = line.find_first_of(whitespace);
   const auto command = line.substr(0, separator);
   const auto arguments = separator == line.npos ? std::string_view{} : trim(line.substr(separator));
@@ -490,7 +493,7 @@ bool handle_command(QueryEngine &engine, Bindings &bindings, std::string_view li
     return true;
   }
   if (command == ".schema" && arguments.empty()) {
-    output << engine.schema() << '\n';
+    output << QueryEngine::schema() << '\n';
   } else if (command == ".help" && arguments.empty()) {
     output << shell_help;
   } else if (command == ".param") {
@@ -556,7 +559,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
     const auto trimmed = trim(line);
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
       try {
-        if (handle_command(engine, bindings, trimmed, output)) {
+        if (handle_command(bindings, trimmed, output)) {
           break;
         }
       } catch (const std::invalid_argument &error) {

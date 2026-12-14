@@ -91,6 +91,8 @@ TEST_F(NativeCliTest, PipedStatementsAndBindings) {
   EXPECT_EQ(result.status, 0) << result.errors;
   EXPECT_TRUE(result.errors.empty());
   EXPECT_NE(result.output.find("[FILE value] [TO value] [DEPTH n]"), std::string::npos);
+  EXPECT_NE(result.output.find("TRACE PARAMETER 'name' IN 'greet' TO 'display';"),
+            std::string::npos);
   EXPECT_NE(result.output.find("blue;berry;pie  43"), std::string::npos);
   EXPECT_NE(result.output.find("second"), std::string::npos);
   EXPECT_NE(result.output.find("title = blue;berry"), std::string::npos);
@@ -122,6 +124,13 @@ TEST_F(NativeCliTest, MalformedInputDoesNotStopFollowingQueries) {
   EXPECT_NE(result.errors.find("valid UTF-8"), std::string::npos);
   EXPECT_NE(result.errors.find("missing"), std::string::npos);
   EXPECT_NE(result.output.find("42"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, ExplainsWhenTheFirstRowExceedsTheResultSizeLimit) {
+  const auto result =
+      invoke({"-q", "SELECT zeroblob(3000000), zeroblob(3000000), zeroblob(3000000)"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_EQ(result.errors, "No rows shown because the first row exceeds the result size limit.\n");
 }
 
 TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSymlinks) {

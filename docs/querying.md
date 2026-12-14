@@ -135,16 +135,17 @@ The tracer follows parameter references and recognized local assignments in
 source order within each function. This includes direct arguments and alias
 chains such as `label = name` followed by `display(label)`. Branches and
 loops can lead to extra or missing matches because the tracer works from
-source order. Rust `match` arm pattern and guard bindings are outside the
-modeled local scopes. The tracer does not infer parameter references through
-return values, runtime dispatch, destructuring, member or subscript mutation,
+source order. Recognized Rust `match` arm pattern bindings shadow outer
+names in that arm's guard and body. The tracer does not infer parameter
+references through return values, runtime dispatch, destructuring, member or subscript mutation,
 or the results of calls. Calls nested inside an argument get their own call
 rows. Macro expansion is outside the trace.
 
 Cross-file resolution uses syntax from the indexed files. Python follows
 supported imports of local modules, including package-relative imports.
-Python functions defined inside a module-level conditional are outside
-the resolution model.
+Python functions defined inside a module-level conditional can appear in
+definition searches. The resolver excludes them as call targets because
+their availability depends on the condition.
 JavaScript and TypeScript follow supported static imports with relative
 paths and named, default or namespace bindings. C and C++ use eligible
 free-function definitions and account for file-local names and ambiguity.
