@@ -27,6 +27,7 @@ struct Result {
   Names columns;
   std::vector<std::vector<Value>> rows;
   bool truncated = false;
+  bool tree_rule = false; // Keep the full route when rendering the final column.
   bool cross_trace = false;
   bool trace = false;
   bool trace_limited = false;       // LIMIT 0 was requested, or a positive limit hid further rows.

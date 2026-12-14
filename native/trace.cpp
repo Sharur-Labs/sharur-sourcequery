@@ -45,6 +45,8 @@ class Lexer {
 public:
   explicit Lexer(std::string_view input) : input_(input) {}
 
+  [[nodiscard]] std::string_view remaining() const { return input_; }
+
   Token next() {
     skip_trivia();
     if (input_.empty()) {
@@ -200,7 +202,7 @@ WHERE step.parameter = :parameter)sql";
   return sql;
 }
 
-std::string cross_sql(const Bindings &bindings) {
+std::string walk_sql(const Bindings &bindings) {
   constexpr std::string_view location =
       "step.path || ':' || step.call_line || ':' || step_call.column || "
       "'[argument ' || step.argument_position || ']'";
@@ -255,7 +257,13 @@ walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs,
     JOIN calls AS step_call ON step_call.id = step.call_id
     WHERE walk.hop < :depth AND link.status = 'resolved'
       AND instr(walk.visited, ',' || link.target_parameter_id || ',') = 0
-)
+))sql";
+  return sql;
+}
+
+std::string cross_sql(const Bindings &bindings) {
+  auto sql = walk_sql(bindings);
+  sql += R"sql(
 SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_function,
        origin.line AS origin_line, origin.parameter_name AS origin_parameter,
        step.path, step.function_name, step.parameter, step.via, step.callee,
@@ -478,6 +486,96 @@ std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &
 
   auto sql = cross_trace ? cross_sql(bindings) : local_sql(bindings);
   return TraceQuery{std::move(sql), std::move(bindings), cross_trace};
+}
+
+namespace {
+std::string rule_text(Token token, const Bindings &parameters, std::size_t maximum) {
+  auto value = read_text(token, parameters, "RULE");
+  if (value.empty() || value.size() > maximum || value.find('\0') != std::string::npos) {
+    throw QueryError("RULE requires nonempty text without NUL bytes (maximum " +
+                     std::to_string(maximum) + " bytes).");
+  }
+  return value;
+}
+
+std::string rule_condition(Lexer &lexer, Bindings &bindings) {
+  const auto metric = lexer.next();
+  const bool hop = keyword(metric, "HOP");
+  if (!hop && !keyword(metric, "FANOUT")) {
+    throw QueryError("RULE WHEN expects HOP or FANOUT.");
+  }
+  const std::string name = hop ? "hop" : "fanout";
+  const auto op = lexer.next();
+  if (op.text != "=" && op.text != ">" && op.text != "<") {
+    throw QueryError("RULE conditions use =, >= or <=.");
+  }
+  if (op.text != "=" && lexer.next().text != "=") {
+    throw QueryError("RULE conditions use =, >= or <=.");
+  }
+  auto threshold = read_integer(lexer.next(), name, 1, hop ? 16 : 1000000, "RULE");
+  if (!bindings.emplace(name, threshold).second) {
+    throw QueryError("Each RULE metric may appear once.");
+  }
+  const char *comparison = " = ";
+  if (op.text != "=") {
+    comparison = op.text == ">" ? " >= " : " <= ";
+  }
+  return "edge." + name + comparison + ":" + name;
+}
+} // namespace
+
+std::optional<TraceQuery> compile_rule(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "RULE")) {
+    return std::nullopt;
+  }
+  Bindings values{{"rule_id", rule_text(lexer.next(), parameters, 128)}};
+  if (!keyword(lexer.next(), "WHEN")) {
+    throw QueryError("Expected WHEN after the RULE identifier.");
+  }
+  std::string condition = rule_condition(lexer, values);
+  auto next = lexer.next();
+  if (keyword(next, "AND")) {
+    condition += " AND " + rule_condition(lexer, values);
+    next = lexer.next();
+  }
+  if (!keyword(next, "EMIT")) {
+    throw QueryError("Expected EMIT after RULE conditions.");
+  }
+  values.emplace("message", rule_text(lexer.next(), parameters, 1024));
+  if (!keyword(lexer.next(), "ON")) {
+    throw QueryError("Expected ON TRACE PARAMETER after the RULE message.");
+  }
+  auto trace = compile_trace(lexer.remaining(), parameters);
+  if (!trace || !trace->cross_trace || trace->bindings.count("callee") != 0 ||
+      trace->bindings.count("limit") != 0) {
+    throw QueryError("RULE requires TRACE PARAMETER with DEPTH and without TO or LIMIT.");
+  }
+  values.merge(trace->bindings);
+  // Count children of each distinct parent path before filtering. Converging
+  // routes and different roots must not inflate each other's sibling counts.
+  auto sql = walk_sql(values);
+  sql += R"sql(,
+edge AS (
+    SELECT origin_id, argument_id, parameter_id, hop, argument_path, breadcrumbs,
+           count(*) OVER (
+               PARTITION BY origin_id,
+               substr(argument_path, 1, length(argument_path) - length(argument_id))
+           ) AS fanout
+    FROM walk
+)
+SELECT :rule_id AS rule_id, step.path, arg.line, arg.column, arg.text AS snippet,
+       :message AS message, edge.hop, edge.fanout, edge.breadcrumbs
+FROM edge
+JOIN flows AS step ON step.parameter_id = edge.parameter_id AND step.argument_id = edge.argument_id
+JOIN arguments AS arg ON arg.id = edge.argument_id
+JOIN origin ON origin.id = edge.origin_id
+WHERE )sql";
+  sql += condition;
+  sql += R"sql(
+ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id,
+         edge.hop, step.path, arg.line, arg.column, edge.argument_path)sql";
+  return TraceQuery{std::move(sql), std::move(values), false};
 }
 
 std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters) {
