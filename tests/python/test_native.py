@@ -21,6 +21,17 @@ def calls(function):
     ]
 
 
+def shadowed_calls(function, name):
+    shadows = [a for a in function.assignments if a.name == name and not a.identifiers]
+    return [
+        call.callee for call in function.calls
+        if any(
+            shadow.offset <= arg.offset < shadow.scope_end
+            for shadow in shadows for arg in call.arguments if name in arg.identifiers
+        )
+    ]
+
+
 class NativeExtractionTests(unittest.TestCase):
     def test_c_declarators_parameter_slots_and_calls(self):
         noop, factory, arrange = parse("c", """\
@@ -143,6 +154,42 @@ impl Toy {
             ],
             [(a.name, a.identifiers) for a in change.assignments],
         )
+
+    def test_rust_pattern_shadows_expire_after_control_flow_body(self):
+        run, = parse("rust", """\
+fn run(x: i32) {
+    for (x, _) in pairs(x) {
+        loop_body(x);
+    }
+    if let Some(x) = lookup(x) {
+        if_body(x);
+    } else {
+        else_body(x);
+    }
+    while let Some(x) = next(x) {
+        while_body(x);
+    }
+    after(x);
+}
+""")
+        self.assertEqual(
+            ["loop_body", "if_body", "while_body"],
+            shadowed_calls(run, "x"),
+        )
+
+    def test_rust_let_chain_shadows_later_conditions_and_success_body(self):
+        run, = parse("rust", """\
+fn run(x: i32) {
+    if before_binding(x) && let First(x) | Second(x) = lookup(x) && after_binding(x) {
+        if_body(x);
+    } else {
+        else_body(x);
+    }
+    after(x);
+}
+""")
+        self.assertEqual(["after_binding", "if_body"], shadowed_calls(run, "x"))
+        self.assertEqual(1, len(run.assignments))
 
     def test_go_grouped_parameters_parallel_assignments_and_scope(self):
         record, = parse("go", """\

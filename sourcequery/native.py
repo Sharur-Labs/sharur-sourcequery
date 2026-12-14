@@ -92,7 +92,7 @@ def _rust_bindings(node: Node | None) -> Iterator[Node]:
         yield from _rust_bindings(binding)
     elif node.type in {
         "mut_pattern", "ref_pattern", "reference_pattern", "captured_pattern",
-        "tuple_pattern", "tuple_struct_pattern", "slice_pattern", "struct_pattern",
+        "tuple_pattern", "tuple_struct_pattern", "slice_pattern", "struct_pattern", "or_pattern",
     }:
         pattern_type = node.child_by_field_name("type")
         for child in _named(node):
@@ -278,16 +278,49 @@ class _Extractor:
         elif self.language in _C_FAMILY:
             yield from self.c_declarations(node)
         elif self.language == "rust":
-            if kind == "let_declaration":
-                pattern = node.child_by_field_name("pattern")
-                binding = _rust_binding(pattern)
-                value = node.child_by_field_name("value")
-                scope_end = self.scope_end(node)
-                for name in _rust_bindings(pattern):
-                    identifiers = self.identifiers(value) if name == binding else ()
-                    yield Assignment(self.text(name), identifiers, node.end_byte, scope_end)
+            yield from self.rust_assignments(node)
         else:
             yield from self.go_assignments(node)
+
+    def rust_assignments(self, node: Node) -> Iterator[Assignment]:
+        pattern = node.child_by_field_name("pattern")
+        if pattern is None:
+            return
+
+        binding = None
+        value = None
+        offset = node.end_byte
+        if node.type == "let_declaration":
+            binding = _rust_binding(pattern)
+            value = node.child_by_field_name("value")
+            scope_end = self.scope_end(node)
+        elif node.type == "for_expression":
+            body = node.child_by_field_name("body")
+            if body is None:
+                return
+            offset = body.start_byte
+            scope_end = body.end_byte
+        elif node.type == "let_condition":
+            parent = node.parent
+            if parent is not None and parent.type == "let_chain":
+                parent = parent.parent
+            if parent is None or parent.type not in {"if_expression", "while_expression"}:
+                return
+            body_field = "consequence" if parent.type == "if_expression" else "body"
+            body = parent.child_by_field_name(body_field)
+            if body is None:
+                return
+            # Later conditions in a let chain also see the binding.
+            scope_end = body.end_byte
+        else:
+            return
+
+        names = {
+            self.text(name): self.identifiers(value) if name == binding else ()
+            for name in _rust_bindings(pattern)
+        }
+        for name, identifiers in names.items():
+            yield Assignment(name, identifiers, offset, scope_end)
 
     def c_declarations(self, node: Node) -> Iterator[Assignment]:
         kind = node.type
