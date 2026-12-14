@@ -19,7 +19,11 @@ struct Link {
 std::vector<Flow> flows(const Function &function);
 // One callback per argument, in file/function/call/argument vector order.
 // The Link itself is valid only for the duration of the callback.
+// Optional per-call observation runs once in the same order, including calls
+// without arguments. A missing or ambiguous target is reported as nullptr.
+using CallTargetVisitor = std::function<void(const Call &, const Function *)>;
 void visit_links(const std::vector<SourceFile> &files,
-                 const std::function<void(const Link &)> &visit);
+                 const std::function<void(const Link &)> &visit,
+                 const CallTargetVisitor &target = {});
 std::vector<Link> links(const std::vector<SourceFile> &files);
 } // namespace sq
