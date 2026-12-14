@@ -40,8 +40,10 @@ macOS. Build time occurs before these measurements. The exact spelling query
 must count one `publish` call per generated JavaScript module. The cross-file
 trace must follow `preview(name)` in `part0/unit0.js` to `publish(label)` in
 `banner.js` and reach the `display` call at hop two. The runner fails if any
-fixture file is skipped, any parse reports an error, or either query differs
-from its expected result.
+fixture file is skipped, any parse reports an error, or the indexed file,
+function, call or argument totals differ from the expectations for the generated
+mix. Both the exact spelling and cross-file queries must also match their
+expected results.
 
 Use `SQLITE_DIR` for a custom SQLite installation or `SCALE_BUILD_DIR` to put
 the native build outside the checkout. This workload measures the generated

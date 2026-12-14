@@ -9,6 +9,7 @@
 #include <iostream>
 #include <optional>
 #include <sstream>
+#include <utility>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
@@ -18,6 +19,7 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using Number = std::int64_t;
+constexpr int routines_per_module = 5;
 
 struct Counts {
   Number files = 0;
@@ -86,7 +88,7 @@ std::string cpp(Number module) {
 )cpp";
   std::ostringstream out;
   out << "namespace unit" << module << " {\nint normalize(int);\nint smooth(int, int);\n";
-  for (int block = 0; block < 5; ++block) {
+  for (int block = 0; block < routines_per_module; ++block) {
     out << "int measure" << block << body;
   }
   out << "}\n";
@@ -127,7 +129,7 @@ export function preview(name) {
   return label;
 }
 )js";
-  for (int block = 0; block < 5; ++block) {
+  for (int block = 0; block < routines_per_module; ++block) {
     out << "export function measure" << block << body;
   }
   return out.str();
@@ -161,7 +163,7 @@ std::string python() {
 
 )py";
   std::ostringstream out;
-  for (int block = 0; block < 5; ++block) {
+  for (int block = 0; block < routines_per_module; ++block) {
     out << "def measure" << block << body;
   }
   return out.str();
@@ -256,6 +258,26 @@ void print_counts(std::string_view name, Counts counts) {
             << " source_bytes=" << counts.bytes << '\n';
 }
 
+using IndexCounts = std::array<Number, 4>;
+
+IndexCounts expected_counts(const Fixture &fixture) {
+  const auto files = fixture.headers.files + fixture.implementation.files +
+                     fixture.javascript.files + fixture.python.files;
+  const auto cpp_functions = routines_per_module * fixture.implementation.files;
+  const auto js_modules = fixture.javascript.files - 1;
+  const auto script_functions =
+      (routines_per_module + 1) * js_modules + routines_per_module * fixture.python.files + 1;
+  // Headers add no definitions. Each script function has one single-argument call.
+  // Each C++ function calls normalize(smooth(score, lower)), with three arguments in total.
+  return {files, cpp_functions + script_functions, 2 * cpp_functions + script_functions,
+          3 * cpp_functions + script_functions};
+}
+
+std::string describe_counts(const IndexCounts &counts) {
+  return "files=" + std::to_string(counts[0]) + " functions=" + std::to_string(counts[1]) +
+         " calls=" + std::to_string(counts[2]) + " arguments=" + std::to_string(counts[3]);
+}
+
 void run(const fs::path &root, Number file_count) {
   const auto overall = Clock::now();
   const auto fixture = generate(root, file_count);
@@ -272,7 +294,7 @@ void run(const fs::path &root, Number file_count) {
 
   const auto discovery_start = Clock::now();
   std::ostringstream warnings;
-  const auto sources = sq::discover(root, warnings);
+  auto sources = sq::discover(root, warnings);
   phase("discover_parse", discovery_start);
   if (sources.size() != static_cast<std::size_t>(file_count) || !warnings.str().empty() ||
       std::any_of(sources.begin(), sources.end(),
@@ -281,7 +303,9 @@ void run(const fs::path &root, Number file_count) {
   }
 
   const auto index_start = Clock::now();
-  sq::QueryEngine index(sources);
+  // The lifecycle implementation takes ownership. This also builds against the earlier reference
+  // API. NOLINTNEXTLINE(performance-move-const-arg)
+  sq::QueryEngine index(std::move(sources));
   phase("sql_index", index_start);
   const auto query_start = Clock::now();
   const auto totals = index.query(R"sql(
@@ -289,13 +313,14 @@ SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM functions),
        (SELECT count(*) FROM calls), (SELECT count(*) FROM arguments)
 )sql");
   const auto &row = totals.rows.at(0);
-  if (std::get<Number>(row.at(0)) != file_count) {
-    throw std::runtime_error("SQL file count did not match the generated fixture");
+  const IndexCounts actual{std::get<Number>(row.at(0)), std::get<Number>(row.at(1)),
+                           std::get<Number>(row.at(2)), std::get<Number>(row.at(3))};
+  const auto expected = expected_counts(fixture);
+  if (actual != expected) {
+    throw std::runtime_error("Index totals differ. Expected " + describe_counts(expected) +
+                             "; actual " + describe_counts(actual) + '.');
   }
-  std::cout << "indexed files=" << std::get<Number>(row.at(0))
-            << " functions=" << std::get<Number>(row.at(1))
-            << " calls=" << std::get<Number>(row.at(2))
-            << " arguments=" << std::get<Number>(row.at(3)) << '\n';
+  std::cout << "indexed " << describe_counts(actual) << '\n';
   const auto exact = index.query("SELECT count(*) FROM calls WHERE callee = :callee;",
                                  {{"callee", std::string("publish")}});
   const auto matches = std::get<Number>(exact.rows.at(0).at(0));
