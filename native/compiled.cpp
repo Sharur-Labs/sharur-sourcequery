@@ -805,22 +805,23 @@ private:
     }
     return {
         line(node),         column(node),       ts_node_is_null(value) ? end(node) : start(value),
-        identifiers(value), result_call(value), lifecycle_syntax::branches(node)};
+        identifiers(value), result_call(value), lifecycle_syntax::branches(prefer(value, node))};
   }
 
   void explicit_return(TSNode child, TSNode definition, Function &function) const {
-    const auto value = first_named(child);
-    auto site = return_value(child, value);
-    if (file_->language == "go" && ts_node_is_null(value)) {
-      for (const auto result : named_children(field(definition, "result"))) {
-        for (const auto name : fields(result, "name")) {
-          if (text(name) != "_") {
-            site.identifiers.emplace_back(text(name));
+    lifecycle_syntax::returned_expressions(first_named(child), [&](TSNode value) {
+      auto site = return_value(child, value);
+      if (file_->language == "go" && ts_node_is_null(value)) {
+        for (const auto result : named_children(field(definition, "result"))) {
+          for (const auto name : fields(result, "name")) {
+            if (text(name) != "_") {
+              site.identifiers.emplace_back(text(name));
+            }
           }
         }
       }
-    }
-    function.returns.push_back(std::move(site));
+      function.returns.push_back(std::move(site));
+    });
   }
 
   void rust_tail_returns(TSNode body, Function &function) const {

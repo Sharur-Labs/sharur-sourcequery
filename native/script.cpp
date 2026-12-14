@@ -325,7 +325,13 @@ ReturnValue return_value(TSNode node, TSNode value, const ScriptSyntax &syntax) 
           offset,
           syntax.identifiers(value, node),
           result_call(value, syntax),
-          lifecycle_syntax::branches(node)};
+          lifecycle_syntax::branches(present(value) ? value : node)};
+}
+
+void append_returns(Function &function, TSNode node, TSNode value, const ScriptSyntax &syntax) {
+  lifecycle_syntax::returned_expressions(value, [&](TSNode expression) {
+    function.returns.push_back(return_value(node, expression, syntax));
+  });
 }
 
 std::string parameter_kind(TSNode syntax, bool positional_only, bool keyword_only) {
@@ -700,7 +706,7 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
   std::unordered_set<std::string> local_names;
   parameters(function, local_names, declaration, syntax);
   if (type(declaration) == "arrow_function" && type(body) != "statement_block") {
-    function.returns.push_back(return_value(body, body, syntax));
+    append_returns(function, body, body, syntax);
   }
   if (is(declaration, {"function_expression", "generator_function"})) {
     const auto inner = field(declaration, "name");
@@ -736,7 +742,7 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     } else {
       assignments(function.assignments, node, syntax);
       if (type(node) == "return_statement") {
-        function.returns.push_back(return_value(node, first_child(node), syntax));
+        append_returns(function, node, first_child(node), syntax);
       }
     }
     append_children(pending, node);

@@ -212,4 +212,109 @@ fn forward(title: &str, alternate: bool) -> &str {
   EXPECT_NE(call.branches[0].offset, plain.branches[0].offset);
 }
 
+TEST(LifecycleSyntax, DistinguishesMaySkipLoopsFromMandatoryFirstIteration) {
+  const auto file = sq::parse_file("captions.js", R"(
+function forward(title, enabled) {
+  let alias = title;
+  while (enabled) {
+    alias = label(title);
+    display(alias);
+  }
+  display(alias);
+  do {
+    alias = 'fallback';
+  } while (enabled);
+  return alias;
+}
+)",
+                                   "javascript");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 1U);
+  const auto &function = file.functions.front();
+  ASSERT_EQ(function.assignments.size(), 3U);
+  EXPECT_TRUE(function.assignments[0].branches.empty());
+  ASSERT_EQ(function.assignments[1].branches.size(), 1U);
+  ASSERT_EQ(function.assignments[2].branches.size(), 1U);
+  EXPECT_EQ(function.assignments[1].branches[0].label, "loop");
+  EXPECT_EQ(function.assignments[2].branches[0].label, "do");
+  ASSERT_EQ(function.calls.size(), 3U);
+  ASSERT_EQ(function.calls[1].branches.size(), 1U);
+  EXPECT_EQ(function.calls[1].branches[0].offset, function.assignments[1].branches[0].offset);
+  EXPECT_TRUE(function.calls[2].branches.empty());
+}
+
+TEST(LifecycleSyntax, TagsPythonGoAndCppLoopBodies) {
+  constexpr std::array<Fixture, 3> loops{{
+      {"python", R"(
+def forward(title, enabled):
+    alias = title
+    while enabled:
+        alias = 'fallback'
+    display(alias)
+)"},
+      {"go", R"(
+package captions
+func forward(title string, enabled bool) {
+    alias := title
+    for enabled {
+        alias = "fallback"
+    }
+    display(alias)
+}
+)"},
+      {"cpp", R"(
+void forward(std::string title, bool enabled) {
+    auto alias = title;
+    for (; enabled;) {
+        alias = "fallback";
+    }
+    display(alias);
+}
+)"},
+  }};
+  for (const auto &fixture : loops) {
+    SCOPED_TRACE(fixture.language);
+    const auto file = sq::parse_file("captions", fixture.source, std::string(fixture.language));
+    ASSERT_FALSE(file.has_errors);
+    ASSERT_EQ(file.functions.size(), 1U);
+    const auto &function = file.functions.front();
+    ASSERT_EQ(function.assignments.size(), 2U);
+    EXPECT_TRUE(function.assignments[0].branches.empty());
+    ASSERT_EQ(function.assignments[1].branches.size(), 1U);
+    EXPECT_EQ(function.assignments[1].branches[0].label, "loop");
+    ASSERT_EQ(function.calls.size(), 1U);
+    EXPECT_TRUE(function.calls[0].branches.empty());
+  }
+}
+
+TEST(LifecycleSyntax, DistinguishesPythonConditionalValuesFromTheGuard) {
+  const auto file = sq::parse_file("captions.py", R"(
+def forward(title):
+    return chosen(title) if enabled(title) else fallback(title)
+)",
+                                   "python");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 1U);
+  const auto &function = file.functions.front();
+  ASSERT_EQ(function.calls.size(), 3U);
+  EXPECT_EQ(function.calls[0].callee, "chosen");
+  EXPECT_EQ(function.calls[1].callee, "enabled");
+  EXPECT_EQ(function.calls[2].callee, "fallback");
+  ASSERT_EQ(function.calls[0].branches.size(), 1U);
+  EXPECT_TRUE(function.calls[1].branches.empty());
+  ASSERT_EQ(function.calls[2].branches.size(), 1U);
+  ASSERT_EQ(function.returns.size(), 2U);
+  for (std::size_t index = 0; index < function.returns.size(); ++index) {
+    const auto &site = function.returns[index];
+    const auto &call = function.calls[index * 2];
+    ASSERT_TRUE(site.result_call.has_value());
+    EXPECT_EQ(site.result_call->offset, call.offset);
+    ASSERT_EQ(site.branches.size(), 1U);
+    EXPECT_EQ(site.branches[0].offset, call.branches[0].offset);
+    EXPECT_EQ(site.branches[0].label, index == 0 ? "if" : "else");
+  }
+  EXPECT_EQ(function.returns[0].branches[0].control_offset,
+            function.returns[1].branches[0].control_offset);
+}
+
 } // namespace
