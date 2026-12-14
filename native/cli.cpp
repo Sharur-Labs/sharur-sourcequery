@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "sql.hpp"
+#include "tree.hpp"
 
 #include <sqlite3.h>
 
@@ -21,12 +22,15 @@
 
 namespace sq {
 namespace {
-constexpr auto usage = R"(Usage: sourcequery [PATH] [-q SQL] [--param NAME=VALUE ...]
+constexpr auto usage =
+    R"(Usage: sourcequery [PATH] [-q SQL] [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
   -q, --query SQL       Execute one statement and exit
   -p, --param NAME=VALUE
                         Bind a named value (repeatable)
+  --format tree|classic
+                        Set TRACE output (default: tree)
   --help                Show this help
   --version             Show the program version
 
@@ -39,14 +43,18 @@ TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.
 FILE selects the exact index-relative origin path.
 DEPTH 1–16 follows resolved call hops. The local call is hop 1.
-Try TRACE PARAMETER 'name' IN 'greet' TO 'display';
+With examples/greetings open, run
+  TRACE PARAMETER 'name' IN 'greet' TO 'display';
+With examples/forwarding open, run
+  TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
 
-.schema             Show the tables and columns
-.param NAME=VALUE   Bind a value to :NAME
-.params             List current bindings
-.unset NAME         Remove a binding
-.help               Show this help
-.quit               Exit the shell
+.schema               Show the tables and columns
+.format tree|classic  Set TRACE output (default: tree)
+.param NAME=VALUE     Bind a value to :NAME
+.params               List current bindings
+.unset NAME           Remove a binding
+.help                 Show this help
+.quit                 Exit the shell
 )";
 constexpr std::string_view whitespace = " \t\n\r\f\v";
 
@@ -282,10 +290,23 @@ void bind(Bindings &bindings, std::string_view assignment) {
   bindings.insert_or_assign(std::string(name), parameter_value(assignment.substr(equals + 1)));
 }
 
+enum class TraceFormat { tree, classic };
+
+TraceFormat parse_format(std::string_view value) {
+  if (value == "tree") {
+    return TraceFormat::tree;
+  }
+  if (value == "classic") {
+    return TraceFormat::classic;
+  }
+  throw std::invalid_argument("expected TRACE format tree or classic");
+}
+
 struct Options {
   std::filesystem::path path{"."};
   std::optional<std::string_view> query;
   Bindings bindings;
+  TraceFormat format = TraceFormat::tree;
   bool help = false;
   bool version = false;
 };
@@ -312,7 +333,8 @@ Options parse_options(int argc, char **argv) {
         return options;
       }
       const bool query = name == "-q" || name == "--query";
-      if (!query && name != "-p" && name != "--param") {
+      const bool format = name == "--format";
+      if (!query && !format && name != "-p" && name != "--param") {
         throw std::invalid_argument("unknown option: " + std::string(name));
       }
       if (equals == argument.npos && i + 1 == argc) {
@@ -322,6 +344,8 @@ Options parse_options(int argc, char **argv) {
           equals == argument.npos ? std::string_view(argv[++i]) : argument.substr(equals + 1);
       if (query) {
         options.query = value;
+      } else if (format) {
+        options.format = parse_format(value);
       } else {
         bind(options.bindings, value);
       }
@@ -450,8 +474,11 @@ void print_hops(std::ostream &output, const Result &result) {
   }
 }
 
-void print_result(std::ostream &output, std::ostream &errors, const Result &result) {
-  if (result.cross_trace) {
+void print_result(std::ostream &output, std::ostream &errors, const Result &result,
+                  TraceFormat format) {
+  if (result.trace && format == TraceFormat::tree) {
+    print_tree(output, result);
+  } else if (result.cross_trace) {
     print_hops(output, result);
   } else {
     print_table(output, result);
@@ -485,7 +512,8 @@ bool empty_sql(std::string_view text) {
   return true;
 }
 
-bool handle_command(Bindings &bindings, std::string_view line, std::ostream &output) {
+bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view line,
+                    std::ostream &output) {
   const auto separator = line.find_first_of(whitespace);
   const auto command = line.substr(0, separator);
   const auto arguments = separator == line.npos ? std::string_view{} : trim(line.substr(separator));
@@ -496,6 +524,8 @@ bool handle_command(Bindings &bindings, std::string_view line, std::ostream &out
     output << QueryEngine::schema() << '\n';
   } else if (command == ".help" && arguments.empty()) {
     output << shell_help;
+  } else if (command == ".format") {
+    format = parse_format(arguments);
   } else if (command == ".param") {
     bind(bindings, arguments);
   } else if (command == ".params" && arguments.empty()) {
@@ -513,8 +543,8 @@ bool handle_command(Bindings &bindings, std::string_view line, std::ostream &out
   return false;
 }
 
-int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ostream &output,
-          std::ostream &errors, bool interactive) {
+int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istream &input,
+          std::ostream &output, std::ostream &errors, bool interactive) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -523,7 +553,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
   const auto execute = [&](std::string_view sql) {
     if (!empty_sql(sql)) {
       try {
-        print_result(output, errors, engine.query(sql, bindings));
+        print_result(output, errors, engine.query(sql, bindings), format);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -559,7 +589,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
     const auto trimmed = trim(line);
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
       try {
-        if (handle_command(bindings, trimmed, output)) {
+        if (handle_command(bindings, format, trimmed, output)) {
           break;
         }
       } catch (const std::invalid_argument &error) {
@@ -649,10 +679,10 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
       if (!detail::valid_utf8(*options.query)) {
         throw QueryError("query must be valid UTF-8");
       }
-      print_result(output, errors, engine.query(*options.query, options.bindings));
+      print_result(output, errors, engine.query(*options.query, options.bindings), options.format);
       return 0;
     }
-    return shell(engine, options.bindings, input, output, errors, interactive);
+    return shell(engine, options.bindings, options.format, input, output, errors, interactive);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;
