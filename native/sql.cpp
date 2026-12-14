@@ -6,6 +6,8 @@
 #include <sqlite3.h>
 
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -431,23 +433,115 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
 }
 } // namespace
 
+// Small indexes keep the original single-connection in-memory fast path.
+// For large repositories all readers open the same private temporary file.
+struct QueryEngine::Storage {
+  std::string directory;
+  std::string path;
+
+  Storage() {
+    const auto base = std::filesystem::absolute(std::filesystem::temp_directory_path());
+    directory = (base / "sourcequery-XXXXXX").string();
+    if (mkdtemp(directory.data()) == nullptr) {
+      throw QueryError("Could not create a private temporary index directory.");
+    }
+    path = directory + "/index.sqlite";
+  }
+  ~Storage() {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(directory, ignored);
+  }
+};
+
+namespace {
+bool use_disk(const std::vector<SourceFile> &files) {
+  if (files.size() >= 10'000) {
+    return true;
+  }
+  std::size_t rows = 0;
+  std::size_t text_bytes = 0;
+  for (const auto &file : files) {
+    for (const auto &function : file.functions) {
+      rows += 1 + function.parameters.size() + function.calls.size();
+      for (const auto &call : function.calls) {
+        rows += call.arguments.size();
+        for (const auto &argument : call.arguments) {
+          text_bytes += argument.text.size();
+        }
+      }
+      if (rows >= 100'000 || text_bytes >= 8 * 1024 * 1024) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+} // namespace
+
+void QueryEngine::protect() {
+  execute(db_, "PRAGMA query_only = ON;");
+  sqlite3_limit(db_, SQLITE_LIMIT_SQL_LENGTH, max_sql_bytes);
+  sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, max_value_bytes);
+  check(db_, sqlite3_set_authorizer(db_, authorize, nullptr));
+}
+
 QueryEngine::QueryEngine(const std::vector<SourceFile> &files) {
+  if (use_disk(files)) {
+    storage_ = std::make_shared<Storage>();
+  }
+  const char *name = storage_ ? storage_->path.c_str() : ":memory:";
   const int open_result =
-      sqlite3_open_v2(":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+      sqlite3_open_v2(name, &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
   try {
     check(db_, open_result);
+    // A failed build always discards the private index. It is never reopened
+    // after an interrupted build and no existing user data is modified.
+    if (storage_) {
+      execute(db_, "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;"
+                   "PRAGMA cache_size = -32768; PRAGMA temp_store = FILE;");
+    }
     execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
     execute(db_, index_schema);
     load_index(db_, files);
     execute(db_, indexes);
-    execute(db_, "COMMIT; PRAGMA query_only = ON;");
-    sqlite3_limit(db_, SQLITE_LIMIT_SQL_LENGTH, max_sql_bytes);
-    sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, max_value_bytes);
-    check(db_, sqlite3_set_authorizer(db_, authorize, nullptr));
+    execute(db_, "COMMIT;");
+    protect();
   } catch (...) {
     sqlite3_close(db_);
     throw;
   }
+}
+
+QueryEngine::QueryEngine(ReaderTag, const QueryEngine &source) : storage_(source.storage_) {
+  const char *name = storage_ ? storage_->path.c_str() : ":memory:";
+  const int flags = storage_ ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+  const int opened = sqlite3_open_v2(name, &db_, flags, nullptr);
+  try {
+    check(db_, opened);
+    if (!storage_) {
+      auto *copy = sqlite3_backup_init(db_, "main", source.db_, "main");
+      if (copy == nullptr) {
+        fail(db_, sqlite3_errcode(db_));
+      }
+      const int step = sqlite3_backup_step(copy, -1);
+      check(db_, sqlite3_backup_finish(copy));
+      if (step != SQLITE_DONE) {
+        fail(db_, step);
+      }
+    }
+    protect();
+  } catch (...) {
+    sqlite3_close(db_);
+    throw;
+  }
+}
+
+std::unique_ptr<QueryEngine> QueryEngine::reader() const {
+  if (sqlite3_threadsafe() == 0) {
+    throw QueryError("Concurrent queries require a thread-safe SQLite build.");
+  }
+  return std::unique_ptr<QueryEngine>(new QueryEngine(ReaderTag{}, *this));
 }
 
 QueryEngine::~QueryEngine() { sqlite3_close(db_); }

@@ -5,7 +5,7 @@ C++17 compiler and the SQLite development package. Open a local directory
 with `build/sourcequery PATH`. The default directory is `.`. Use
 `build/sourcequery --help` to see the query options.
 
-The shell and source queries build an in-memory index from source files. The index uses
+The shell and source queries build a temporary index from source files. The index uses
 relative paths with forward slashes and supports Python, JavaScript (including
 JSX), TypeScript, TSX, C, C++, Rust and Go. Extension matching is
 case-insensitive. Ambiguous `.h` headers use the C++ parser. Sourcequery skips
@@ -276,3 +276,26 @@ LOCATE 'py/greetings.py' LINE 7;
 The result includes the path, function name, start line and byte column,
 end line, callee, the call's start line and byte column, and the argument
 position and text.
+
+## Index storage and parallel readers
+
+Sourcequery builds one index per session. The engine keeps small indexes in
+memory. With 10,000 or more files, 100,000 or more combined function,
+parameter, call and argument rows, or 8 MiB of argument text, it builds a
+SQLite file in a private temporary directory. Set `TMPDIR` to a trusted
+directory with enough disk space. The temporary database includes source
+excerpts and paths. The last connection removes the database on normal
+shutdown. A crash or forced termination can leave a `sourcequery-XXXXXX`
+directory behind. Consider this when working with confidential sources.
+
+Native clients can call `QueryEngine::reader()` before starting worker threads.
+Use one connection per worker. Each reader has independent named bindings,
+a fresh execution budget per query and the same read-only rules. Small
+in-memory indexes are copied into worker connections. Larger indexes share
+one disk file. Readers keep their snapshot alive even if the original engine
+closes or the application reloads the repository. Use a thread-safe SQLite build.
+
+Parsing and link resolution still use memory during index construction.
+The disk threshold limits SQLite storage pressure and does not bound overall
+peak memory. A database size threshold alone cannot demonstrate support for
+a repository the size of Chromium.

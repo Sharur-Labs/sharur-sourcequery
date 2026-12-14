@@ -3,6 +3,7 @@
 #include "model.hpp"
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -38,6 +39,8 @@ class QueryEngine {
 public:
   explicit QueryEngine(const std::vector<SourceFile> &files);
   ~QueryEngine();
+  // Create readers before dispatch. Give each worker its own connection.
+  [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;
   QueryEngine(const QueryEngine &) = delete;
   QueryEngine &operator=(const QueryEngine &) = delete;
   QueryEngine(QueryEngine &&) = delete;
@@ -50,6 +53,11 @@ public:
 
 private:
   static constexpr int max_sql_bytes = 100'000;
+  struct Storage;
+  struct ReaderTag {};
+  QueryEngine(ReaderTag, const QueryEngine &source);
+  void protect();
+  std::shared_ptr<Storage> storage_;
   sqlite3 *db_ = nullptr;
 };
 } // namespace sq
