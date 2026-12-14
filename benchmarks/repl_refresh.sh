@@ -12,25 +12,29 @@ fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 query='TRACE PARAMETER :item IN :caller FILE :path;'
 bindings=('.param item=label' '.param caller=browse' '.param path=card.py')
+marker='__sourcequery_benchmark_end__'
+marker_query="SELECT '$marker' AS marker;"
 
 write_card() {
   printf 'def browse(label):\n    %s(label)\n' "$1" > "$fixture/card.py"
 }
 
 read_callee() {
-  local line expected=$1
-  local row='^card\.py[[:space:]]+browse[[:space:]]+label[[:space:]]+([^[:space:]]+)'
+  local line output='' expected=$1 unexpected=$2
+  local expected_word="(^|[^[:alnum:]_])$expected([^[:alnum:]_]|$)"
+  local unexpected_word="(^|[^[:alnum:]_])$unexpected([^[:alnum:]_]|$)"
   while IFS= read -r -t 5 -u "$query_out" line; do
-    if [[ $line =~ $row ]]; then
-      if [[ ${BASH_REMATCH[1]} != "$expected" ]]; then
-        printf 'Expected %s, found %s\n' "$expected" "${BASH_REMATCH[1]}" >&2
+    if [[ $line == "$marker" ]]; then
+      if [[ ! $output =~ $expected_word || $output =~ $unexpected_word ]]; then
+        printf 'Expected trace to show %s alone. Observed:%s\n' "$expected" "$output" >&2
         return 1
       fi
-      printf '%s\n' "$line"
+      printf 'Observed callee %s\n' "$expected"
       return 0
     fi
+    output+=$'\n'"$line"
   done
-  printf 'No result row for expected callee %s\n' "$expected" >&2
+  printf 'No complete trace for expected callee %s\n' "$expected" >&2
   return 1
 }
 
@@ -39,15 +43,15 @@ coproc SOURCEQUERY { exec stdbuf -oL "$binary" "$fixture"; }
 query_pid=$SOURCEQUERY_PID
 exec {query_in}>&"${SOURCEQUERY[1]}" {query_out}<&"${SOURCEQUERY[0]}"
 
-printf '%s\n' "${bindings[@]}" "$query" >&"$query_in"
-read_callee prepare
+printf '%s\n' "${bindings[@]}" "$query" "$marker_query" >&"$query_in"
+read_callee prepare publish
 write_card publish
 if [[ $mode == reload ]]; then
-  printf '.reload\n%s\n' "$query" >&"$query_in"
-  read_callee publish
+  printf '.reload\n%s\n' "$query" "$marker_query" >&"$query_in"
+  read_callee publish prepare
 else
-  printf '%s\n' "$query" >&"$query_in"
-  read_callee prepare
+  printf '%s\n' "$query" "$marker_query" >&"$query_in"
+  read_callee prepare publish
 fi
 printf '.quit\n' >&"$query_in"
 wait "$query_pid"

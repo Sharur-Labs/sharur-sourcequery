@@ -42,11 +42,12 @@ bare relaunch loses the bindings.
 | Workflow | Actions after the edit | Result |
 | --- | ---: | --- |
 | Exit, relaunch, set three bindings, repeat the trace | 6 | Measured refreshed result |
-| Run `.reload` and repeat the trace | 2 | Proposed workflow with retained bindings |
+| Run `.reload` and repeat the trace | 2 | Measured refreshed result with retained bindings |
 
-Run the driver with `reload` to verify that the same open session shows
-`publish` using the original bindings after one reload. The driver
-invokes the native binary through Bash and `stdbuf`.
+Run the driver with `reload` on a build that supports the command. The
+same open session showed `publish` using the original bindings after
+one reload. The driver invokes the native binary through Bash and
+`stdbuf`.
 
 A repository overview grouped a separate fixture's Python, JavaScript
 and Go files by language in one SQL statement, including the Go file's
