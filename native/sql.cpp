@@ -7,7 +7,6 @@
 
 #include <chrono>
 #include <memory>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -333,16 +332,12 @@ Value read_value(sqlite3_stmt *statement, int column) {
   }
 }
 
-std::size_t value_size(const Value &value) {
-  return std::visit(
-      [](const auto &cell) -> std::size_t {
-        using T = std::decay_t<decltype(cell)>;
-        if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, Blob>) {
-          return cell.size();
-        }
-        return 8;
-      },
-      value);
+std::size_t value_size(sqlite3_stmt *statement, int column) {
+  const int type = sqlite3_column_type(statement, column);
+  if (type == SQLITE_TEXT || type == SQLITE_BLOB) {
+    return static_cast<std::size_t>(sqlite3_column_bytes(statement, column));
+  }
+  return 8;
 }
 
 Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, bool cross_trace) {
@@ -382,15 +377,22 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
       result.truncated = true;
       break;
     }
+    // Reject an oversized row before copying any of its values out of SQLite.
+    for (int column = 0; column < column_count; ++column) {
+      const auto size = value_size(statement.get(), column);
+      if (size > max_result_bytes - bytes) {
+        result.truncated = true;
+        break;
+      }
+      bytes += size;
+    }
+    if (result.truncated) {
+      break;
+    }
     std::vector<Value> row;
     row.reserve(static_cast<std::size_t>(column_count));
     for (int column = 0; column < column_count; ++column) {
       row.push_back(read_value(statement.get(), column));
-      bytes += value_size(row.back());
-    }
-    if (bytes > max_result_bytes) {
-      result.truncated = true;
-      break;
     }
     result.rows.push_back(std::move(row));
   }

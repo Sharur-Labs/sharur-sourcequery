@@ -176,4 +176,22 @@ SELECT max(n) FROM numbers;
   const Rows expected{{std::int64_t{1}}};
   EXPECT_EQ(engine.query("SELECT 1;").rows, expected);
 }
+
+TEST(NativeSql, SkipsAnOversizedRowAndKeepsEarlierRows) {
+  QueryEngine engine({});
+  const auto result = engine.query(R"sql(
+SELECT X'01', X'02', X'03'
+UNION ALL
+SELECT zeroblob(3100000), zeroblob(3100000), zeroblob(3100000);
+)sql");
+
+  const Rows expected{{Blob{1}, Blob{2}, Blob{3}}};
+  EXPECT_EQ(result.rows, expected);
+  EXPECT_TRUE(result.truncated);
+
+  const auto next = engine.query("SELECT 'ready';");
+  const Rows ready{{std::string("ready")}};
+  EXPECT_EQ(next.rows, ready);
+  EXPECT_FALSE(next.truncated);
+}
 } // namespace
