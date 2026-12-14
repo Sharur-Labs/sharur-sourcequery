@@ -70,7 +70,7 @@ TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
   const auto help = invoke({"--help"});
   EXPECT_EQ(help.status, 0);
   EXPECT_NE(help.output.find("--version"), std::string::npos);
-  EXPECT_NE(help.output.find("-h and -p select the legacy CLI"), std::string::npos);
+  EXPECT_NE(help.output.find("-h ADDRESS or -p NUMBER"), std::string::npos);
 
   const auto version = invoke({"--version"});
   EXPECT_EQ(version.status, 0);
