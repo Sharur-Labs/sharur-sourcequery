@@ -37,6 +37,7 @@ GTEST_OBJS    := $(OBJ)/gtest/gtest-all.o $(OBJ)/gtest/gtest_main.o
 .PHONY: all tests unit smoke
 .DELETE_ON_ERROR:
 include utils/grammars.mk
+include gui/gui.mk
 
 all: $(BIN) tests
 tests: unit smoke

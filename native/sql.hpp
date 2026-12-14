@@ -41,6 +41,8 @@ public:
   ~QueryEngine();
   // Create readers before dispatch. Give each worker its own connection.
   [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;
+  // Parameter IDs belong to the current index.
+  Result trace_parameter(std::int64_t parameter_id, int depth);
   QueryEngine(const QueryEngine &) = delete;
   QueryEngine &operator=(const QueryEngine &) = delete;
   QueryEngine(QueryEngine &&) = delete;

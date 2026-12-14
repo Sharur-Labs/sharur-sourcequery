@@ -60,7 +60,8 @@ std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors) {
 
 } // namespace
 
-std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
+std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
+                                 const SourceObserver &observe) {
   const auto root = fs::canonical(path);
   if (!fs::is_directory(root)) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
@@ -93,6 +94,9 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
     } else if (!detail::valid_utf8(source)) {
       warn(errors, root, source_path, "source is not UTF-8");
     } else {
+      if (observe) {
+        observe(source);
+      }
       auto language = language_for(relative);
       files.push_back(parse_file(std::move(relative), source, std::move(language)));
     }
