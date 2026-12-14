@@ -35,3 +35,7 @@ class Footer:
     def caption(self, title):
         clean = normalize_name(title)
         return render_label(clean, "footer")
+
+
+def marked_label(title):
+    return render_label(title, "label") + blank_space()

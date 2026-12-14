@@ -40,7 +40,7 @@ call_shapes AS (
     WHERE slot = 1
 ),
 candidates AS (
-    SELECT fn.id, fn.name, fn.line, f.path, f.language,
+    SELECT fn.id, fn.name, fn.line, fn.column, f.path, f.language,
            COALESCE(p.parameter_count, 0) AS parameters,
            cs.ordered_arities,
            o.id AS origin_id,
@@ -67,9 +67,9 @@ differences AS (
     GROUP BY candidate.id
 )
 SELECT CASE WHEN parameter_delta + argument_delta = 0 THEN 'exact' ELSE 'near' END AS shape_match,
-       language, path, line, name AS function,
+       language, path, line, column, name AS function,
        parameters, ordered_arities AS call_arities, parameter_delta, argument_delta
 FROM differences
 WHERE parameter_delta + argument_delta <= 1
-ORDER BY parameter_delta + argument_delta, path, line, id
+ORDER BY parameter_delta + argument_delta, path, line, column, id
 LIMIT 50;

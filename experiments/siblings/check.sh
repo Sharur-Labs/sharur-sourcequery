@@ -21,14 +21,17 @@ check() {
 
 # The exact rows include an intentional false positive. The full row check
 # excludes reordered calls, two changes, a missing call, and same-language code.
-check make_label 'exact javascript badge.js 13 buildBadge 2 1,2 0 0
-exact javascript badge.js 18 clampScore 2 1,2 0 0
-near javascript badge.js 23 badgeWithOption 3 1,2 1 0
-near javascript badge.js 28 bannerWithMarker 2 1,3 0 1'
-check preview_line 'exact javascript badge.js 51 previewText 1 0,1 0 0'
+check make_label 'exact javascript badge.js 13 1 buildBadge 2 1,2 0 0
+exact javascript badge.js 18 1 clampScore 2 1,2 0 0
+near javascript badge.js 23 1 badgeWithOption 3 1,2 1 0
+near javascript badge.js 28 1 bannerWithMarker 2 1,3 0 1'
+check preview_line 'exact javascript badge.js 51 1 previewText 1 0,1 0 0'
+# Same name, path and line, with each method at its own definition column.
+check marked_label 'exact javascript badge.js 57 16 greet 1 2,0 0 0
+exact javascript badge.js 57 104 greet 1 2,0 0 0'
 check caption ''
 check normalize_name ''
 check blank_space ''
 check missing_name ''
 
-printf '%s\n' 'Structural sibling fixture passed (6 queries).'
+printf '%s\n' 'Structural sibling fixture passed (7 queries).'

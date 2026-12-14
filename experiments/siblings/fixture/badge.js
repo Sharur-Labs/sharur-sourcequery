@@ -52,3 +52,6 @@ function previewText(guest) {
   const padding = defaultSpace();
   return cleanGuest(guest + padding);
 }
+
+// Keep both definitions on one line to exercise distinct columns.
+class Header { greet(title) { return formatBadge(title, "header") + defaultSpace(); } } class Footer { greet(title) { return formatBadge(title, "footer") + defaultSpace(); } }
