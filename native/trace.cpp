@@ -303,7 +303,11 @@ std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings 
     return std::nullopt;
   }
 
-  Bindings bindings{{"path", read_text(lexer.next(), parameters, "LOCATE")}};
+  auto path = read_text(lexer.next(), parameters, "LOCATE");
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    throw QueryError("LOCATE requires a nonempty path without null bytes.");
+  }
+  Bindings bindings{{"path", std::move(path)}};
   if (!keyword(lexer.next(), "LINE")) {
     throw QueryError("Expected " + std::string(locate_syntax) + ".");
   }

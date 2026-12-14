@@ -236,6 +236,7 @@ TEST(NativeSql, RejectsMalformedLocateCommandsAndMissingBindings) {
   for (const auto *sql : {
            "LOCATE 'app.py'",
            "LOCATE app.py LINE 4",
+           "LOCATE '' LINE 7",
            "LOCATE 'app.py' LINE 0",
            "LOCATE 'app.py' LINE -1",
            "LOCATE 'app.py' LINE 4.5",
@@ -247,6 +248,8 @@ TEST(NativeSql, RejectsMalformedLocateCommandsAndMissingBindings) {
     EXPECT_THROW(engine.query(sql), QueryError);
   }
   EXPECT_THROW(engine.query("LOCATE :path LINE 4", {{"path", std::int64_t{4}}}), QueryError);
+  EXPECT_THROW(engine.query("LOCATE :path LINE 4", {{"path", std::string("app.py\0extra", 12)}}),
+               QueryError);
   EXPECT_TRUE(engine.query("LOCATE 'missing.py' LINE 4").rows.empty());
   EXPECT_EQ(engine.query("LOCATE 'app.py' LINE 4").rows.size(), 2U);
 }
