@@ -385,6 +385,10 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
     }
     result.columns.emplace_back(name);
   }
+  if (trace.has_value() && trace->visible_limit == 0U) {
+    result.trace_limited = true;
+    return result;
+  }
 
   std::size_t bytes = 0;
   for (int code = sqlite3_step(statement.get()); code != SQLITE_DONE;
@@ -461,7 +465,9 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
       auto &count = std::get<std::int64_t>(limit->second);
       if (count <= static_cast<std::int64_t>(max_rows)) {
         run.visible_limit = static_cast<std::size_t>(count);
-        ++count;
+        if (count > 0) {
+          ++count;
+        }
       }
     }
     return run_query(db_, trace->sql, trace->bindings, run);

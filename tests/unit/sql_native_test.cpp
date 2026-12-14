@@ -195,7 +195,58 @@ TEST(NativeSql, TraceLimitProbeReportsActualOmissionsSeparately) {
 
   const auto empty = engine.query("TRACE PARAMETER 'missing' LIMIT 0");
   EXPECT_TRUE(empty.rows.empty());
-  EXPECT_FALSE(empty.trace_limited);
+  EXPECT_TRUE(empty.trace_limited);
+  EXPECT_EQ(empty.columns, exact.columns);
+}
+
+TEST(NativeSql, TraceLimitZeroSkipsAnExpensiveUnmatchedWalk) {
+  std::vector<Function> functions;
+  for (int level = 1; level <= 14; ++level) {
+    const int start_line = 4 * (level - 1) + 1;
+    std::vector<sq::Call> calls;
+    if (level < 14) {
+      for (int branch = 1; branch <= 3; ++branch) {
+        const int line = start_line + branch;
+        calls.push_back(
+            {"f" + std::to_string(level + 1),
+             line,
+             5,
+             {{"x", 1, line, 8, static_cast<std::size_t>(line * 10), {"x"}, "positional", {}}}});
+      }
+    }
+    functions.push_back({"f" + std::to_string(level),
+                         start_line,
+                         1,
+                         start_line + 3,
+                         {{"x", 1, start_line, 8}},
+                         std::move(calls),
+                         {},
+                         true,
+                         false,
+                         {},
+                         {}});
+  }
+  // A matching callee elsewhere prevents the index from short-circuiting the old lookahead.
+  functions.push_back({"elsewhere",
+                       57,
+                       1,
+                       58,
+                       {{"x", 1, 57, 16}},
+                       {{"no_match", 58, 5, {{"x", 1, 58, 14, 580, {"x"}, "positional", {}}}}},
+                       {},
+                       true,
+                       false,
+                       {},
+                       {}});
+  QueryEngine engine({{"browse.py", "python", std::move(functions), false, {}, {}}});
+
+  const auto result = engine.query("TRACE PARAMETER 'x' IN 'f1' TO 'no_match' DEPTH 13 LIMIT 0;");
+  EXPECT_TRUE(result.trace_limited);
+  EXPECT_TRUE(result.cross_trace);
+  EXPECT_EQ(result.columns.size(), 19U);
+  EXPECT_TRUE(result.rows.empty());
+  EXPECT_TRUE(result.trace_rows.empty());
+  EXPECT_FALSE(result.truncated);
 }
 
 TEST(NativeSql, CrossTraceUsesIndexedLookupsForManyOrigins) {
