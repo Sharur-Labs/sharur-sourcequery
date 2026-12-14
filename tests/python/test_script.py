@@ -79,6 +79,41 @@ class PythonExtractionTests(unittest.TestCase):
         self.assertTrue(file.has_errors)
         self.assertEqual([fn.name for fn in file.functions], ["valid"])
 
+    def test_comprehension_iterations_shadow_only_inside_comprehension(self):
+        file = parse(
+            "def show(label, accent):\n"
+            "    [draw(label, accent) for label in labels(label) for item in items(label)]\n"
+            "    draw(label)\n",
+            "example.py",
+        )
+        (function,) = file.functions
+        draw_in, labels, items, draw_out = function.calls
+        self.assertEqual([arg.identifiers for arg in draw_in.arguments], [(), ("accent",)])
+        self.assertEqual(labels.arguments[0].identifiers, ("label",))
+        self.assertEqual(items.arguments[0].identifiers, ())
+        self.assertEqual(draw_out.arguments[0].identifiers, ("label",))
+        self.assertEqual(function.assignments, ())
+
+    def test_loop_and_exception_targets_overwrite_function_locals(self):
+        source = (
+            "def show(label, error):\n"
+            "    for label, accent in labels(label):\n"
+            "        draw(label)\n"
+            "    try:\n"
+            "        draw(error)\n"
+            "    except ValueError as error:\n"
+            "        draw(error)\n"
+        )
+        (function,) = parse(source, "example.py").functions
+        label, accent, error = function.assignments
+        loop_offset = source.index(":\n", source.index(" in labels"))
+        except_offset = source.index(":\n", source.index(" as error"))
+        self.assertEqual(label, Assignment("label", (), loop_offset, 0))
+        self.assertEqual(accent, Assignment("accent", (), loop_offset, 0))
+        self.assertEqual(error, Assignment("error", (), except_offset, 0))
+        self.assertLess(function.calls[0].arguments[0].offset, loop_offset)
+        self.assertLess(loop_offset, function.calls[1].arguments[0].offset)
+
 
 class ECMAScriptExtractionTests(unittest.TestCase):
     def test_javascript_methods_and_bound_functions(self):
@@ -119,6 +154,32 @@ class ECMAScriptExtractionTests(unittest.TestCase):
         self.assertEqual(nested, Assignment("x", (), source.index("x; draw") + 1, source.index("}") + 1))
         self.assertEqual([item.identifiers for item in (plus, update, kill)], [("x", "label"), ("x",), ()])
         self.assertEqual([item.scope_end for item in (plus, update, kill)], [0, 0, 0])
+
+    def test_javascript_lexical_loop_and_catch_shadowing(self):
+        source = (
+            "function show(label, accent) {\n"
+            "  for (const label of labels) { draw(label, accent); }\n"
+            "  draw(label);\n"
+            "  try { draw(label); } catch ({color: label}) { draw(label); }\n"
+            "  draw(label);\n"
+            "}\n"
+        )
+        (function,) = parse(source, "example.js").functions
+        loop, catch = function.assignments
+        self.assertEqual(loop, Assignment(
+            "label", (), source.index(" of labels"), source.index("}") + 1,
+        ))
+        self.assertEqual(catch, Assignment(
+            "label", (), source.index("})") + 1, source.index("}\n  draw", source.index("catch")) + 1,
+        ))
+        loop_call, after_loop, try_call, catch_call, after_catch = function.calls
+        self.assertLess(loop.offset, loop_call.arguments[0].offset)
+        self.assertLess(loop_call.arguments[0].offset, loop.scope_end)
+        self.assertLess(loop.scope_end, after_loop.arguments[0].offset)
+        self.assertLess(try_call.arguments[0].offset, catch.offset)
+        self.assertLess(catch.offset, catch_call.arguments[0].offset)
+        self.assertLess(catch_call.arguments[0].offset, catch.scope_end)
+        self.assertLess(catch.scope_end, after_catch.arguments[0].offset)
 
     def test_typescript_and_tsx_are_distinct(self):
         file = parse(

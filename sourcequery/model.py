@@ -1,4 +1,7 @@
-"""Source locations and syntax records shared by all supported languages."""
+"""Syntax records with 1-based lines and columns and zero-based byte offsets.
+
+Columns count UTF-8 bytes. End offsets are exclusive.
+"""
 
 from dataclasses import dataclass
 
@@ -31,6 +34,12 @@ class Call:
 
 @dataclass(frozen=True)
 class Assignment:
+    """A binding update that applies when analysis reaches its offset.
+
+    A nonzero scope_end bounds a lexical binding. Empty identifiers remove
+    previously tracked references from the binding.
+    """
+
     name: str
     identifiers: tuple[str, ...]
     offset: int
