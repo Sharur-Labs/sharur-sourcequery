@@ -17,3 +17,4 @@ if ((${#failed[@]})); then
   exit 1
 fi
 echo "All unit tests passed."
+make -j"$(nproc)" benchmark
