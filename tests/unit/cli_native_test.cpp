@@ -121,6 +121,32 @@ TEST_F(NativeCliTest, EventsKeepsLongLifecycleSnippetsCopyable) {
   EXPECT_NE(result.output.find(snippet), std::string::npos);
 }
 
+TEST_F(NativeCliTest, EventsOnlyOffersCommandsThatSurviveTerminalEscaping) {
+  write("nested.js", "function page(name) { render(label(\n"
+                     "    name\n"
+                     "  )); }\n"
+                     "function label(x){return x;}\n");
+  write("tab\tpath.js", "function label(x){return x;}\n");
+
+  const auto nested = invoke({"-q", "EVENTS 'nested.js' LINE 1"});
+  EXPECT_EQ(nested.status, 0) << nested.errors;
+  EXPECT_NE(nested.output.find("label(\\x0a    name\\x0a  )"), std::string::npos);
+  EXPECT_NE(nested.output.find("unavailable"), std::string::npos);
+  const std::string command = "LIFECYCLE FROM 'nested.js' LINE 1 COLUMN 30 SYMBOL 'label';";
+  EXPECT_NE(nested.output.find(command), std::string::npos);
+  EXPECT_EQ(nested.output.find("SYMBOL 'label(\\x0a"), std::string::npos);
+  const auto round_trip = invoke({}, command + "\n");
+  EXPECT_EQ(round_trip.status, 0) << round_trip.errors;
+  EXPECT_NE(round_trip.output.find("call_result"), std::string::npos);
+
+  const auto tab_path = invoke({"--param", R"(path="tab\tpath.js")", "-q", "EVENTS :path LINE 1"});
+  EXPECT_EQ(tab_path.status, 0) << tab_path.errors;
+  EXPECT_NE(tab_path.output.find("tab\\x09path.js"), std::string::npos);
+  EXPECT_NE(tab_path.output.find("unavailable"), std::string::npos);
+  EXPECT_EQ(tab_path.output.find("LIFECYCLE FROM"), std::string::npos);
+  EXPECT_EQ(tab_path.output.find('\t'), std::string::npos);
+}
+
 TEST_F(NativeCliTest, PacksAndRepeatedQueriesReportOrderedResultsAndFailures) {
   write("card.js", "function browse(label) { return label; }\n");
   write("checks pack.sql", "-- comment with a semicolon;\n"
