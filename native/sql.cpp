@@ -218,13 +218,12 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
   std::unordered_map<const Parameter *, std::int64_t> parameter_ids;
   // Only local flows need reverse lookup. Cross-file links are streamed in
   // insertion order, so no repository-wide map or vector of links is needed.
-  std::unordered_map<const Argument *, std::int64_t> argument_ids;
   std::int64_t argument_count = 0;
 
   for (const auto &file : files) {
     const auto file_id = insert(add_file.get(), file.path, file.language, file.has_errors);
     for (const auto &function : file.functions) {
-      argument_ids.clear();
+      std::unordered_map<const Argument *, std::int64_t> argument_ids;
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
                                       function.column, function.end_line);
       for (const auto &parameter : function.parameters) {
