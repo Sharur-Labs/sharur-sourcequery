@@ -143,6 +143,8 @@ rows. Macro expansion is outside the trace.
 
 Cross-file resolution uses syntax from the indexed files. Python follows
 supported imports of local modules, including package-relative imports.
+Python functions defined inside a module-level conditional are outside
+the resolution model.
 JavaScript and TypeScript follow supported static imports with relative
 paths and named, default or namespace bindings. C and C++ use eligible
 free-function definitions and account for file-local names and ambiguity.
