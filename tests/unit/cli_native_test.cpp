@@ -99,6 +99,20 @@ protected:
   fs::path root_;
 };
 
+TEST_F(NativeCliTest, RulePreservesLateBranchDifferencesWhileSqlKeepsItsPreviewLimit) {
+  const std::string path = std::string(140, 'a') + ".js";
+  write(path, "function page(x) { relay(x); relay(x); }\n"
+              "function relay(y) { show(y); }\n");
+  const auto rule = invoke({"-q", "RULE 'split' WHEN HOP = 2 EMIT 'Compare' "
+                                  "ON TRACE PARAMETER 'x' DEPTH 2"});
+  ASSERT_EQ(rule.status, 0) << rule.errors;
+  EXPECT_NE(rule.output.find(path + ":1:20[argument 1] -> " + path + ":2:21"), std::string::npos);
+  EXPECT_NE(rule.output.find(path + ":1:30[argument 1] -> " + path + ":2:21"), std::string::npos);
+  const auto sql = invoke({"-q", "SELECT path AS breadcrumbs FROM files"});
+  ASSERT_EQ(sql.status, 0) << sql.errors;
+  EXPECT_EQ(sql.output.find(path), std::string::npos);
+}
+
 TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
   const auto help = invoke({"--help"});
   EXPECT_EQ(help.status, 0);

@@ -703,7 +703,9 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return run_query(db_, navigation->sql, navigation->bindings);
   }
   if (auto rule = compile_rule(sql, parameters)) {
-    return run_query(db_, rule->sql, rule->bindings);
+    auto result = run_query(db_, rule->sql, rule->bindings);
+    result.tree_rule = true;
+    return result;
   }
   if (auto trace = compile_trace(sql, parameters)) {
     TraceRun run{trace->cross_trace, std::nullopt};

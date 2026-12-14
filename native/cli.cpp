@@ -525,6 +525,12 @@ void print_table(std::ostream &output, const Result &result) {
   }
   write_row(ruler);
   for (std::size_t i = 1; i < display.size(); ++i) {
+    // The final cell needs no padding. Preserve late branches even when
+    // two routes share more than the normal table preview width.
+    if (result.tree_rule) {
+      const auto &route = std::get<std::string>(result.rows[i - 1].back());
+      display[i].back() = detail::display_text(route, std::numeric_limits<std::size_t>::max());
+    }
     write_row(display[i]);
   }
 }

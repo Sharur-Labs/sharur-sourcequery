@@ -208,6 +208,10 @@ public:
     if (!index.isValid() || !result_) return {};
     const auto &value = result_->rows.at(static_cast<std::size_t>(index.row()))
                             .at(static_cast<std::size_t>(index.column()));
+    if (result_->tree_rule && index.column() == columnCount() - 1 &&
+        (role == Qt::DisplayRole || role == Qt::ToolTipRole)) {
+      return displayValue(value, std::numeric_limits<std::size_t>::max());
+    }
     if (role == Qt::DisplayRole) return displayValue(value);
     if (role == typedValueRole) return nativeValue(value);
     if (role == sqlTypeRole) return typeOf(value);
