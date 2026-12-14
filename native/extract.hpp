@@ -28,11 +28,16 @@ inline TSNode child(TSNode node, std::string_view name) {
              : ts_node_child_by_field_name(node, name.data(), static_cast<uint32_t>(name.size()));
 }
 
-inline BranchArm arm(TSNode control, TSNode body, std::string label) {
+inline BranchArm arm(TSNode control, TSNode body, std::string label,
+                     std::size_t exhaustive_arms = 0) {
   const auto point = ts_node_start_point(body);
-  return {
-      ts_node_start_byte(control),     ts_node_start_byte(body),           ts_node_end_byte(body),
-      static_cast<int>(point.row) + 1, static_cast<int>(point.column) + 1, std::move(label)};
+  return {ts_node_start_byte(control),
+          ts_node_start_byte(body),
+          ts_node_end_byte(body),
+          static_cast<int>(point.row) + 1,
+          static_cast<int>(point.column) + 1,
+          std::move(label),
+          exhaustive_arms};
 }
 
 inline std::optional<std::pair<TSNode, TSNode>> conditional_values(TSNode node) {
@@ -92,25 +97,46 @@ template <typename Visitor> void returned_expressions(TSNode value, Visitor visi
   }
 }
 
+inline std::size_t exhaustive_if_arms(TSNode node) {
+  const auto alternative = child(node, "alternative");
+  if (ts_node_is_null(alternative)) {
+    return 0;
+  }
+  if (kind(alternative) != "elif_clause") {
+    return 2;
+  }
+  // Python exposes each elif and else directly on the same if statement.
+  std::size_t arms = 1;
+  for (uint32_t index = 0; index < ts_node_named_child_count(node); ++index) {
+    const auto clause = ts_node_named_child(node, index);
+    if (kind(clause) == "elif_clause") {
+      ++arms;
+    } else if (kind(clause) == "else_clause") {
+      return arms + 1;
+    }
+  }
+  return 0;
+}
+
 inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node) {
   if (among(parent,
             {"if_statement", "if_expression", "conditional_expression", "ternary_expression"})) {
     if (ts_node_eq(node, child(parent, "consequence"))) {
-      return arm(parent, node, "if");
+      return arm(parent, node, "if", exhaustive_if_arms(parent));
     }
     if (kind(node) == "elif_clause") {
-      return arm(parent, node, "elif");
+      return arm(parent, node, "elif", exhaustive_if_arms(parent));
     }
     if (kind(node) == "else_clause" || ts_node_eq(node, child(parent, "alternative"))) {
-      return arm(parent, node, "else");
+      return arm(parent, node, "else", exhaustive_if_arms(parent));
     }
   }
   if (const auto choices = conditional_values(parent)) {
     if (ts_node_eq(node, choices->first)) {
-      return arm(parent, node, "if");
+      return arm(parent, node, "if", 2);
     }
     if (ts_node_eq(node, choices->second)) {
-      return arm(parent, node, "else");
+      return arm(parent, node, "else", 2);
     }
   }
   if (among(parent, {"for_statement", "for_in_statement", "for_range_loop", "for_expression",
