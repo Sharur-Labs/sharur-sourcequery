@@ -1,11 +1,16 @@
--- Which languages and files are in the index?
-OVERVIEW;
-
 -- Where is greet defined?
-DEFINITIONS 'greet';
+SELECT files.path, functions.line
+FROM functions JOIN files ON files.id = functions.file_id
+WHERE functions.name = 'greet'
+ORDER BY files.path;
 
--- Which functions call display?
-CALLS TO 'display';
+-- Which functions call display, including callers that pass a constant?
+SELECT files.path, calls.line, functions.name AS caller
+FROM calls
+JOIN functions ON functions.id = calls.function_id
+JOIN files ON files.id = functions.file_id
+WHERE calls.callee = 'display'
+ORDER BY files.path, calls.line;
 
 -- Which argument receives the original name?
 TRACE PARAMETER 'name' IN 'greet' TO 'display';

@@ -23,7 +23,7 @@ semicolon or continue it over multiple lines. You can run one statement with
 `-q`/`--query` or feed multiple UTF-8 statements into standard input.
 
 ```sh
-build/sourcequery examples/greetings < examples/greetings/tour.sql
+build/sourcequery examples/greetings < examples/greetings/navigation.sql
 ```
 
 Use `OVERVIEW` to see which languages were indexed and how many files,

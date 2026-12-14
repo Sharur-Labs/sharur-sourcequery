@@ -61,7 +61,8 @@ program behavior and whether the path can execute.
 The [native implementation](native/) uses Tree-sitter for syntax and an
 in-memory SQLite index for queries. Build the tests with `make tests` and
 run them with `utils/run_unit.sh` and `utils/run_smoke.sh`. The example tours
-cover [local tracing](examples/greetings/tour.sql) and
+cover [native navigation](examples/greetings/navigation.sql),
+[local tracing](examples/greetings/tour.sql) and
 [multi-file tracing](examples/forwarding/tour.sql).
 
 The [legacy C++ prototype options](docs/cpp-prototype.md) are available
