@@ -21,7 +21,7 @@ struct Argument {
   std::size_t offset = 0;
   Names identifiers;
   std::string kind = "positional"; // keyword, variadic_positional, variadic_keyword
-  std::string keyword{};
+  std::string keyword;
 };
 struct Call {
   std::string callee;
@@ -43,8 +43,8 @@ struct Function {
   std::vector<Assignment> assignments;
   bool eligible = true;    // false for methods and nested definitions
   bool file_local = false; // e.g. static in C
-  std::string scope{};     // :: separated C++ or Rust scope
-  Names exports{};         // JS/TS exported names including default
+  std::string scope;       // :: separated C++ or Rust scope
+  Names exports;           // JS/TS exported names including default
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding
@@ -53,7 +53,7 @@ struct SourceFile {
   std::string path, language;
   std::vector<Function> functions;
   bool has_errors = false;
-  std::vector<Import> imports{};
-  std::string package{}; // Go package name
+  std::vector<Import> imports;
+  std::string package; // Go package name
 };
 } // namespace sq
