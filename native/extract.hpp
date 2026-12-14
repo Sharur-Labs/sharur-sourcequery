@@ -1,10 +1,159 @@
 #pragma once
 
 #include "model.hpp"
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
 #include <string_view>
 #include <tree_sitter/api.h>
+#include <utility>
 
 namespace sq {
 void extract_script(SourceFile &file, TSNode root, std::string_view source);
 void extract_compiled(SourceFile &file, TSNode root, std::string_view source);
+
+namespace lifecycle_syntax {
+
+inline std::string_view kind(TSNode node) {
+  return ts_node_is_null(node) ? std::string_view{} : ts_node_type(node);
+}
+
+inline bool among(TSNode node, std::initializer_list<std::string_view> types) {
+  return std::find(types.begin(), types.end(), kind(node)) != types.end();
+}
+
+inline TSNode child(TSNode node, std::string_view name) {
+  return ts_node_is_null(node)
+             ? TSNode{}
+             : ts_node_child_by_field_name(node, name.data(), static_cast<uint32_t>(name.size()));
+}
+
+inline BranchArm arm(TSNode control, TSNode body, std::string label) {
+  const auto point = ts_node_start_point(body);
+  return {
+      ts_node_start_byte(control),     ts_node_start_byte(body),           ts_node_end_byte(body),
+      static_cast<int>(point.row) + 1, static_cast<int>(point.column) + 1, std::move(label)};
+}
+
+inline std::optional<std::pair<TSNode, TSNode>> conditional_values(TSNode node) {
+  if (!among(node, {"conditional_expression", "ternary_expression"})) {
+    return std::nullopt;
+  }
+  auto yes = child(node, "consequence");
+  auto no = child(node, "alternative");
+  if (ts_node_is_null(child(node, "condition"))) {
+    // Python writes the value, condition, and alternative in that order
+    // without assigning field names to the three expressions.
+    unsigned expressions = 0;
+    for (uint32_t index = 0; index < ts_node_named_child_count(node); ++index) {
+      const auto expression = ts_node_named_child(node, index);
+      if (kind(expression) == "comment") {
+        continue;
+      }
+      if (expressions == 0) {
+        yes = expression;
+      } else if (expressions == 2) {
+        no = expression;
+      }
+      ++expressions;
+    }
+    if (expressions != 3) {
+      return std::nullopt;
+    }
+  }
+  if (ts_node_is_null(yes) || ts_node_is_null(no)) {
+    return std::nullopt;
+  }
+  return std::pair{yes, no};
+}
+
+template <typename Visitor> void returned_expressions(TSNode value, Visitor visit) {
+  std::vector<TSNode> pending{value};
+  while (!pending.empty()) {
+    auto expression = pending.back();
+    pending.pop_back();
+    while (kind(expression) == "parenthesized_expression") {
+      TSNode inner{};
+      for (uint32_t index = 0; index < ts_node_named_child_count(expression); ++index) {
+        const auto candidate = ts_node_named_child(expression, index);
+        if (!among(candidate, {"comment", "line_comment", "block_comment"})) {
+          inner = candidate;
+          break;
+        }
+      }
+      expression = inner;
+    }
+    if (const auto choices = conditional_values(expression)) {
+      pending.push_back(choices->second);
+      pending.push_back(choices->first);
+    } else {
+      visit(expression);
+    }
+  }
+}
+
+inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node) {
+  if (among(parent,
+            {"if_statement", "if_expression", "conditional_expression", "ternary_expression"})) {
+    if (ts_node_eq(node, child(parent, "consequence"))) {
+      return arm(parent, node, "if");
+    }
+    if (kind(node) == "elif_clause") {
+      return arm(parent, node, "elif");
+    }
+    if (kind(node) == "else_clause" || ts_node_eq(node, child(parent, "alternative"))) {
+      return arm(parent, node, "else");
+    }
+  }
+  if (const auto choices = conditional_values(parent)) {
+    if (ts_node_eq(node, choices->first)) {
+      return arm(parent, node, "if");
+    }
+    if (ts_node_eq(node, choices->second)) {
+      return arm(parent, node, "else");
+    }
+  }
+  if (among(parent, {"for_statement", "for_in_statement", "for_range_loop", "for_expression",
+                     "while_statement", "while_expression", "do_statement"}) &&
+      ts_node_eq(node, child(parent, "body"))) {
+    return arm(parent, node, kind(parent) == "do_statement" ? "do" : "loop");
+  }
+  if (among(node, {"match_arm", "case_clause", "case_statement", "switch_case", "switch_default",
+                   "expression_case", "type_case", "default_case", "communication_case"})) {
+    const auto control =
+        among(parent, {"block", "compound_statement", "match_block", "switch_body"})
+            ? ts_node_parent(parent)
+            : parent;
+    if (among(control,
+              {"match_expression", "match_statement", "switch_statement",
+               "expression_switch_statement", "type_switch_statement", "select_statement"})) {
+      const std::string label = among(node, {"switch_default", "default_case"}) ||
+                                        kind(ts_node_child(node, 0)) == "default"
+                                    ? "default"
+                                    : "case";
+      return arm(control, node, label);
+    }
+  }
+  return std::nullopt;
+}
+
+inline BranchPath branches(TSNode node) {
+  BranchPath path;
+  for (auto parent = ts_node_parent(node); !ts_node_is_null(parent);
+       node = parent, parent = ts_node_parent(parent)) {
+    if (among(parent, {"function_definition", "function_declaration", "function_expression",
+                       "generator_function", "generator_function_declaration", "function_item",
+                       "method_definition", "method_declaration", "arrow_function", "lambda",
+                       "lambda_expression", "closure_expression", "func_literal"})) {
+      break;
+    }
+    if (auto branch = branch_arm(parent, node)) {
+      path.push_back(std::move(*branch));
+    }
+  }
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+} // namespace lifecycle_syntax
 } // namespace sq
