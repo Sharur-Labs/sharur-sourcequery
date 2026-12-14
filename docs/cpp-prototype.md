@@ -70,14 +70,22 @@ as `Error: <message>` and the program exits with status 1.
 
 ## Building
 
-You need a C++17 compiler (GCC or Clang) and GNU make. Building the tests also
-needs `curl`, `sha256sum` and `tar`: the first test build downloads GoogleTest
+Use a C++17 compiler, a C11 compiler, GNU make and the SQLite development
+package (`libsqlite3-dev` on Debian and Ubuntu). To use a local installation,
+set `SQLITE_DIR` to a directory containing the header and library.
+
+`make native-deps` builds the Tree-sitter runtime and generated C parsers
+for all eight grammars. The first build fetches pinned sources, verifies the
+SHA-256 digests in `utils/grammars.lock` and compiles them under `build/`.
+The unit tests check grammar compatibility and link to SQLite.
+
+Install `curl`, `sha256sum` and `tar` to fetch these sources. The first test build also downloads GoogleTest
 1.17.0 into `build/` and checks it against a pinned SHA-256.
 
 | Command | Builds |
 |---|---|
 | `make` | the program, `build/sourcequery` |
-| `make unit` | the unit tests, `build/tests/unit/args_test` and `build/tests/unit/utils_test` |
+| `make unit` | the unit tests, `build/tests/unit/args_test`, `build/tests/unit/utils_test` and `build/tests/unit/native_test` |
 | `make smoke` | the smoke tests, `build/tests/smoke/smoke_test` (and the program, which they run) |
 | `make tests` | all of the tests |
 | `make all` | the program and all of the tests |

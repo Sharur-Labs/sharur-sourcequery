@@ -7,7 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 make -j"$(nproc)" unit
 
 failed=()
-for suite in args_test utils_test; do
+for suite in args_test utils_test native_test; do
   echo "==> $suite"
   build/tests/unit/"$suite" || failed+=("$suite")
 done
