@@ -562,7 +562,7 @@ void verifyRowExpectations(const QString &binary) {
     require(request->text(1) == summary && request->child(0)->text(1) == statementStatus,
             "Desktop did not show the row expectation outcome");
     if (expectations.isChecked()) {
-      require(request->child(0)->toolTip(0).contains(QStringLiteral("expected 1, returned")),
+      require(request->child(0)->toolTip(1).contains(QStringLiteral("expected 1, returned")),
               "Desktop did not show the expected and returned counts");
     }
     control<QPushButton>(window, "copyQueryStatus").click();

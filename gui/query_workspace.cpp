@@ -912,14 +912,13 @@ void QueryWorkspace::finish(std::uint64_t id, std::vector<Statement> statements,
         {statement.caseId.startsWith(QStringLiteral("query-")) ? statement.label :
              (statement.caseId.isEmpty() ? statement.label : statement.caseId),
          statementStatus});
+    if (statement.expectation.has_value()) {
+      item->setToolTip(1, QString::fromStdString(pack_expectation_message(*statement.expectation)));
+    }
     item->setData(0, requestIdRole, QVariant::fromValue<qulonglong>(id));
     item->setData(0, statementIndexRole, static_cast<int>(index));
     item->setToolTip(0, statement.status == PackStatus::error ? plain(statement.error.toStdString(), 512)
         : QStringLiteral("%1\n%2:%3").arg(statement.label, statement.source).arg(statement.line));
-    if (statement.expectation.has_value()) {
-      item->setToolTip(0, item->toolTip(0) + u'\n' +
-                             QString::fromStdString(pack_expectation_message(*statement.expectation)));
-    }
   }
   const bool strictFailure = request.strict && (truncated || !pack_coverage_complete(request.coverage));
   auto status = checked ? QStringLiteral("Expectations passed") : QStringLiteral("Done");
