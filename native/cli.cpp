@@ -30,10 +30,19 @@ Query a local source directory. PATH defaults to the current directory.
   --help                Show this help
   --version             Show the program version
 
+Try -q "OVERVIEW" to summarize the index, or use .help in the shell.
 A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
 Use --help for the shell and --param NAME=VALUE for named bindings.
 )";
-constexpr auto shell_help = R"(End each SELECT, WITH, or TRACE PARAMETER statement with a semicolon.
+constexpr auto shell_help = R"(End each statement with a semicolon.
+
+DEFINITIONS value [FILE value] [LIMIT n]
+CALLS TO value [FILE value] [LIMIT n]
+CALLS FROM value [FILE value] [LIMIT n]
+OVERVIEW
+Find exact function names or call expressions, or summarize the index by language.
+FILE selects the exact index-relative path of the definition or call site.
+Try CALLS TO 'display';
 
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.

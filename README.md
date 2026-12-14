@@ -21,7 +21,9 @@ At the `sourcequery>` prompt, use `.schema` to list the tables and `.help`
 to list shell commands. End queries with a semicolon and use `.quit` to exit.
 
 ```sql
-SELECT language, count(*) AS files FROM files GROUP BY language;
+OVERVIEW;
+DEFINITIONS 'greet';
+CALLS TO 'display';
 TRACE PARAMETER 'name' IN 'greet';
 ```
 
@@ -39,8 +41,8 @@ build/sourcequery examples/forwarding \
   -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
 ```
 
-See the [query guide](docs/querying.md) for named bindings, schema joins,
-the scope of parameter tracing and the stop statuses.
+See the [query guide](docs/querying.md) for navigation commands, named bindings,
+schema joins, and the scope and stop statuses of parameter tracing.
 
 ## Taint analysis and security review
 

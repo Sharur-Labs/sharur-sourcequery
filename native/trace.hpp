@@ -11,5 +11,6 @@ struct TraceQuery {
   bool cross_trace;
 };
 
+std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters);
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters);
 } // namespace sq
