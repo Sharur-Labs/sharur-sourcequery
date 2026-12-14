@@ -229,7 +229,6 @@ struct QueryWorkspace::Statement {
   std::optional<Result> result;
   QString error;
   bool omitted = false;
-  bool events = false;
 };
 
 struct QueryWorkspace::Request {
@@ -910,9 +909,6 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
       const PackReceiver receive = [&](std::size_t index, const PackQuery &query, PackOutcome outcome) {
         Statement statement;
         statement.label = plain(query.sql, 65);
-        static const QRegularExpression events(QStringLiteral("^EVENTS\\b"),
-                                               QRegularExpression::CaseInsensitiveOption);
-        statement.events = events.match(QString::fromStdString(query.sql).trimmed()).hasMatch();
         statement.caseId = QString::fromStdString(pack_query_id(query, index));
         statement.source = QString::fromStdString(query.source);
         statement.line = query.line;
@@ -1052,7 +1048,7 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
     return;
   }
   const auto &result = *statement.result;
-  displayingEvents_ = statement.events;
+  displayingEvents_ = result.event_picker;
   const auto rendering = Clock::now();
   const auto rows = displayingEvents_ ? (result.rows.size() == 1 ? QStringLiteral("1 event")
                        : QStringLiteral("%1 events").arg(result.rows.size()))

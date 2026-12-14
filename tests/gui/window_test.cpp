@@ -838,6 +838,9 @@ void verifyEventPicker(const QString &binary, const QString &images) {
   const QDir root(fixture.path());
   write(root, "badges.js", contents);
   write(root, "badge%1's.js", contents);
+  write(root, "tab\tbadge.js", contents);
+  write(root, "nested.js", "function page(name) { render(label(\n    name\n  )); }\n"
+                           "function label(x) { return x; }\n");
   write(root, "same.js", "function same(alpha, beta) {}\n");
 
   sq::gui::Window window(sq::gui::makeBackend());
@@ -913,6 +916,26 @@ void verifyEventPicker(const QString &binary, const QString &images) {
   require(model->rowCount() == 0 && !start.isEnabled() && !destination.isEnabled(),
           "A line with no anchors offered a lifecycle action");
 
+  pickEvents(window, QStringLiteral("tab\tbadge.js"), 2);
+  require(model->rowCount() == 2 && value(0, 0).toString() == QStringLiteral("tab\tbadge.js") &&
+          value(0, 7).toString() == QStringLiteral("unavailable") && !start.isEnabled() &&
+          control<QPushButton>(window, "queryOpenSource").isEnabled(),
+          "A file name with control characters must retain source navigation without offering a snippet");
+  pickEvents(window, QStringLiteral("nested.js"), 1);
+  int ready = -1;
+  int unavailable = -1;
+  for (int row = 0; row < model->rowCount(); ++row) {
+    if (value(row, 2).toInt() != 30) continue;
+    if (value(row, 7).toString() == QStringLiteral("ready")) ready = row;
+    if (value(row, 7).toString() == QStringLiteral("unavailable")) unavailable = row;
+  }
+  require(ready >= 0 && unavailable >= 0 && value(unavailable, 5).toString().contains(u'\n'),
+          "Multiline anchor did not retain its typed symbol alongside the ready event");
+  table.setCurrentIndex(model->index(unavailable, 5));
+  require(!start.isEnabled(), "Multiline anchor offered a snippet");
+  table.setCurrentIndex(model->index(ready, 5));
+  require(start.isEnabled(), "Ready event at the same coordinate disappeared");
+
   sq::gui::Window ambiguous(std::make_unique<AmbiguousEventBackend>());
   ambiguous.show();
   control<QTabWidget>(ambiguous, "workspaceTabs").setCurrentWidget(&control<QWidget>(ambiguous, "queryWorkspace"));
@@ -931,7 +954,7 @@ void verifyEventPicker(const QString &binary, const QString &images) {
   require(control<QPlainTextEdit>(ambiguous, "queryEditor").toPlainText() ==
               QStringLiteral("LIFECYCLE FROM 'same.js' LINE 1 COLUMN 16 SYMBOL 'beta';"),
           "Picker did not preserve the required native symbol selector");
-  std::cout << "Desktop event picker passed CLI parity, UTF-8 exact coordinates, quoted paths, empty lines and ambiguities.\n";
+  std::cout << "Desktop event picker passed CLI parity, UTF-8 exact coordinates, quoted and control-character paths, empty lines, ambiguity and generation changes.\n";
 }
 
 } // namespace
