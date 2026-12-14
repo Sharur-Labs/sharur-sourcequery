@@ -73,6 +73,9 @@ LIFECYCLE FROM path LINE n COLUMN n [SYMBOL value]
 Use one-based UTF-8 byte positions. Omit TO to inspect all observed branches.
 DEPTH accepts 1–64 steps and defaults to 32.
 
+EVENTS value LINE n
+List lifecycle anchor events on a line and copy a ready LIFECYCLE FROM query.
+
 Additional commands
 LOCATE value LINE n
 Find functions containing a positive source line and arguments of calls starting there.
@@ -454,9 +457,9 @@ std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
   return queries;
 }
 
-std::string display_cell(const Value &value) {
+std::string display_cell(const Value &value, std::size_t text_limit = 120) {
   if (const auto *text = std::get_if<std::string>(&value)) {
-    return detail::display_text(*text);
+    return detail::display_text(*text, text_limit);
   }
   if (const auto *integer = std::get_if<std::int64_t>(&value)) {
     return std::to_string(*integer);
@@ -495,8 +498,11 @@ void print_table(std::ostream &output, const Result &result) {
   }
   for (const auto &row : result.rows) {
     auto &cells = display.emplace_back();
-    for (const auto &value : row) {
-      cells.push_back(display_cell(value));
+    for (std::size_t index = 0; index < row.size(); ++index) {
+      const auto limit = result.event_picker && index + 1 == row.size()
+                             ? std::numeric_limits<std::size_t>::max()
+                             : 120;
+      cells.push_back(display_cell(row[index], limit));
     }
   }
   std::vector<std::size_t> widths(result.columns.size());

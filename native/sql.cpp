@@ -527,14 +527,69 @@ struct QueryEngine::Lifetime {
   std::vector<SourceFile> files;
   std::unique_ptr<const LifecycleIndex> graph;
 
-  Result run(const LifecycleQuery &request) {
+  const LifecycleIndex &index() {
     std::call_once(ready, [&] {
       graph = std::make_unique<LifecycleIndex>(files);
       std::vector<SourceFile>().swap(files);
     });
+    return *graph;
+  }
+
+  Result run(const EventsQuery &request) {
+    const auto events = index().events(request.path, request.line, max_rows);
+    Result result;
+    result.columns = {"path",   "line",     "column",        "function_name", "kind",
+                      "symbol", "position", "anchor_status", "lifecycle_from"};
+    result.event_picker = true;
+    result.truncated = events.limited;
+    const auto quote = [](std::string_view text) {
+      std::string quoted = "'";
+      for (const auto ch : text) {
+        if (ch == '\'') {
+          quoted += '\'';
+        }
+        quoted += ch;
+      }
+      return quoted + '\'';
+    };
+    std::size_t remaining = max_result_bytes;
+    for (const auto &event : events.sites) {
+      std::optional<std::string> from;
+      std::string_view status = "ambiguous";
+      if (!event.ambiguous) {
+        if (event.needs_symbol && event.symbol.find('\0') != std::string_view::npos) {
+          status = "unavailable";
+        } else {
+          status = "ready";
+          auto statement = "LIFECYCLE FROM " + quote(request.path) + " LINE " +
+                           std::to_string(request.line) + " COLUMN " + std::to_string(event.column);
+          if (event.needs_symbol) {
+            statement += " SYMBOL " + quote(event.symbol);
+          }
+          statement += ';';
+          from = std::move(statement);
+        }
+      }
+      const auto bytes = request.path.size() + event.function.size() + event.kind.size() +
+                         event.symbol.size() + status.size() + 3 * sizeof(std::int64_t) +
+                         (from ? from->size() : sizeof(std::int64_t));
+      if (bytes > remaining) {
+        result.truncated = true;
+        break;
+      }
+      remaining -= bytes;
+      result.rows.push_back({request.path, request.line, event.column, std::string(event.function),
+                             std::string(event.kind), std::string(event.symbol),
+                             event.position > 0 ? Value{event.position} : Value{},
+                             std::string(status), from ? Value{std::move(*from)} : Value{}});
+    }
+    return result;
+  }
+
+  Result run(const LifecycleQuery &request) {
     LifecycleResult walk;
     try {
-      walk = graph->walk(request.source, request.destination, request.depth);
+      walk = index().walk(request.source, request.destination, request.depth);
     } catch (const std::invalid_argument &error) {
       throw QueryError(error.what());
     }
@@ -693,6 +748,9 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   }
   if (auto walk = compile_lifecycle(sql, parameters)) {
     return lifetime_->run(*walk);
+  }
+  if (auto events = compile_events(sql, parameters)) {
+    return lifetime_->run(*events);
   }
   if (auto navigation = compile_navigation(sql, parameters)) {
     return run_query(db_, navigation->sql, navigation->bindings);

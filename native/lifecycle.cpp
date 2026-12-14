@@ -200,6 +200,58 @@ public:
             point.position};
   }
 
+  [[nodiscard]] LifecycleEventList events(std::string_view path, int line,
+                                          std::size_t limit) const {
+    const auto first =
+        std::lower_bound(anchors.begin(), anchors.end(), std::make_tuple(path, line, 0),
+                         [&](Id id, const auto &at) { return coordinate(id) < at; });
+    const auto last = std::upper_bound(first, anchors.end(),
+                                       std::make_tuple(path, line, std::numeric_limits<int>::max()),
+                                       [&](const auto &at, Id id) { return at < coordinate(id); });
+    LifecycleEventList result;
+    result.sites.reserve(std::min(limit, static_cast<std::size_t>(last - first)));
+    const auto is_active = [&](Id id) { return points[id].active; };
+    for (auto group = first; group != last;) {
+      auto end = group + 1;
+      while (end != last && points[*end].column == points[*group].column) {
+        ++end;
+      }
+      const bool needs_symbol = std::count_if(group, end, is_active) > 1;
+      std::unordered_map<Id, std::size_t> matches;
+      if (needs_symbol) {
+        auto available = limit - result.sites.size();
+        for (auto item = group; item != end && available != 0; ++item) {
+          if (is_active(*item)) {
+            matches.try_emplace(points[*item].symbol, 0);
+            --available;
+          }
+        }
+        for (auto item = group; item != end; ++item) {
+          if (const auto found = matches.find(points[*item].symbol);
+              is_active(*item) && found != matches.end()) {
+            ++found->second;
+          }
+        }
+      }
+      for (auto item = group; item != end; ++item) {
+        const auto &point = points[*item];
+        if (!point.active) {
+          continue;
+        }
+        if (result.sites.size() == limit) {
+          result.limited = true;
+          return result;
+        }
+        const auto &symbol = text.get(point.symbol);
+        const bool ambiguous = needs_symbol && (symbol.empty() || matches.at(point.symbol) != 1);
+        result.sites.push_back({text.get(definitions[point.function].name), kind_name(point.kind),
+                                symbol, point.column, point.position, ambiguous, needs_symbol});
+      }
+      group = end;
+    }
+    return result;
+  }
+
   [[nodiscard]] Id find(const LifecycleAnchor &anchor, bool allow_inactive = false) const {
     if (anchor.path.empty() || anchor.line <= 0 || anchor.column <= 0) {
       throw std::invalid_argument("Lifecycle anchors require a path, line, and byte column.");
@@ -858,5 +910,10 @@ LifecycleResult LifecycleIndex::walk(const LifecycleAnchor &source,
   const auto &graph = impl_->graph();
   const auto target = empty_anchor(destination) ? none : graph.find(destination, true);
   return Walker(graph, target, depth).walk(graph.find(source));
+}
+
+LifecycleEventList LifecycleIndex::events(std::string_view path, int line,
+                                          std::size_t limit) const {
+  return impl_->graph().events(path, line, limit);
 }
 } // namespace sq

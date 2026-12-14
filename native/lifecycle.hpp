@@ -3,6 +3,7 @@
 #include "model.hpp"
 
 #include <memory>
+#include <string_view>
 
 namespace sq {
 struct LifecycleAnchor {
@@ -33,6 +34,17 @@ struct LifecycleResult {
   bool reached = false, limited = false;
 };
 
+struct LifecycleEventSite {
+  std::string_view function, kind, symbol;
+  int column, position;
+  bool ambiguous, needs_symbol;
+};
+
+struct LifecycleEventList {
+  std::vector<LifecycleEventSite> sites;
+  bool limited = false;
+};
+
 // The index owns its compact facts; input syntax records can be released after construction.
 class LifecycleIndex {
 public:
@@ -48,6 +60,8 @@ public:
   [[nodiscard]] LifecycleResult walk(const LifecycleAnchor &source,
                                      const LifecycleAnchor &destination,
                                      std::size_t depth = 32) const;
+  // The returned text views borrow this index. Join nodes are not source anchors.
+  [[nodiscard]] LifecycleEventList events(std::string_view path, int line, std::size_t limit) const;
 
 private:
   struct Impl;

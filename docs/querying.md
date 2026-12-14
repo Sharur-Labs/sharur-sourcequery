@@ -332,6 +332,9 @@ The result includes the path, function name, start line and byte column,
 end line, callee, the call's start line and byte column, and the argument
 position and text.
 
+Use `EVENTS value LINE n` to list lifecycle anchors on a line and get a
+copyable trace command. [Pick a lifecycle anchor](lifecycle.md#pick-an-anchor-from-a-source-line)
+
 ## Index storage and parallel readers
 
 Sourcequery builds one index per session. The engine keeps small indexes in
