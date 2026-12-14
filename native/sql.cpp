@@ -216,11 +216,15 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
   const auto add_link = prepare(
       db, "INSERT INTO argument_links(argument_id, target_parameter_id, status) VALUES (?, ?, ?)");
   std::unordered_map<const Parameter *, std::int64_t> parameter_ids;
+  // Only local flows need reverse lookup. Cross-file links are streamed in
+  // insertion order, so no repository-wide map or vector of links is needed.
   std::unordered_map<const Argument *, std::int64_t> argument_ids;
+  std::int64_t argument_count = 0;
 
   for (const auto &file : files) {
     const auto file_id = insert(add_file.get(), file.path, file.language, file.has_errors);
     for (const auto &function : file.functions) {
+      argument_ids.clear();
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
                                       function.column, function.end_line);
       for (const auto &parameter : function.parameters) {
@@ -235,6 +239,9 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
           const auto id =
               insert(add_argument.get(), call_id, argument.text, argument.position, argument.line,
                      argument.column, static_cast<std::int64_t>(argument.offset));
+          if (id != ++argument_count) {
+            throw QueryError("Unexpected argument index order.");
+          }
           argument_ids.emplace(&argument, id);
         }
       }
@@ -245,13 +252,17 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
     }
   }
 
-  for (const auto &link : links(files)) {
-    const auto argument_id = argument_ids.at(link.argument);
+  std::int64_t argument_id = 0;
+  visit_links(files, [&](const Link &link) {
+    ++argument_id;
     if (link.target != nullptr) {
       insert(add_link.get(), argument_id, parameter_ids.at(link.target), link.status);
     } else {
       insert(add_link.get(), argument_id, std::monostate{}, link.status);
     }
+  });
+  if (argument_count != argument_id) {
+    throw QueryError("Incomplete argument index.");
   }
 }
 
