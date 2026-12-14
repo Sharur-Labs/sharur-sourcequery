@@ -70,6 +70,7 @@ TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
   const auto help = invoke({"--help"});
   EXPECT_EQ(help.status, 0);
   EXPECT_NE(help.output.find("--version"), std::string::npos);
+  EXPECT_NE(help.output.find("--format tree|classic"), std::string::npos);
   EXPECT_NE(help.output.find("-h ADDRESS or -p NUMBER"), std::string::npos);
 
   const auto version = invoke({"--version"});
@@ -93,6 +94,7 @@ TEST_F(NativeCliTest, PipedStatementsAndBindings) {
   EXPECT_NE(result.output.find("[FILE value] [TO value] [DEPTH n]"), std::string::npos);
   EXPECT_NE(result.output.find("TRACE PARAMETER 'name' IN 'greet' TO 'display';"),
             std::string::npos);
+  EXPECT_NE(result.output.find(".format tree|classic"), std::string::npos);
   EXPECT_NE(result.output.find("blue;berry;pie  43"), std::string::npos);
   EXPECT_NE(result.output.find("second"), std::string::npos);
   EXPECT_NE(result.output.find("title = blue;berry"), std::string::npos);
@@ -158,13 +160,15 @@ TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSyml
 TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadcrumbs) {
   write_greetings();
   const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE :origin";
-  const auto local = invoke({"--param", "origin=preview.js", "-q", trace});
+  const auto local = invoke({"--format", "classic", "--param", "origin=preview.js", "-q", trace});
   EXPECT_EQ(local.status, 0) << local.errors;
   EXPECT_NE(local.output.find("preview.js"), std::string::npos);
+  EXPECT_NE(local.output.find("function_name"), std::string::npos);
   EXPECT_EQ(local.output.find("compose.js"), std::string::npos);
   EXPECT_EQ(local.output.find("Hop "), std::string::npos);
 
-  const auto shallow = invoke({"--param", "origin=compose.js", "-q", trace + " DEPTH 1"});
+  const auto shallow =
+      invoke({"--format", "classic", "--param", "origin=compose.js", "-q", trace + " DEPTH 1"});
   EXPECT_EQ(shallow.status, 0) << shallow.errors;
   EXPECT_NE(shallow.output.find("Hop 1  compose.js:4  greet(name)  [depth_limit]"),
             std::string::npos);
@@ -172,8 +176,8 @@ TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadc
             std::string::npos);
   EXPECT_EQ(shallow.output.find("Hop 2"), std::string::npos);
 
-  const auto filtered =
-      invoke({"--param", "origin=compose.js", "-q", trace + " TO 'frame' DEPTH 2"});
+  const auto filtered = invoke(
+      {"--format", "classic", "--param", "origin=compose.js", "-q", trace + " TO 'frame' DEPTH 2"});
   EXPECT_EQ(filtered.status, 0) << filtered.errors;
   EXPECT_NE(filtered.output.find("Hop 2  salutation.js:4  addSalutation(person)  [terminal]"),
             std::string::npos);
@@ -182,5 +186,42 @@ TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadc
             std::string::npos);
   EXPECT_EQ(filtered.output.find("Hop 1"), std::string::npos);
   EXPECT_EQ(filtered.output.find("preview.js"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, LocalAndMultiHopTracesDefaultToTrees) {
+  write_greetings();
+  const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js'";
+  const auto local = invoke({"-q", trace});
+  EXPECT_EQ(local.status, 0) << local.errors;
+  EXPECT_NE(local.output.find("greet(name)"), std::string::npos);
+  EXPECT_NE(local.output.find("└─"), std::string::npos);
+  EXPECT_NE(local.output.find("recipient"), std::string::npos);
+  EXPECT_EQ(local.output.find("function_name"), std::string::npos);
+
+  const auto cross = invoke({"-q", trace + " DEPTH 2"});
+  EXPECT_EQ(cross.status, 0) << cross.errors;
+  EXPECT_NE(cross.output.find("addSalutation(person)"), std::string::npos);
+  EXPECT_NE(cross.output.find("frame(text)"), std::string::npos);
+  EXPECT_NE(cross.output.find("└─"), std::string::npos);
+  EXPECT_EQ(cross.output.find("Hop 2"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, FormatCommandChangesTracesAndKeepsSqlTables) {
+  write_greetings();
+  const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;\n";
+  const auto result = invoke({"--format=tree"}, ".format classic\n" + trace + ".format tree\n" +
+                                                    trace + "SELECT 17 AS function_name;\n");
+  EXPECT_EQ(result.status, 0) << result.errors;
+  const auto classic_hop = result.output.find("Hop 2");
+  const auto tree_branch = result.output.find("└─");
+  ASSERT_NE(classic_hop, std::string::npos);
+  ASSERT_NE(tree_branch, std::string::npos);
+  EXPECT_LT(classic_hop, tree_branch);
+  EXPECT_EQ(result.output.find("Hop 2", classic_hop + 1), std::string::npos);
+  EXPECT_NE(result.output.find("function_name\n-------------\n17\n"), std::string::npos);
+
+  const auto invalid = invoke({"--format", "unknown", "-q", trace});
+  EXPECT_EQ(invalid.status, 2);
+  EXPECT_NE(invalid.errors.find("expected TRACE format tree or classic"), std::string::npos);
 }
 } // namespace

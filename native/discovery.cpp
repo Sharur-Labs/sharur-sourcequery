@@ -10,7 +10,7 @@ namespace sq {
 namespace fs = std::filesystem;
 namespace {
 
-constexpr std::size_t max_source_bytes = 4 * 1024 * 1024;
+constexpr std::size_t max_source_bytes = std::size_t{4} * 1024 * 1024;
 constexpr std::array<std::string_view, 10> skipped_directories = {
     ".git",        ".hg",   ".svn", ".venv",        "venv",
     "__pycache__", "build", "dist", "node_modules", "target"};
@@ -67,7 +67,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
   }
 
   std::vector<SourceFile> files;
-  std::array<char, 16 * 1024> buffer{};
+  std::array<char, std::size_t{16} * 1024> buffer{};
   for (const auto &source_path : list_sources(root, errors)) {
     auto relative = source_path.lexically_relative(root).generic_string();
     if (!detail::valid_utf8(relative)) {
@@ -80,11 +80,11 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
       continue;
     }
     std::string source;
-    do {
+    while (stream && source.size() <= max_source_bytes) {
       const auto capacity = std::min(buffer.size(), max_source_bytes + 1 - source.size());
       stream.read(buffer.data(), static_cast<std::streamsize>(capacity));
       source.append(buffer.data(), static_cast<std::size_t>(stream.gcount()));
-    } while (stream && source.size() <= max_source_bytes);
+    }
 
     if (source.size() > max_source_bytes) {
       warn(errors, root, source_path, "file exceeds 4 MiB");

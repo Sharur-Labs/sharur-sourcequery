@@ -1,11 +1,14 @@
 #include "cli.hpp"
 #include "sql.hpp"
+#include "tree.hpp"
 
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -21,12 +24,15 @@
 
 namespace sq {
 namespace {
-constexpr auto usage = R"(Usage: sourcequery [PATH] [-q SQL] [--param NAME=VALUE ...]
+constexpr auto usage =
+    R"(Usage: sourcequery [PATH] [-q SQL] [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
   -q, --query SQL       Execute one statement and exit
   -p, --param NAME=VALUE
                         Bind a named value (repeatable)
+  --format tree|classic
+                        Set TRACE output (default: tree)
   --help                Show this help
   --version             Show the program version
 
@@ -39,14 +45,18 @@ TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.
 FILE selects the exact index-relative origin path.
 DEPTH 1–16 follows resolved call hops. The local call is hop 1.
-Try TRACE PARAMETER 'name' IN 'greet' TO 'display';
+With examples/greetings open, run
+  TRACE PARAMETER 'name' IN 'greet' TO 'display';
+With examples/forwarding open, run
+  TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
 
-.schema             Show the tables and columns
-.param NAME=VALUE   Bind a value to :NAME
-.params             List current bindings
-.unset NAME         Remove a binding
-.help               Show this help
-.quit               Exit the shell
+.schema               Show the tables and columns
+.format tree|classic  Set TRACE output (default: tree)
+.param NAME=VALUE     Bind a value to :NAME
+.params               List current bindings
+.unset NAME           Remove a binding
+.help                 Show this help
+.quit                 Exit the shell
 )";
 constexpr std::string_view whitespace = " \t\n\r\f\v";
 
@@ -60,7 +70,12 @@ Rune utf8_at(std::string_view text, std::size_t index) {
   if (lead < 0x80) {
     return {lead, 1};
   }
-  const std::size_t size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  std::size_t size = 4;
+  if (lead < 0xe0) {
+    size = 2;
+  } else if (lead < 0xf0) {
+    size = 3;
+  }
   if (lead < 0xc2 || lead > 0xf4 || size > text.size() - index) {
     return {};
   }
@@ -96,8 +111,9 @@ std::string escaped_code(char32_t code) {
 
 std::string_view trim(std::string_view text) {
   const auto first = text.find_first_not_of(whitespace);
-  return first == text.npos ? std::string_view{}
-                            : text.substr(first, text.find_last_not_of(whitespace) - first + 1);
+  return first == std::string_view::npos
+             ? std::string_view{}
+             : text.substr(first, text.find_last_not_of(whitespace) - first + 1);
 }
 
 bool ascii_digit(char ch) { return ch >= '0' && ch <= '9'; }
@@ -258,7 +274,7 @@ Value parameter_value(std::string_view raw) {
   if (!json_number(value)) {
     return std::string(raw);
   }
-  if (value.find_first_of(".eE") == value.npos) {
+  if (value.find_first_of(".eE") == std::string_view::npos) {
     std::int64_t number{};
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
     if (parsed.ec != std::errc{}) {
@@ -276,16 +292,29 @@ Value parameter_value(std::string_view raw) {
 void bind(Bindings &bindings, std::string_view assignment) {
   const auto equals = assignment.find('=');
   const auto name = assignment.substr(0, equals);
-  if (equals == assignment.npos || !parameter_name(name)) {
+  if (equals == std::string_view::npos || !parameter_name(name)) {
     throw std::invalid_argument("expected NAME=VALUE with a valid parameter name");
   }
   bindings.insert_or_assign(std::string(name), parameter_value(assignment.substr(equals + 1)));
+}
+
+enum class TraceFormat : std::uint8_t { tree, classic };
+
+TraceFormat parse_format(std::string_view value) {
+  if (value == "tree") {
+    return TraceFormat::tree;
+  }
+  if (value == "classic") {
+    return TraceFormat::classic;
+  }
+  throw std::invalid_argument("expected TRACE format tree or classic");
 }
 
 struct Options {
   std::filesystem::path path{"."};
   std::optional<std::string_view> query;
   Bindings bindings;
+  TraceFormat format = TraceFormat::tree;
   bool help = false;
   bool version = false;
 };
@@ -312,16 +341,19 @@ Options parse_options(int argc, char **argv) {
         return options;
       }
       const bool query = name == "-q" || name == "--query";
-      if (!query && name != "-p" && name != "--param") {
+      const bool format = name == "--format";
+      if (!query && !format && name != "-p" && name != "--param") {
         throw std::invalid_argument("unknown option: " + std::string(name));
       }
-      if (equals == argument.npos && i + 1 == argc) {
+      if (equals == std::string_view::npos && i + 1 == argc) {
         throw std::invalid_argument("missing value for " + std::string(name));
       }
-      const std::string_view value =
-          equals == argument.npos ? std::string_view(argv[++i]) : argument.substr(equals + 1);
+      const std::string_view value = equals == std::string_view::npos ? std::string_view(argv[++i])
+                                                                      : argument.substr(equals + 1);
       if (query) {
         options.query = value;
+      } else if (format) {
+        options.format = parse_format(value);
       } else {
         bind(options.bindings, value);
       }
@@ -344,9 +376,9 @@ std::string display_cell(const Value &value) {
     return std::to_string(*integer);
   }
   if (const auto *number = std::get_if<double>(&value)) {
-    char buffer[64];
-    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), *number);
-    return {buffer, result.ptr};
+    std::array<char, 64> buffer{};
+    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *number);
+    return {buffer.data(), result.ptr};
   }
   if (const auto *blob = std::get_if<Blob>(&value)) {
     constexpr std::string_view digits = "0123456789abcdef";
@@ -415,7 +447,7 @@ void print_breadcrumbs(std::ostream &output, std::string_view breadcrumbs) {
     return;
   }
   std::size_t start = 0;
-  for (auto end = text.find(" -> "); end != text.npos; end = text.find(" -> ", start)) {
+  for (auto end = text.find(" -> "); end != std::string::npos; end = text.find(" -> ", start)) {
     output << std::string_view(text).substr(start, end - start) << "\n               -> ";
     start = end + 4;
   }
@@ -433,7 +465,8 @@ void print_hops(std::ostream &output, const Result &result) {
            << cell("function_name") << '(' << cell("parameter") << ")  [" << cell("status") << "]\n"
            << "  Call  " << cell("callee") << "  argument " << cell("argument_position") << " = "
            << cell("argument") << '\n';
-    if (const auto *via = std::get_if<std::string>(&field("via")); via && !via->empty()) {
+    if (const auto *via = std::get_if<std::string>(&field("via"));
+        via != nullptr && !via->empty()) {
       output << "  Via  " << cell("via") << '\n';
     }
     if (!std::holds_alternative<std::monostate>(field("target_path"))) {
@@ -450,8 +483,11 @@ void print_hops(std::ostream &output, const Result &result) {
   }
 }
 
-void print_result(std::ostream &output, std::ostream &errors, const Result &result) {
-  if (result.cross_trace) {
+void print_result(std::ostream &output, std::ostream &errors, const Result &result,
+                  TraceFormat format) {
+  if (result.trace && format == TraceFormat::tree) {
+    print_tree(output, result);
+  } else if (result.cross_trace) {
     print_hops(output, result);
   } else {
     print_table(output, result);
@@ -468,7 +504,7 @@ void print_result(std::ostream &output, std::ostream &errors, const Result &resu
 bool empty_sql(std::string_view text) {
   while (!text.empty()) {
     const auto meaningful = text.find_first_not_of(" \t\r\n\f\v;");
-    if (meaningful == text.npos) {
+    if (meaningful == std::string_view::npos) {
       return true;
     }
     text.remove_prefix(meaningful);
@@ -477,7 +513,7 @@ bool empty_sql(std::string_view text) {
       return false;
     }
     const auto end = comment ? text.find('\n') : text.find("*/", 2);
-    if (end == text.npos) {
+    if (end == std::string_view::npos) {
       return comment;
     }
     text.remove_prefix(end + (comment ? 1 : 2));
@@ -485,10 +521,12 @@ bool empty_sql(std::string_view text) {
   return true;
 }
 
-bool handle_command(Bindings &bindings, std::string_view line, std::ostream &output) {
+bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view line,
+                    std::ostream &output) {
   const auto separator = line.find_first_of(whitespace);
   const auto command = line.substr(0, separator);
-  const auto arguments = separator == line.npos ? std::string_view{} : trim(line.substr(separator));
+  const auto arguments =
+      separator == std::string_view::npos ? std::string_view{} : trim(line.substr(separator));
   if (command == ".quit" && arguments.empty()) {
     return true;
   }
@@ -496,6 +534,8 @@ bool handle_command(Bindings &bindings, std::string_view line, std::ostream &out
     output << QueryEngine::schema() << '\n';
   } else if (command == ".help" && arguments.empty()) {
     output << shell_help;
+  } else if (command == ".format") {
+    format = parse_format(arguments);
   } else if (command == ".param") {
     bind(bindings, arguments);
   } else if (command == ".params" && arguments.empty()) {
@@ -513,8 +553,8 @@ bool handle_command(Bindings &bindings, std::string_view line, std::ostream &out
   return false;
 }
 
-int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ostream &output,
-          std::ostream &errors, bool interactive) {
+int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istream &input,
+          std::ostream &output, std::ostream &errors, bool interactive) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -523,7 +563,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
   const auto execute = [&](std::string_view sql) {
     if (!empty_sql(sql)) {
       try {
-        print_result(output, errors, engine.query(sql, bindings));
+        print_result(output, errors, engine.query(sql, bindings), format);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -551,7 +591,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
       }
       break;
     }
-    if (!detail::valid_utf8(line) || line.find('\0') != line.npos) {
+    if (!detail::valid_utf8(line) || line.find('\0') != std::string::npos) {
       fail("shell input must be valid UTF-8 without NUL bytes");
       pending.clear();
       continue;
@@ -559,7 +599,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
     const auto trimmed = trim(line);
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
       try {
-        if (handle_command(bindings, trimmed, output)) {
+        if (handle_command(bindings, format, trimmed, output)) {
           break;
         }
       } catch (const std::invalid_argument &error) {
@@ -571,7 +611,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
     pending += line;
     pending += '\n';
     std::size_t start = 0;
-    for (auto end = pending.find(';', appended_at); end != pending.npos;
+    for (auto end = pending.find(';', appended_at); end != std::string::npos;
          end = pending.find(';', end + 1)) {
       const auto statement = pending.substr(start, end + 1 - start);
       if (sqlite3_complete(statement.c_str()) != 0) {
@@ -649,10 +689,10 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
       if (!detail::valid_utf8(*options.query)) {
         throw QueryError("query must be valid UTF-8");
       }
-      print_result(output, errors, engine.query(*options.query, options.bindings));
+      print_result(output, errors, engine.query(*options.query, options.bindings), options.format);
       return 0;
     }
-    return shell(engine, options.bindings, input, output, errors, interactive);
+    return shell(engine, options.bindings, options.format, input, output, errors, interactive);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;
