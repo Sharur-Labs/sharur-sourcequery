@@ -30,10 +30,6 @@ TEST(ApiReference, ReturnsSpecificMigrationAndValidationGuidance) {
   EXPECT_TRUE(contains(strcpy, "Docs", "https://en.cppreference.com/w/c/string/byte/strcpy"));
   EXPECT_TRUE(contains(strcpy, "Docs", "https://en.cppreference.com/w/c/io/fprintf"));
 
-  const auto strcat = sq::api_reference("strcat");
-  EXPECT_TRUE(contains(strcat, "Migration", "Find dst's NUL within cap"));
-  EXPECT_TRUE(contains(strcat, "Migration", "src_len < cap - used"));
-
   for (const auto name : {"sprintf", "snprintf"}) {
     const auto formatting = sq::api_reference(name);
     EXPECT_TRUE(contains(formatting, "Migration", "actual dst capacity"));
@@ -46,6 +42,18 @@ TEST(ApiReference, ReturnsSpecificMigrationAndValidationGuidance) {
   EXPECT_TRUE(contains(gets, "Migration", "fgets"));
   EXPECT_TRUE(contains(gets, "Migration", "retained newline"));
   EXPECT_TRUE(contains(gets, "Migration", "partial lines"));
+}
+
+TEST(ApiReference, BoundsBothStrcatStringsBeforeAppending) {
+  const auto strcat = sq::api_reference("strcat");
+  EXPECT_TRUE(contains(strcat, "Migration", "memchr within actual byte capacities"));
+  EXPECT_TRUE(contains(strcat, "Migration", "cap (dst) and src_cap (src)"));
+  EXPECT_TRUE(contains(strcat, "Migration", "Reject missing NULs"));
+  EXPECT_TRUE(contains(strcat, "Migration", "used = dst NUL offset"));
+  EXPECT_TRUE(contains(strcat, "Migration", "src_len = src NUL offset"));
+  EXPECT_TRUE(contains(strcat, "Migration", "src_len < cap - used"));
+  EXPECT_TRUE(contains(strcat, "Migration", "memmove(dst + used, src, src_len + 1)"));
+  EXPECT_TRUE(contains(strcat, "Validate", "missing NUL in either buffer, exact fit"));
 }
 
 TEST(ApiReference, DistinguishesReactPropsFromDomProperties) {
