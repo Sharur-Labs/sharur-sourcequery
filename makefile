@@ -1,12 +1,12 @@
 # make          build the binary            build/sourcequery
-# make unit     build the unit tests        build/tests/unit/args_test, build/tests/unit/utils_test
+# make unit     build the unit tests        build/tests/unit/{args,utils,native}_test
 # make smoke    build the smoke tests       build/tests/smoke/smoke_test (builds the binary too)
 # make tests    build all of the tests
 # make all      build the binary and all of the tests
 #
 # The first test build downloads GoogleTest into build/.
 
-CXXFLAGS ?= -std=c++17 -Wall -Wextra
+CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
 # Misuse of the standard library, such as dereferencing an empty std::optional,
 # aborts with a diagnostic instead of silently reading garbage.
 CPPFLAGS += -D_GLIBCXX_ASSERTIONS
@@ -19,6 +19,9 @@ SRC_OBJS   := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard *.cpp))
 TEST_OBJS  := $(OBJ)/tests/unit/args_test.o $(OBJ)/tests/unit/utils_test.o \
               $(OBJ)/tests/smoke/smoke_test.o
 UNIT_TESTS := $(BUILD)/tests/unit/args_test $(BUILD)/tests/unit/utils_test
+NATIVE_TEST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard tests/unit/*_native_test.cpp))
+TEST_OBJS += $(NATIVE_TEST_OBJS)
+UNIT_TESTS += $(BUILD)/tests/unit/native_test
 SMOKE_TEST := $(BUILD)/tests/smoke/smoke_test
 
 GTEST_VERSION := 1.17.0
@@ -32,6 +35,7 @@ GTEST_OBJS    := $(OBJ)/gtest/gtest-all.o $(OBJ)/gtest/gtest_main.o
 .DEFAULT_GOAL := $(BIN)
 .PHONY: all tests unit smoke
 .DELETE_ON_ERROR:
+include utils/grammars.mk
 
 all: $(BIN) tests
 tests: unit smoke
@@ -43,6 +47,10 @@ $(BIN): $(SRC_OBJS)
 
 $(BUILD)/tests/unit/args_test: $(OBJ)/tests/unit/args_test.o $(OBJ)/args.o $(GTEST_OBJS)
 $(BUILD)/tests/unit/utils_test: $(OBJ)/tests/unit/utils_test.o $(OBJ)/utils.o $(OBJ)/scf.o $(GTEST_OBJS)
+$(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
+$(NATIVE_TEST_OBJS): | $(GRAMMARS_READY)
+$(BUILD)/tests/unit/native_test: $(NATIVE_TEST_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
+$(BUILD)/tests/unit/native_test: LDLIBS += $(SQLITE_LIBS)
 # The smoke tests run the real binary, so building them builds it as well.
 $(SMOKE_TEST): $(OBJ)/tests/smoke/smoke_test.o $(GTEST_OBJS) | $(BIN)
 $(UNIT_TESTS) $(SMOKE_TEST):

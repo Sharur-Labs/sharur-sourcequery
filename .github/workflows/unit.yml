@@ -28,3 +28,7 @@ jobs:
       - name: Run utils_test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: build/tests/unit/utils_test
+
+      - name: Run native_test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: build/tests/unit/native_test
