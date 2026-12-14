@@ -324,6 +324,28 @@ TEST_F(NativeCliTest, RowExpectationOptInRequiresAnAnnotatedPack) {
   EXPECT_TRUE(rejected.output.empty());
 }
 
+TEST_F(NativeCliTest, RowExpectationOptInRejectsMissingColonEvenWithValidAnnotations) {
+  write("cards.js", "function browse(label) { render(label); }\n");
+  write("mixed.sql", "-- id: zero\n-- expect-rows: 0\nSELECT * FROM functions WHERE 0;\n"
+                     "-- id: malformed\n-- expect-rows 0\nSELECT 1;\n");
+  const auto path = (root_ / "mixed.sql").string();
+  const auto unchecked = invoke({"--pack", path, "--status-json", "--strict"});
+  EXPECT_EQ(unchecked.status, 0) << unchecked.errors;
+  EXPECT_NE(unchecked.output.find(R"("id":"malformed","index":2,"status":"ok")"),
+            std::string::npos);
+  EXPECT_EQ(unchecked.output.find("expectation"), std::string::npos);
+
+  for (const auto *jobs : {"1", "3"}) {
+    SCOPED_TRACE(jobs);
+    const auto rejected =
+        invoke({"--pack", path, "--check-expectations", "--status-json", "--jobs", jobs});
+    EXPECT_EQ(rejected.status, 1);
+    EXPECT_TRUE(rejected.output.empty());
+    EXPECT_NE(rejected.errors.find(path + ":5: expected ':' immediately after expect-rows"),
+              std::string::npos);
+  }
+}
+
 TEST_F(NativeCliTest, PipedStatementsAndBindings) {
   const auto result = invoke({}, ".help\n"
                                  ".param title=blue;berry\n"

@@ -58,7 +58,7 @@ TEST(QueryPackTest, UsesExplicitIdsOrFallsBackToInputOrder) {
 TEST(QueryPackTest, RowExpectationCommentsApplyOnlyWithOptIn) {
   constexpr auto script = "-- id: none\r\n"
                           "-- expect-rows: 0\r\nSELECT 0 WHERE 0;\n"
-                          "SELECT 1;\n"
+                          "-- expect-rows-other: 0\n-- expect-rows_suffix: 0\nSELECT 1;\n"
                           "-- expect-rows: 9223372036854775807\nSELECT 2";
   const auto checked = sq::parse_query_pack(script, "counts.sql", true);
   ASSERT_EQ(checked.size(), 3U);
@@ -82,6 +82,10 @@ TEST(QueryPackTest, RejectsMalformedDuplicateAndDanglingRowExpectations) {
            "-- expect-rows: 1.0\nSELECT 1;",
            "-- expect-rows: 9223372036854775808\nSELECT 1;",
            "-- expect-rows:\nSELECT 1;",
+           "-- expect-rows\nSELECT 1;",
+           "-- expect-rows 0\nSELECT 1;",
+           "-- expect-rows : 0\nSELECT 1;",
+           "-- expect-rows=0\nSELECT 1;",
            "-- expect-rows: 0\n-- expect-rows: 1\nSELECT 1;",
            "SELECT 1;\n-- expect-rows: 1\n",
        }) {

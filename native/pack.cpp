@@ -28,12 +28,14 @@ std::string_view trim(std::string_view text) {
   return text.substr(start, text.find_last_not_of(whitespace) - start + 1);
 }
 
+bool id_character(char ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+         ch == '_' || ch == '.' || ch == '-';
+}
+
 bool valid_id(std::string_view value) {
   return !value.empty() && value.size() <= 64 &&
-         std::all_of(value.begin(), value.end(), [](char ch) {
-           return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-';
-         });
+         std::all_of(value.begin(), value.end(), id_character);
 }
 
 void read_id(std::string_view comment, std::string &id, std::string_view source, std::size_t line) {
@@ -54,15 +56,22 @@ void read_id(std::string_view comment, std::string &id, std::string_view source,
 
 void read_expect_rows(std::string_view comment, std::optional<std::int64_t> &expected_rows,
                       std::string_view source, std::size_t line) {
-  constexpr std::string_view prefix = "expect-rows:";
+  constexpr std::string_view token = "expect-rows";
   const auto text = trim(comment);
-  if (text.substr(0, prefix.size()) != prefix) {
+  if (text.substr(0, token.size()) != token) {
     return;
+  }
+  const auto suffix = text.substr(token.size());
+  if (!suffix.empty() && id_character(suffix.front())) {
+    return;
+  }
+  if (suffix.empty() || suffix.front() != ':') {
+    pack_error(source, line, "expected ':' immediately after expect-rows");
   }
   if (expected_rows.has_value()) {
     pack_error(source, line, "more than one row expectation before a statement");
   }
-  const auto requested = trim(text.substr(prefix.size()));
+  const auto requested = trim(suffix.substr(1));
   if (!requested.empty() && requested.front() >= '0' && requested.front() <= '9') {
     std::int64_t count = 0;
     const auto *end = requested.data() + requested.size();

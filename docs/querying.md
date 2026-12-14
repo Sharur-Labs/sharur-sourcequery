@@ -91,8 +91,10 @@ build/sourcequery /path/to/project --pack checks.sql --check-expectations \
 
 Use one nonnegative decimal count per annotated statement. With the flag
 enabled, the batch requires at least one annotation and rejects malformed,
-duplicate or dangling annotations. Without the flag these lines are ordinary
-SQL comments. Statements without an annotation still run as usual.
+duplicate or dangling annotations. A leading `expect-rows` keyword requires
+a colon immediately after it. Comments with a different leading token, such
+as `expect-rows-other`, stay ordinary comments. Without the flag these lines
+are ordinary SQL comments. Statements without an annotation still run as usual.
 
 An expectation **passes** when a complete, untruncated result has the
 expected row count. A complete result with a different count **fails**.
