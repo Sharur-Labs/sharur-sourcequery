@@ -30,7 +30,7 @@ class CliTests(unittest.TestCase):
             [sys.executable, "-m", "sourcequery", str(path or self.root), *args],
             input=script,
             capture_output=True,
-            text=True,
+            text=not isinstance(script, bytes),
             timeout=15,
         )
 
@@ -82,6 +82,7 @@ class CliTests(unittest.TestCase):
 
     def test_piped_shell_handles_multiline_queries_and_bindings(self):
         result = self.launch(script=(
+            ".help\n"
             ".schema\n"
             ".param prefix=blue;berry\n"
             "/* start */ SELECT :prefix\n"
@@ -93,6 +94,9 @@ class CliTests(unittest.TestCase):
             "SELECT 'ignored';\n"
         ))
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "TRACE PARAMETER value [IN value] [TO value] [LIMIT n]", result.stdout
+        )
         self.assertIn("functions", result.stdout)
         self.assertIn("blue;berry;pie", result.stdout)
         self.assertIn("21", result.stdout)
@@ -106,6 +110,12 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("missing", result.stderr)
         self.assertIn("recovered", result.stdout)
+
+    def test_piped_shell_recovers_after_invalid_utf8_input(self):
+        result = self.launch(script=b'SELECT\n"\xff";\nSELECT 42 AS answer;\n')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, b"error: shell input must be valid UTF-8\n")
+        self.assertEqual(result.stdout.splitlines(), [b"answer", b"------", b"42"])
 
     def test_generated_directories_symlinks_and_large_files_are_skipped(self):
         for dirname in (".git", "node_modules", "target", "venv", "dist"):

@@ -15,7 +15,12 @@ from .sql import QueryEngine, QueryError, Result
 _PARAMETER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _EMPTY_SQL = re.compile(r"(?:\s|;|--[^\n]*|/\*(?:(?!\*/).)*\*/)*", re.DOTALL)
 _SEMICOLON = re.compile(";")
-_HELP = """Enter a SELECT, WITH, or TRACE PARAMETER statement followed by a semicolon.
+_HELP = """End each SELECT, WITH, or TRACE PARAMETER statement with a semicolon.
+
+TRACE PARAMETER value [IN value] [TO value] [LIMIT n]
+Use single-quoted strings or :NAME bindings for values.
+Try TRACE PARAMETER 'name' IN 'greet' TO 'display';
+
 .schema             Show the tables and columns
 .param NAME=VALUE   Bind a value to :NAME
 .params             List current bindings
@@ -114,6 +119,7 @@ def _handle_command(
 
 def _run_shell(engine: QueryEngine, parameters: dict[str, ParameterValue]) -> int:
     interactive = sys.stdin.isatty()
+    stdin = sys.stdin.buffer
     if interactive:
         print("Sourcequery. Enter .help for commands.")
     pending = ""
@@ -134,12 +140,20 @@ def _run_shell(engine: QueryEngine, parameters: dict[str, ParameterValue]) -> in
             pending = ""
         if interactive:
             print("   ...> " if pending else "sourcequery> ", end="", flush=True)
-        line = sys.stdin.readline()
-        if not line:
+        raw_line = stdin.readline()
+        if not raw_line:
             run(pending)
             if interactive:
                 print()
             break
+
+        try:
+            line = raw_line.decode("utf-8")
+        except UnicodeDecodeError:
+            _diagnostic("error", "shell input must be valid UTF-8")
+            failed = True
+            pending = ""
+            continue
 
         if "\0" in line:
             _diagnostic("error", "statements cannot contain a NUL byte")

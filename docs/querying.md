@@ -19,7 +19,7 @@ paths with invalid UTF-8. Reopen the directory to index edits.
 The shell accepts read-only SQLite `SELECT` and `WITH` statements. Use
 `.schema` to inspect the available columns. Enter a complete statement with a
 semicolon or continue it over multiple lines. You can run one statement with
-`-q`/`--query` or feed multiple statements into standard input.
+`-q`/`--query` or feed multiple UTF-8 statements into standard input.
 
 ```sh
 sourcequery examples/greetings < examples/greetings/tour.sql
@@ -75,9 +75,12 @@ sourcequery examples/greetings --param parameter=name --param caller=greet \
   -q 'TRACE PARAMETER :parameter IN :caller'
 ```
 
-For custom filtering and projection, query the same data with SQL.
+For custom filtering and projection, set the bindings in the shell and query
+the same data with SQL.
 
-```sql
+```text
+.param parameter=name
+.param caller=greet
 SELECT path, function_name, parameter, call_line, callee, argument, via
 FROM flows
 WHERE parameter = :parameter AND function_name = :caller
@@ -86,19 +89,22 @@ ORDER BY path, call_line, argument_position;
 
 ### Scope of the index
 
-Sourcequery indexes named function and method definitions and explicit calls.
-It excludes calls inside nested anonymous functions from the enclosing
-function. Parsed files with syntax errors may contain an incomplete index.
+Sourcequery indexes named function and method definitions and the explicit
+calls they contain. Top-level calls are outside the index. Calls in nested
+anonymous functions have no call rows for the enclosing function.
+Destructured formal parameters can leave gaps in the indexed parameter
+positions. Parsed files with syntax errors may contain an incomplete index.
 Check `files.has_errors` to identify them.
 
 The tracer follows parameter references and recognized local assignments in
 source order within each function. This includes direct arguments and alias
 chains such as `label = name` followed by `display(label)`. Branches and
 loops can lead to extra or missing matches because the tracer works from
-source order. It does not infer parameter references through return values,
-runtime dispatch, destructuring, member or subscript mutation, or the results
-of calls. Calls nested inside an argument get their own call rows. Macro
-expansion and cross-function propagation are outside the trace.
+source order. Rust `match` arm pattern and guard bindings are outside the
+modeled local scopes. The tracer does not infer parameter references through
+return values, runtime dispatch, destructuring, member or subscript mutation,
+or the results of calls. Calls nested inside an argument get their own call
+rows. Macro expansion and cross-function propagation are outside the trace.
 
 ## Schema
 
@@ -118,10 +124,15 @@ direct references and lists recognized aliases separated by ` -> ` for
 indirect references. When several paths exist, the tracer reports a shortest
 one, breaking ties by reference order in the expression.
 
-The shell returns up to 1,000 rows and 8 MiB of result values per statement.
-It reports result truncation on standard error. It abbreviates cells longer
-than 120 characters with `…` and escapes control characters. Add `WHERE`,
-`ORDER BY` and `LIMIT` to narrow large results.
+The engine accepts statements up to 100,000 UTF-8 bytes. During query
+execution it checks two limits, two seconds of elapsed time and roughly
+ten million SQLite virtual machine instructions. When Python exposes
+SQLite's limit API, SQLite values and encoded rows are limited to 4 MiB.
+
+The shell returns up to 1,000 rows and 8 MiB of result values per
+statement. It reports result truncation on standard error, abbreviates
+cells longer than 120 characters with `…` and escapes control characters.
+Add `WHERE`, `ORDER BY` and `LIMIT` to narrow large results.
 
 ## Run the Python tests
 
