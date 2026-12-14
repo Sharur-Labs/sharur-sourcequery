@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cstdlib>
 #include <initializer_list>
 #include <ostream>
 #include <stdexcept>
@@ -35,17 +34,6 @@ private:
 bool contains(const char *haystack, std::string_view needle) {
   return std::string_view(haystack).find(needle) != std::string_view::npos;
 }
-
-// parse_args dereferences std::optionals that may be empty, which aborts under
-// _GLIBCXX_ASSERTIONS. Running it in a child process first means such a crash fails
-// only the current test instead of killing the whole test binary.
-#define ASSERT_PARSE_DOES_NOT_CRASH(args)                                              \
-  ASSERT_EXIT(                                                                         \
-      {                                                                                \
-        parse_args((args).argc(), (args).argv());                                      \
-        std::exit(0);                                                                  \
-      },                                                                               \
-      ::testing::ExitedWithCode(0), "")
 
 // ---------------------------------------------------------------------------
 // ServerMode
@@ -144,7 +132,6 @@ TEST(ParseArgsScfMode, LongFlagsSelectScfMode) {
 
 TEST(ParseArgsScfMode, InputDirAloneUsesDefaultsForTheRest) {
   Argv args{"-d", "src"};
-  ASSERT_PARSE_DOES_NOT_CRASH(args);
   Command cmd = parse_args(args.argc(), args.argv());
 
   const auto *scf = std::get_if<ScfMode>(&cmd);
@@ -157,7 +144,6 @@ TEST(ParseArgsScfMode, InputDirAloneUsesDefaultsForTheRest) {
 
 TEST(ParseArgsScfMode, OutputPathAloneUsesDefaultsForTheRest) {
   Argv args{"-o", "out.scf"};
-  ASSERT_PARSE_DOES_NOT_CRASH(args);
   Command cmd = parse_args(args.argc(), args.argv());
 
   const auto *scf = std::get_if<ScfMode>(&cmd);
@@ -170,7 +156,6 @@ TEST(ParseArgsScfMode, OutputPathAloneUsesDefaultsForTheRest) {
 
 TEST(ParseArgsScfMode, RecurseDepthDefaultsWhenOmitted) {
   Argv args{"-d", "src", "-o", "out.scf"};
-  ASSERT_PARSE_DOES_NOT_CRASH(args);
   Command cmd = parse_args(args.argc(), args.argv());
 
   const auto *scf = std::get_if<ScfMode>(&cmd);

@@ -12,15 +12,6 @@
 
 namespace fs = std::filesystem;
 
-// scf.hpp declares format_scf, but the repository does not define it yet and
-// write_output_file calls it. This test double lets utils.cpp link and makes the
-// expected file contents predictable. Remove it once format_scf has a real
-// definition that this test target links against.
-std::string format_scf(Scf input) {
-  return std::string(input.filename) + ":" + std::to_string(input.line_no) + ":" +
-         std::string(input.fn_def) + "\n";
-}
-
 namespace {
 
 class UtilsTest : public ::testing::Test {
@@ -86,6 +77,17 @@ TEST_F(WalkDirTest, RecursesIntoSubdirectoriesAndListsOnlyFiles) {
             (std::vector<std::string>{"deep.cpp", "nested.cpp", "top.cpp"}));
 }
 
+TEST_F(WalkDirTest, KeepsRelativePathsAndSkipsSymlinks) {
+  touch("sample.cpp");
+  touch("src/sample.cpp");
+  fs::create_directory_symlink(root_, root_ / "src" / "cycle");
+  fs::create_symlink(root_ / "sample.cpp", root_ / "alias.cpp");
+
+  auto files = walk_dir(root_.string());
+  std::sort(files.begin(), files.end());
+  EXPECT_EQ(files, (std::vector<std::string>{"sample.cpp", "src/sample.cpp"}));
+}
+
 TEST_F(WalkDirTest, NonexistentDirectoryYieldsNoFilesWithoutThrowing) {
   std::vector<std::string> files;
   EXPECT_NO_THROW(files = walk_dir((root_ / "missing").string()));
@@ -95,6 +97,15 @@ TEST_F(WalkDirTest, NonexistentDirectoryYieldsNoFilesWithoutThrowing) {
 // ---------------------------------------------------------------------------
 // write_output_file
 // ---------------------------------------------------------------------------
+
+TEST(FormatScfTest, FormatsARecordWithAndWithoutSymbols) {
+  EXPECT_EQ(format_scf({"main.cpp", 2, "int main()", {"run()", "stop()"}}),
+            "{\n  filename: main.cpp,\n  line_no: 2,\n  fn_def: int main(),"
+            "\n  symbols: run(), stop()\n}\n");
+  EXPECT_EQ(format_scf({"src/run.cpp", 12, "void run()", {}}),
+            "{\n  filename: src/run.cpp,\n  line_no: 12,\n  fn_def: void run(),"
+            "\n  symbols: \n}\n");
+}
 
 using WriteOutputFileTest = UtilsTest;
 
