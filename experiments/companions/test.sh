@@ -42,4 +42,13 @@ EOF
 report=$("$binary" "$repo" "$selected" "$base" "$tip")
 [[ $report == *"  greeting cards/preview card.js"$'\n'"    incoming greeting cards/preview card.js:3:10 compose -> greeting cards/compose.js:4 compose"* ]]
 [[ $report == *"Inspected first-parent commits: 5"* ]]
+
+other="$temp/second repository"
+other_range=$("$here/fixture.sh" "$other")
+read -r other_base other_tip <<< "$other_range"
+printf 'export function exclusive(name) { return name; }\n' > "$other/greeting cards/only here.js"
+expected=$("$binary" "$other" 'greeting cards/only here.js' "$other_base" "$other_tip")
+overridden=$(GIT_DIR="$repo/.git" GIT_WORK_TREE="$repo" GIT_COMMON_DIR="$repo/.git" \
+  "$binary" "$other" 'greeting cards/only here.js' "$other_base" "$other_tip")
+[[ $expected == "$overridden" ]]
 printf 'Companions tests passed.\n'

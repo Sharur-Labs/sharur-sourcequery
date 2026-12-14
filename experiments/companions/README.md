@@ -29,7 +29,8 @@ tool reads the first-parent range `BASE..TIP`, including the tip and
 excluding the base. The base must be on the tip's first-parent chain.
 Changes are measured against each commit's first parent. A rename contributes
 its old and new paths. The tool reads local Git objects without fetching,
-switching branches or changing files.
+switching branches or changing files. It clears inherited repository-local
+Git settings so they cannot redirect the report to a different checkout.
 
 A focused commit touches at most five paths by default. The report lists the
 ID and file count of each broader commit that touches the selected file,

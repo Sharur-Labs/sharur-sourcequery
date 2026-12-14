@@ -26,6 +26,23 @@ constexpr int default_commits = 200;
 constexpr int max_commits = 500;
 constexpr int default_focus_files = 5;
 constexpr int max_focus_files = 20;
+// Git lists these repository-local settings with rev-parse --local-env-vars.
+// Clear them in the subprocess so -C selects the requested repository.
+constexpr std::array repo_environment{"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                                      "GIT_CONFIG",
+                                      "GIT_CONFIG_PARAMETERS",
+                                      "GIT_CONFIG_COUNT",
+                                      "GIT_OBJECT_DIRECTORY",
+                                      "GIT_DIR",
+                                      "GIT_WORK_TREE",
+                                      "GIT_IMPLICIT_WORK_TREE",
+                                      "GIT_GRAFT_FILE",
+                                      "GIT_INDEX_FILE",
+                                      "GIT_NO_REPLACE_OBJECTS",
+                                      "GIT_REPLACE_REF_BASE",
+                                      "GIT_PREFIX",
+                                      "GIT_SHALLOW_FILE",
+                                      "GIT_COMMON_DIR"};
 constexpr auto usage =
     "Usage: companions REPO FILE BASE TIP [MAX_COMMITS] [MAX_FOCUS_FILES]\n"
     "FILE is an exact path relative to the repository root.\n"
@@ -55,6 +72,11 @@ std::string git(const fs::path &root, std::vector<std::string> arguments) {
   }
   if (child == 0) {
     close(pipe_ends[0]);
+    for (const char *name : repo_environment) {
+      if (unsetenv(name) != 0) {
+        _exit(126);
+      }
+    }
     const auto errors = open("/dev/null", O_WRONLY);
     if (errors == -1 || dup2(errors, STDERR_FILENO) == -1 ||
         dup2(pipe_ends[1], STDOUT_FILENO) == -1 || setenv("GIT_ALLOW_PROTOCOL", "", 1) != 0 ||
