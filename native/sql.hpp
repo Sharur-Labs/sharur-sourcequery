@@ -31,6 +31,7 @@ struct Result {
   bool trace = false;
   bool trace_limited = false;       // LIMIT 0 was requested, or a positive limit hid further rows.
   std::vector<TraceRow> trace_rows; // Aligned with rows for TRACE commands.
+  bool event_picker = false;
 };
 struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;

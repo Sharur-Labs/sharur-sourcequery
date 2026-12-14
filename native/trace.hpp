@@ -12,6 +12,12 @@ struct LifecycleQuery {
 };
 std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bindings &parameters);
 
+struct EventsQuery {
+  std::string path;
+  int line;
+};
+std::optional<EventsQuery> compile_events(std::string_view input, const Bindings &parameters);
+
 struct TraceQuery {
   std::string sql;
   Bindings bindings;
