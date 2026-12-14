@@ -1,6 +1,5 @@
 #include "reference.hpp"
 
-#include <algorithm>
 #include <array>
 #include <string>
 
@@ -141,26 +140,27 @@ Result api_reference(std::string_view name) {
   if (name == "dangerousinnerhtml") {
     name = "dangerouslySetInnerHTML";
   }
-  const decltype(entries)::const_iterator entry = std::find_if(
-      entries.begin(), entries.end(), [&](const Entry &item) { return item.name == name; });
   Result result{{"section", "guidance"}, {}};
   const auto add = [&](std::string_view section, std::string_view guidance) {
     if (!guidance.empty()) {
       result.rows.push_back({std::string(section), std::string(guidance)});
     }
   };
-  if (entry == entries.end()) {
-    add("Coverage", "No reference entry for that exact API name.");
-    add("Coverage", "Absence from this reference is not a safety guarantee.");
+  for (const auto &entry : entries) {
+    if (entry.name != name) {
+      continue;
+    }
+    add("API", std::string(entry.name) + " (" + std::string(entry.languages) + ")");
+    add("Risk", entry.risk);
+    add("Migration", entry.migration);
+    add("Migration", entry.detail);
+    add("Validate", entry.validation);
+    add("Docs", entry.docs);
+    add("Docs", entry.extra_docs);
     return result;
   }
-  add("API", std::string(entry->name) + " (" + std::string(entry->languages) + ")");
-  add("Risk", entry->risk);
-  add("Migration", entry->migration);
-  add("Migration", entry->detail);
-  add("Validate", entry->validation);
-  add("Docs", entry->docs);
-  add("Docs", entry->extra_docs);
+  add("Coverage", "No reference entry for that exact API name.");
+  add("Coverage", "Absence from this reference is not a safety guarantee.");
   return result;
 }
 
