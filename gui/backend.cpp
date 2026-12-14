@@ -8,6 +8,7 @@
 #include <QFile>
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <sstream>
 
 namespace sq::gui {
@@ -49,8 +50,24 @@ TraceNode readNode(const Result &result, std::size_t index) {
   return node;
 }
 
+class LocalSnapshot final : public QuerySnapshot {
+public:
+  explicit LocalSnapshot(std::vector<SourceFile> sources) : engine_(std::move(sources)) {}
+
+  std::unique_ptr<QueryEngine> reader() const override {
+    const std::lock_guard lock(readerMutex_);
+    return engine_.reader();
+  }
+
+private:
+  QueryEngine engine_;
+  mutable std::mutex readerMutex_;
+};
+
 class LocalBackend final : public Backend {
-  std::unique_ptr<QueryEngine> engine_;
+  mutable std::mutex snapshotMutex_;
+  std::shared_ptr<const QuerySnapshot> active_;
+  std::uint64_t generation_ = 0;
 
 public:
   Workspace index(const QString &directory) override {
@@ -61,21 +78,20 @@ public:
     }
     std::ostringstream warnings;
     std::vector<QByteArray> digests;
-    const auto sources = discover(
+    auto sources = discover(
         QFile::encodeName(workspace.root).toStdString(), warnings, [&](std::string_view bytes) {
           const QByteArrayView view(bytes.data(), static_cast<qsizetype>(bytes.size()));
           digests.push_back(QCryptographicHash::hash(view, QCryptographicHash::Sha256));
         });
     workspace.files.reserve(sources.size());
-    int partial = 0;
+    const auto discoveryWarnings = warnings.str();
+    workspace.coverage = pack_coverage(sources, static_cast<std::size_t>(
+        std::count(discoveryWarnings.begin(), discoveryWarnings.end(), '\n')));
     for (const auto &source : sources) {
       File file{QString::fromStdString(source.path),
                 QString::fromStdString(source.language),
                 {},
                 std::move(digests.at(workspace.files.size()))};
-      if (source.has_errors) {
-        ++partial;
-      }
       for (const auto &item : source.functions) {
         Function fn{QString::fromStdString(item.name), {file.path, item.line, item.column}, {}};
         for (const auto &parameter : item.parameters) {
@@ -86,26 +102,38 @@ public:
       }
       workspace.files.push_back(std::move(file));
     }
-    if (partial != 0) {
-      warnings << partial << " file(s) with parse errors. Results may be incomplete.";
+    if (workspace.coverage.parse_error_files != 0) {
+      warnings << workspace.coverage.parse_error_files << " file(s) with parse errors. Results may be incomplete.";
     }
     workspace.warnings = QString::fromStdString(warnings.str()).trimmed();
     // Only replace a working session after the entire index is available.
-    engine_ = std::make_unique<QueryEngine>(sources);
+    auto replacement = std::make_shared<LocalSnapshot>(std::move(sources));
+    {
+      const std::lock_guard lock(snapshotMutex_);
+      active_ = std::move(replacement);
+      workspace.generation = ++generation_;
+    }
     return workspace;
   }
 
+  std::shared_ptr<const QuerySnapshot> snapshot() const override {
+    const std::lock_guard lock(snapshotMutex_);
+    return active_;
+  }
+
   TraceResult trace(const Parameter &parameter, int depth) override {
-    if (!engine_ || depth < 1 || depth > 16) {
+    const auto current = snapshot();
+    if (!current || depth < 1 || depth > 16) {
       throw QueryError("Open a project and choose a trace depth between 1 and 16.");
     }
+    auto engine = current->reader();
     const Bindings bindings{{"param", parameter.name.toStdString()},
                             {"fn", parameter.function.toStdString()},
                             {"path", parameter.location.path.toStdString()},
                             {"line", std::int64_t(parameter.location.line)},
                             {"col", std::int64_t(parameter.location.column)},
                             {"pos", std::int64_t(parameter.position)}};
-    const auto origin = engine_->query(R"sql(
+    const auto origin = engine->query(R"sql(
 SELECT p.id FROM parameters AS p
 JOIN functions AS f ON f.id = p.function_id
 JOIN files ON files.id = f.file_id
@@ -118,7 +146,7 @@ AND p.name = :param AND p.position = :pos
     }
     const auto id = std::get<std::int64_t>(origin.rows.front().front());
     // Scope in SQL before the result cap. A busy overload must not hide this one.
-    const auto result = engine_->trace_parameter(id, depth);
+    const auto result = engine->trace_parameter(id, depth);
     TraceResult tree;
     tree.root.name = signature(parameter.function, parameter.name);
     tree.root.location = parameter.location;

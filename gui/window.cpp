@@ -1,5 +1,8 @@
 #include "window.hpp"
 
+#include "query_workspace.hpp"
+#include "experiments.hpp"
+
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QBrush>
@@ -34,6 +37,8 @@
 #include <QStyleOptionSpinBox>
 #include <QStyledItemDelegate>
 #include <QSyntaxHighlighter>
+#include <QTabWidget>
+#include <QTabBar>
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <QTreeWidget>
@@ -251,7 +256,7 @@ private:
   QRegularExpression tokens_;
 };
 
-class DepthSpinBox final : public QSpinBox {
+class StepSpinBox final : public QSpinBox {
 public:
   using QSpinBox::QSpinBox;
 
@@ -658,13 +663,21 @@ void Window::buildUi() {
   openButton_->setIcon(drawIcon(QStringLiteral("folder")));
   openButton_->setToolTip(QStringLiteral("Open a source folder (Ctrl+O)"));
   head->addWidget(openButton_);
+  reloadButton_ = button(QStringLiteral("Reload"), QStringLiteral("reloadWorkspace"));
+  reloadButton_->setToolTip(QStringLiteral("Refresh the index for the open folder (Ctrl+R)"));
+  head->addWidget(reloadButton_);
   main->addWidget(masthead);
 
+  workspaceTabs_ = new QTabWidget;
+  workspaceTabs_->setObjectName(QStringLiteral("workspaceTabs"));
+  workspaceTabs_->setDocumentMode(true);
+  workspaceTabs_->tabBar()->setDrawBase(false);
+  main->addWidget(workspaceTabs_, 1);
   auto *workspaceArea = new QWidget;
   auto *body = new QVBoxLayout(workspaceArea);
   body->setContentsMargins(22, 18, 22, 16);
   body->setSpacing(16);
-  main->addWidget(workspaceArea, 1);
+  workspaceTabs_->addTab(workspaceArea, QStringLiteral("Trace explorer"));
 
   auto *controls = new QFrame;
   controls->setObjectName(QStringLiteral("traceControls"));
@@ -686,7 +699,7 @@ void Window::buildUi() {
   parameterBox_->setPlaceholderText(QStringLiteral("Choose a parameter"));
   parameterBox_->setMinimumContentsLength(8);
   parameterBox_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-  depthBox_ = new DepthSpinBox;
+  depthBox_ = makeStepper();
   depthBox_->setObjectName(QStringLiteral("depthSelector"));
   depthBox_->setRange(1, 16);
   depthBox_->setValue(3);
@@ -841,6 +854,40 @@ void Window::buildUi() {
   splitter->setStretchFactor(0, 2);
   splitter->setStretchFactor(1, 1);
 
+  auto *queryPreview = new QWidget;
+  queryPreview->setObjectName(QStringLiteral("queryPreviewPanel"));
+  auto *queryPreviewLayout = new QVBoxLayout(queryPreview);
+  queryPreviewLayout->setContentsMargins(1, 1, 1, 1);
+  queryPreviewLayout->setSpacing(0);
+  auto *queryLocation = label(QStringLiteral("Source preview"), QStringLiteral("querySourceLocation"));
+  queryLocation->setFont(monoFont(11));
+  queryLocation->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  queryPreviewLayout->addWidget(queryLocation);
+  auto *querySource = new SourceView;
+  querySource->setObjectName(QStringLiteral("querySourcePreview"));
+  queryPreviewLayout->addWidget(querySource, 1);
+  const auto reload = [this] { if (!busy_ && !workspace_.root.isEmpty()) openWorkspace(workspace_.root); };
+  queryWorkspace_ = new QueryWorkspace(queryPreview,
+      [this, querySource, queryLocation](const Location &location, std::uint64_t generation) {
+        if (generation != workspace_.generation && !location.path.isEmpty()) {
+          queryLocation->setText(QStringLiteral("Source preview"));
+          querySource->showMessage(QStringLiteral("Source belongs to an earlier index. Run the query again to open it."));
+          return;
+        }
+        showSource(*querySource, *queryLocation, location);
+      }, reload);
+  workspaceTabs_->addTab(queryWorkspace_, QStringLiteral("Query workspace"));
+  workspaceTabs_->addTab(makeExperiments(workspaceTabs_), QStringLiteral("Experiments"));
+  connect(reloadButton_, &QPushButton::clicked, this, reload);
+  auto *reloadShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_R), this);
+  connect(reloadShortcut, &QShortcut::activated, this, reload);
+  auto *queryShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_K), this);
+  connect(queryShortcut, &QShortcut::activated, this, [this] {
+    workspaceTabs_->setCurrentWidget(queryWorkspace_);
+    queryWorkspace_->focusEditor();
+  });
+  connect(workspaceTabs_, &QTabWidget::currentChanged, this, [this] { updateActions(); });
+
   auto *foot = new QFrame;
   foot->setObjectName(QStringLiteral("statusBar"));
   auto *status = new QHBoxLayout(foot);
@@ -924,18 +971,36 @@ void Window::openWorkspace(const QString &path) {
     try {
       auto workspace = backend_->index(path);
       QMetaObject::invokeMethod(this, [this, workspace = std::move(workspace)]() mutable {
+        const bool sameRoot = workspace_.root == workspace.root;
+        const auto file = fileBox_->currentText();
+        const auto function = functionBox_->currentText();
+        const auto parameter = parameterBox_->currentText();
         workspace_ = std::move(workspace);
+        queryWorkspace_->setSnapshot(workspace_.generation, workspace_.coverage, backend_->snapshot());
         auto name = QFileInfo(workspace_.root).fileName();
         if (name.isEmpty()) {
           name = workspace_.root;
         }
         workspaceLabel_->setText(QFontMetrics(workspaceLabel_->font()).elidedText(name, Qt::ElideMiddle, 230));
-        workspaceLabel_->setToolTip(QDir::toNativeSeparators(workspace_.root));
+        workspaceLabel_->setToolTip(QStringLiteral("%1 · index generation %2")
+                                        .arg(QDir::toNativeSeparators(workspace_.root))
+                                        .arg(workspace_.generation));
         const auto files = workspace_.files.size();
         statusFiles_->setText(files == 1 ? QStringLiteral("1 indexed file")
                                          : QStringLiteral("%1 indexed files").arg(files));
         warningButton_->setVisible(!workspace_.warnings.isEmpty());
         populateFiles();
+        if (sameRoot) {
+          const auto restore = [](QComboBox *box, const QString &text) {
+            const int match = box->findText(text);
+            if (match >= 0) {
+              box->setCurrentIndex(match);
+            }
+          };
+          restore(fileBox_, file);
+          restore(functionBox_, function);
+          restore(parameterBox_, parameter);
+        }
         setBusy(false);
         if (workspace_.files.empty()) {
           setStatus(QStringLiteral("No supported source files found"));
@@ -1158,35 +1223,39 @@ void Window::clearInspector() {
 }
 
 void Window::showSource(const Location &location) {
+  showSource(*sourceView_, *sourceLocation_, location);
+}
+
+void Window::showSource(SourceView &view, QLabel &label, const Location &location) {
   const auto display = displayLocation(location);
-  sourceLocation_->setText(display);
-  sourceLocation_->setToolTip(display);
+  label.setText(display.isEmpty() ? QStringLiteral("Source preview") : display);
+  label.setToolTip(display);
   const auto indexed = std::find_if(workspace_.files.begin(), workspace_.files.end(),
                                     [&location](const File &file) { return file.path == location.path; });
   if (workspace_.root.isEmpty() || indexed == workspace_.files.end()) {
-    sourceView_->showMessage(QStringLiteral("Source is unavailable for this node."));
+    view.showMessage(QStringLiteral("Source is unavailable for this node."));
     return;
   }
   const auto absolute = QDir(workspace_.root).absoluteFilePath(location.path);
   const QFileInfo info(absolute);
   if (QDir::isAbsolutePath(location.path) || info.canonicalFilePath() != absolute || !info.isFile()) {
-    sourceView_->showMessage(QStringLiteral("The indexed file is unavailable."));
+    view.showMessage(QStringLiteral("The indexed file is unavailable."));
     return;
   }
   auto bytes = readIndexedSource(absolute);
   if (!bytes) {
-    sourceView_->showMessage(QStringLiteral("The indexed file could not be read."));
+    view.showMessage(QStringLiteral("The indexed file could not be read."));
     return;
   }
   if (!indexed->digest.isEmpty() &&
       QCryptographicHash::hash(*bytes, QCryptographicHash::Sha256) != indexed->digest) {
-    sourceView_->showMessage(QStringLiteral("Source changed. Reopen the folder to refresh the index."));
+    view.showMessage(QStringLiteral("Source changed. Reopen the folder to refresh the index."));
     return;
   }
-  if (sourceView_->sourcePath() != absolute || indexed->digest.isEmpty()) {
-    sourceView_->showFile(absolute, std::move(*bytes), indexed->language);
+  if (view.sourcePath() != absolute || indexed->digest.isEmpty()) {
+    view.showFile(absolute, std::move(*bytes), indexed->language);
   }
-  sourceView_->highlightLine(location.line, location.column);
+  view.highlightLine(location.line, location.column);
 }
 
 void Window::copySelection() const {
@@ -1217,6 +1286,7 @@ void Window::updateActions() {
   const bool ready = !busy_ && parameterBox_->currentIndex() >= 0;
   const bool canExpand = !visibleNodes_.empty() && !trace_.root.children.empty();
   openButton_->setEnabled(!busy_);
+  reloadButton_->setEnabled(!busy_ && !workspace_.root.isEmpty());
   treeMessageButton_->setEnabled(!busy_);
   openShortcut_->setEnabled(!busy_);
   fileBox_->setEnabled(!busy_ && fileBox_->count() > 0);
@@ -1224,7 +1294,7 @@ void Window::updateActions() {
   parameterBox_->setEnabled(ready);
   depthBox_->setEnabled(ready);
   runButton_->setEnabled(ready);
-  traceShortcut_->setEnabled(ready);
+  traceShortcut_->setEnabled(ready && workspaceTabs_->currentIndex() == 0);
   expandButton_->setEnabled(canExpand);
   collapseButton_->setEnabled(canExpand);
 }
@@ -1243,6 +1313,8 @@ void Window::showTreeMessage(const QString &title, const QString &message, bool 
   treeMessageButton_->setVisible(offerFolder);
   treeStack_->setCurrentWidget(treeMessage_);
 }
+
+QSpinBox *makeStepper() { return new StepSpinBox; }
 
 void applyAppearance() {
   const QDir fonts(QStringLiteral(":/fonts"));
@@ -1271,6 +1343,26 @@ void applyAppearance() {
 
   auto sheet = QStringLiteral(R"qss(
     QWidget#application, QFrame#masthead { background: @basalt; }
+    QTabWidget#workspaceTabs::pane { border: 0; border-top: 1px solid @slate; }
+    QTabWidget#workspaceTabs QTabBar::tab {
+      background: @basalt; color: @muted; padding: 9px 16px; border-bottom: 2px solid @basalt;
+    }
+    QTabWidget#workspaceTabs QTabBar::tab:selected {
+      background: @inset; color: @chalk; border-bottom-color: @mist;
+    }
+    QLabel#querySourceLocation { color: @mist; background: @slate; padding: 8px 10px; }
+    QWidget#queryPreviewPanel { background: @inset; }
+    QTreeWidget#queryHistory, QTableView#queryResults, QPlainTextEdit#queryEditor,
+    QPlainTextEdit#queryNotice, QTreeWidget#queryTree { border: 1px solid @slate; background: @inset; }
+    QPushButton#runQuery {
+      background: @ochre; color: @basalt; border-color: @ochre; font-weight: 600;
+    }
+    QPushButton#runQuery:hover { background: @ochreHover; border-color: @ochreHover; }
+    QPushButton#runQuery:focus { border-color: @chalk; }
+    QPushButton#runQuery:disabled { background: @slate; color: @ash; border-color: @edge; }
+    QLabel#queryPanelTitle { color: @chalk; font-weight: 600; font-size: 15px; }
+    QLabel#queryMetadata { color: @muted; }
+
     QFrame#masthead { border-bottom: 1px solid @slate; }
     QLabel#brandTitle { color: @chalk; }
     QFrame#brandRule { background: @edge; }
@@ -1332,7 +1424,7 @@ void applyAppearance() {
     QWidget#sourceHeader { background: @slate; border-top: 1px solid @edge; border-bottom: 1px solid @edge; }
     QLabel#sourceTitle { color: @mist; }
     QLabel#sourceLocation { color: @muted; }
-    QPlainTextEdit#sourcePreview { background: @basalt; padding: 6px; border: 0; selection-background-color: @edge; }
+    QPlainTextEdit#sourcePreview, QPlainTextEdit#querySourcePreview { background: @basalt; padding: 6px; border: 0; selection-background-color: @edge; }
     QSplitter::handle:hover { background: @edge; }
     QFrame#statusBar { background: @basalt; border-top: 1px solid @slate; }
     QLabel#statusMessage { color: @muted; font-size: 12px; }

@@ -1,9 +1,10 @@
 # Sharur Sourcequery desktop preview
 
-This optional Qt 6 Widgets application explores one parameter at a time using
-the same Tree-sitter parsers, in-memory SQLite index and trace engine as the
-command line. The GUI is separate from v0.1. The default `make` and CLI tests
-still work without Qt.
+This optional Qt 6 Widgets application uses the same Tree-sitter parsers,
+read-only SQLite index and query engine as the command line. Its **Trace
+explorer** follows a selected parameter into call arguments, and **Query
+workspace** runs native SQL and Sourcequery commands. The desktop is a
+post-v0.1 preview. The default `make`, CLI tests and CLI package require no Qt.
 
 ## Run the exhibition example
 
@@ -23,6 +24,32 @@ node to compare argument positions and the receiving parameters. The
 inspector highlights the caller's source line. Arrow keys navigate the
 tree. **Ctrl+C** copies the selected node's details when the tree has focus.
 Use **Ctrl+O** to choose another folder or reindex the current one.
+
+## Query workspace
+
+Press **Ctrl+K** to move to the query editor. Enter a statement or open a
+UTF-8 `.sql` file, then press **Ctrl+Enter**. The editor runs selected text
+when there is a selection. Use **Build query** to assemble a name or
+coordinate query, **Bindings** to set typed values for `:name` placeholders,
+and **Schema** to inspect the tables and views for the current index.
+
+The request list records which generation each submission used. Requests
+can finish in a different order and always keep their own results. For a
+multi-statement script, choose the number of readers and use **Strict** to
+flag partial indexing or a truncated result. With one reader you can clear
+**Continue after errors** to stop on the first error. **Copy status** copies
+CLI-compatible coverage and per-statement JSON Lines to the clipboard.
+
+Select a result row to preview its source. `TRACE` supports both tree and
+classic table views. Press **Ctrl+R** to reload the open folder while keeping
+bindings and valid trace selections. Earlier results keep their generation
+and require a fresh query for source navigation after a reload.
+
+The command builder can start a `LIFECYCLE` query from an index-relative
+path, line and UTF-8 byte column. Select a destination only when you want
+evidence that reaches that coordinate. Use **Help** for commands, examples,
+and the native version. An exact offline migration reference works before
+opening a folder. Legacy prototype flags remain CLI-only.
 
 ## Reading the result
 
@@ -47,7 +74,8 @@ QT_QPA_PLATFORM=offscreen build/tests/gui/window_test "$PWD/build/sourcequery" b
 The backend and Qt Test suites use temporary projects. They compare a
 branching trace with classic CLI output and exercise the controls, Unicode
 positions, large trees, recovery and shutdown. The second command also
-captures the two tested layouts. The GUI currently targets Linux. Development
+captures both views at two window sizes. See the [paired acceptance matrix](parity.md).
+The GUI currently targets Linux. Development
 testing used Qt 6.8.2. Override `QT_RCC` if your Qt resource compiler is
 outside the Qt Core libexec directory.
 
@@ -59,3 +87,11 @@ The application embeds unmodified Google Fonts TrueType files for
 [IBM Plex Mono](https://github.com/google/fonts/tree/main/ofl/ibmplexmono).
 The corresponding SIL Open Font Licenses are in [fonts](fonts/) and the Qt
 resources. The Sharur mark follows the supplied brand kit.
+
+## Try the experimental tools
+
+The **Experiments** tab exposes eight optional tools. Select the unpacked
+[experiment gallery](experiments.md) as the trusted installation. Use a
+directory separate from the code you’re exploring. Select an experiment
+and enter its inputs, then choose **Run experiment**. Merely switching tabs
+does not launch an analysis. The other two workspaces run without the gallery.

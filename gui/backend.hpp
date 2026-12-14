@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../native/pack.hpp"
+
 #include <QByteArray>
 #include <QString>
 
@@ -38,6 +40,8 @@ struct Workspace {
   QString root;
   std::vector<File> files;
   QString warnings;
+  std::uint64_t generation = 0;
+  PackCoverage coverage{};
 };
 
 struct TraceNode {
@@ -59,11 +63,18 @@ struct TraceResult {
   bool limited = false;
 };
 
+class QuerySnapshot {
+public:
+  virtual ~QuerySnapshot() = default;
+  [[nodiscard]] virtual std::unique_ptr<QueryEngine> reader() const = 0;
+};
+
 class Backend {
 public:
   virtual ~Backend() = default;
   virtual Workspace index(const QString &directory) = 0;
   virtual TraceResult trace(const Parameter &parameter, int depth) = 0;
+  [[nodiscard]] virtual std::shared_ptr<const QuerySnapshot> snapshot() const { return {}; }
 };
 
 std::unique_ptr<Backend> makeBackend();
