@@ -51,15 +51,6 @@ evidence that reaches that coordinate. Use **Help** for commands, examples,
 and the native version. An exact offline migration reference works before
 opening a folder. Legacy prototype flags remain CLI-only.
 
-## Build a trace rule
-
-In the query workspace, **Build rule** composes a `RULE` for an explicitly
-chosen trace parameter and depth. Match on hop, fanout, or both. Fanout is the
-number of edges under the current edge’s parent, including the edge itself.
-Enter a message and optionally restrict the origin by exact function and file.
-**Load in editor** leaves the statement editable for review and execution.
-Select a result row to open the argument at its UTF-8 byte column.
-
 ## Reading the result
 
 The function selector includes the definition's line and UTF-8 byte column.
@@ -72,6 +63,15 @@ the folder to pick up edits. The inspector displays at most 201 nearby lines
 and 64 KiB while keeping original line numbers. If an individual line is
 too long, the inspector shows a message. Opening another node moves the
 excerpt. The source pane is read-only.
+
+## Build a trace rule
+
+In the query workspace, **Build rule** composes a `RULE` for an explicitly
+chosen trace parameter and depth. Match on hop, fanout, or both. Fanout is the
+number of edges under the current edge’s parent, including the edge itself.
+Enter a message and optionally restrict the origin by exact function and file.
+**Load in editor** leaves the statement editable for review and execution.
+Select a result row to open the argument at its UTF-8 byte column.
 
 ## Verification
 

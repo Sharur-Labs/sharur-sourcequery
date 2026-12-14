@@ -85,6 +85,11 @@ QFont editorFont() {
   return font;
 }
 
+QString inputText(const QPlainTextEdit &edit) {
+  // Qt's plain-text convenience API folds non-breaking spaces into ordinary spaces.
+  return edit.document()->toRawText().replace(QChar::ParagraphSeparator, u'\n');
+}
+
 QString typeOf(const Value &value) {
   static const QStringList types{QStringLiteral("NULL"), QStringLiteral("INTEGER"),
                                  QStringLiteral("REAL"), QStringLiteral("TEXT"),
@@ -726,8 +731,7 @@ void QueryWorkspace::runEditor() {
   if (!run_->isEnabled()) return;
   const auto cursor = editor_->textCursor();
   const bool selection = cursor.hasSelection();
-  // The convenience plain-text accessor converts nonbreaking spaces in rule literals.
-  auto script = editor_->document()->toRawText().replace(QChar::ParagraphSeparator, u'\n');
+  auto script = inputText(*editor_);
   if (selection) script = script.mid(cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart());
   const auto command = script.trimmed();
   if (command == QStringLiteral(".reload")) {
