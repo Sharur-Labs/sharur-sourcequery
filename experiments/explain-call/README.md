@@ -45,4 +45,6 @@ ORDER BY f.path, c.line, a.position;'
 
 The experiment uses the production resolver for function selection and the existing SQL engine for parameter links. Its experiment-only bridge compiles the resolver in the same translation unit to call its internal API. The SQL rows come from the ordinary index, including their absence at a zero-argument call.
 
+If the index recovered from syntax errors in the caller, resolved target, or directly examined module, the report identifies the affected file. The resolver status and SQL links still describe the recovered index.
+
 The parser stores a call support flag. A matching formal parameter proves local shadowing. A same-name assignment somewhere in a function only establishes that the parser recorded a possible local binding. The report leaves the exact reason uncertain in that case. For a named import with an explicit relative `.js` path, the experiment can distinguish a module absent from the index from an indexed module whose export did not resolve. A missing indexed module could be absent on disk or skipped by discovery. Wider import searches emit the resolver’s status with the available import evidence. The production resolver returns a unique function when it succeeds and does not expose a complete candidate list when it reports ambiguity.

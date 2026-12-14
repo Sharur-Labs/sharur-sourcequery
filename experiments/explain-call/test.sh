@@ -27,6 +27,10 @@ expect 'decision stage: function target'
 expect 'file import: choose <- label from ./choices.js'
 expect 'target: label at choices.js:1:8'
 expect 'argument_links[1]: resolved -> value at choices.js:1:23'
+if printf '%s\n' "$output" | grep -q '^parse evidence:'; then
+  printf 'Unexpected partial-parse evidence for the clean fixture:\n%s\n' "$output" >&2
+  exit 1
+fi
 reject "$fixtures" calls.js:4:30 'error: no indexed call starts at these exact coordinates'
 
 output=$("$binary" "$fixtures" calls.js:8:10)
@@ -82,4 +86,19 @@ output=$("$binary" "$scratch" missing-export.js:3:10)
 expect 'resolver status: unresolved'
 expect 'decision stage: export lookup'
 expect 'indexed module path checked: choices.js'
+expect 'argument_links[1]: unresolved'
+
+cp "$fixtures/calls.js" "$scratch/"
+printf '\nconst unfinished =\n' >> "$scratch/calls.js"
+printf '\nconst unfinished =\n' >> "$scratch/choices.js"
+output=$("$binary" "$scratch" calls.js:4:31)
+expect 'resolver status: resolved'
+expect 'parse evidence: caller calls.js contains syntax errors; evidence uses the recovered parse'
+expect 'parse evidence: target choices.js contains syntax errors; evidence uses the recovered parse'
+expect 'argument_links[1]: resolved -> value at choices.js:1:23'
+
+output=$("$binary" "$scratch" missing-export.js:3:10)
+expect 'resolver status: unresolved'
+expect 'decision stage: export lookup'
+expect 'parse evidence: examined module choices.js contains syntax errors; evidence uses the recovered parse'
 expect 'argument_links[1]: unresolved'

@@ -20,6 +20,7 @@ struct Explanation {
   std::vector<const Import *> file_imports;
   const Parameter *shadowing_parameter = nullptr;
   std::string examined_module;
+  bool examined_module_has_errors = false;
   const SourceFile *target_file = nullptr;
   const Function *target = nullptr;
 };

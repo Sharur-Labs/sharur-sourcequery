@@ -73,6 +73,13 @@ std::string visible(std::string_view value) {
   return sq::detail::display_text(value, std::numeric_limits<std::size_t>::max());
 }
 
+void print_partial_parse(std::string_view role, std::string_view path, bool has_errors) {
+  if (has_errors) {
+    std::cout << "parse evidence: " << role << ' ' << visible(path)
+              << " contains syntax errors; evidence uses the recovered parse\n";
+  }
+}
+
 void print_explanation(const Location &where, sq::experimental::CallSite site,
                        const sq::experimental::Explanation &result) {
   std::cout << "call: " << visible(where.path) << ':' << where.line << ':' << where.column << '\n'
@@ -81,6 +88,7 @@ void print_explanation(const Location &where, sq::experimental::CallSite site,
             << "resolver status: " << result.status << '\n'
             << "decision stage: " << result.stage << '\n'
             << "evidence: " << result.reason << '\n';
+  print_partial_parse("caller", site.file.path, site.file.has_errors);
   for (const auto *binding : result.file_imports) {
     std::cout << "file import: " << visible(binding->local) << " <- "
               << (binding->member.empty() ? "*" : visible(binding->member)) << " from "
@@ -93,11 +101,14 @@ void print_explanation(const Location &where, sq::experimental::CallSite site,
   }
   if (!result.examined_module.empty()) {
     std::cout << "indexed module path checked: " << visible(result.examined_module) << '\n';
+    print_partial_parse("examined module", result.examined_module,
+                        result.examined_module_has_errors);
   }
   if (result.target != nullptr && result.target_file != nullptr) {
     const auto &target = *result.target;
     std::cout << "target: " << visible(target.name) << " at " << visible(result.target_file->path)
               << ':' << target.line << ':' << target.column << '\n';
+    print_partial_parse("target", result.target_file->path, result.target_file->has_errors);
   } else {
     std::cout << "target: no unique indexed function\n";
   }

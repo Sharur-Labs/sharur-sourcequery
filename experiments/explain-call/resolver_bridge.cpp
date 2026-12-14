@@ -30,6 +30,7 @@ void record_exact_module_evidence(Explanation &explanation, const std::vector<So
   } else {
     explanation.stage = "export lookup";
     explanation.reason = "The module is indexed, but the resolver found no eligible export target.";
+    explanation.examined_module_has_errors = indexed->has_errors;
   }
 }
 
@@ -38,9 +39,15 @@ void record_exact_module_evidence(Explanation &explanation, const std::vector<So
 Explanation explain(const std::vector<SourceFile> &files, CallSite site) {
   const Resolver resolver(files);
   const auto observed = resolver.resolve(site.file, site.caller, site.call);
-  Explanation result{
-      observed.status, "static lookup",  "The resolver found no unique target.", {}, nullptr, {},
-      nullptr,         observed.function};
+  Explanation result{observed.status,
+                     "static lookup",
+                     "The resolver found no unique target.",
+                     {},
+                     nullptr,
+                     {},
+                     false,
+                     nullptr,
+                     observed.function};
 
   auto spelling = trim(site.call.callee);
   while (spelling.size() >= 2 && spelling.front() == '(' && spelling.back() == ')') {
