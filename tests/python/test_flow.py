@@ -2,6 +2,7 @@ import unittest
 
 from sourcequery.flow import Flow, flows
 from sourcequery.model import Argument, Assignment, Call, Function, Parameter
+from sourcequery.parser import parse_file
 
 
 def use(line, offset, text, *identifiers):
@@ -112,4 +113,83 @@ class LocalFlowTest(unittest.TestCase):
         self.assertEqual(list(flows(function)), [
             Flow(title, combined, combined.arguments[0], ("label",)),
             Flow(title, direct, direct.arguments[0], ()),
+        ])
+
+
+class ParsedFlowTest(unittest.TestCase):
+    def test_python_nested_keyword_argument_precedes_later_assignment(self):
+        source = b"""\
+def render(title, subtitle):
+    label = title
+    display(
+        first=label,
+        detail=format_text(text=label),
+        change=(label := subtitle),
+        final=label,
+    )
+"""
+        parsed = parse_file("render.py", source, "python")
+        self.assertFalse(parsed.has_errors)
+        function, = parsed.functions
+        outer, inner = function.calls
+        results = list(flows(function))
+
+        self.assertEqual([
+            (result.parameter.name, result.call.callee, result.argument.text, result.via)
+            for result in results
+        ], [
+            ("title", "display", "first=label", ("label",)),
+            ("title", "format_text", "text=label", ("label",)),
+            ("subtitle", "display", "change=(label := subtitle)", ()),
+            ("subtitle", "display", "final=label", ("label",)),
+        ])
+        self.assertIs(results[0].call, outer)
+        self.assertIs(results[1].call, inner)
+        self.assertIs(results[1].argument, inner.arguments[0])
+
+    def test_javascript_reassignment_preserves_outer_binding(self):
+        source = b"""\
+function render(title, subtitle) {
+  let label = title;
+  {
+    let label = "draft";
+    display(label);
+    label = subtitle;
+    label = formatText(label);
+    display(label);
+  }
+  display(label);
+}
+"""
+        parsed = parse_file("render.js", source, "javascript")
+        self.assertFalse(parsed.has_errors)
+        function, = parsed.functions
+
+        self.assertEqual([
+            (result.parameter.name, result.call.callee, result.call.line, result.via)
+            for result in flows(function)
+        ], [
+            ("subtitle", "formatText", 7, ("label",)),
+            ("title", "display", 10, ("label",)),
+        ])
+
+    def test_go_parallel_swap_reads_both_original_parameters(self):
+        source = b"""\
+package example
+
+func render(first, second string) {
+    first, second = second, first
+    display(first, second)
+}
+"""
+        parsed = parse_file("render.go", source, "go")
+        self.assertFalse(parsed.has_errors)
+        function, = parsed.functions
+
+        self.assertEqual([
+            (result.parameter.name, result.argument.position, result.argument.text, result.via)
+            for result in flows(function)
+        ], [
+            ("second", 1, "first", ("first",)),
+            ("first", 2, "second", ("second",)),
         ])
