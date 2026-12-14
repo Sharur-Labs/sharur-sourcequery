@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -497,7 +498,66 @@ void QueryEngine::protect() {
   check(db_, sqlite3_set_authorizer(db_, authorize, nullptr));
 }
 
-QueryEngine::QueryEngine(const std::vector<SourceFile> &files) {
+// Keep the exact parsed snapshot for lazy lifecycle construction, even if
+// files on disk change before the first walk. All readers share one graph.
+struct QueryEngine::Lifetime {
+  std::once_flag ready;
+  std::vector<SourceFile> files;
+  std::unique_ptr<const LifecycleIndex> graph;
+
+  Result run(const LifecycleQuery &request) {
+    std::call_once(ready, [&] {
+      graph = std::make_unique<LifecycleIndex>(files);
+      std::vector<SourceFile>().swap(files);
+    });
+    LifecycleResult walk;
+    try {
+      walk = graph->walk(request.source, request.destination, request.depth);
+    } catch (const std::invalid_argument &error) {
+      throw QueryError(error.what());
+    }
+    const std::string verdict = request.destination.path.empty() ? "open"
+                                : walk.reached                  ? "reached"
+                                : walk.limited                  ? "limited"
+                                                                : "not observed";
+    Result result;
+    result.columns = {"id", "parent", "via", "hop", "kind", "symbol", "path", "line",
+                      "column", "function_name", "position", "branches", "status", "destination",
+                      "detail"};
+    std::unordered_map<std::size_t, std::vector<const LifecycleTransition *>> parents;
+    for (const auto &edge : walk.transitions) {
+      parents[edge.to].push_back(&edge);
+    }
+    std::size_t remaining = max_result_bytes;
+    for (const auto &node : walk.visits) {
+      const auto &point = node.point;
+      auto &incoming = parents[node.id];
+      if (incoming.empty()) {
+        incoming.push_back(nullptr);
+      }
+      for (const auto *edge : incoming) {
+        const auto bytes = point.kind.size() + point.symbol.size() + point.path.size() +
+                           point.function.size() + point.branches.size() + point.detail.size() +
+                           node.status.size() + verdict.size() + (edge ? edge->kind.size() : 6) + 48;
+        if (result.rows.size() == max_rows || bytes > remaining) {
+          result.truncated = true;
+          return result;
+        }
+        remaining -= bytes;
+        result.rows.push_back({
+            static_cast<std::int64_t>(node.id),
+            edge ? Value{static_cast<std::int64_t>(edge->from)} : Value{},
+            edge ? edge->kind : "source", static_cast<std::int64_t>(node.hop), point.kind,
+            point.symbol, point.path, point.line, point.column, point.function, point.position,
+            point.branches, node.status, verdict, point.detail});
+      }
+    }
+    result.truncated = walk.limited;
+    return result;
+  }
+};
+
+QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_shared<Lifetime>()) {
   if (use_disk(files)) {
     storage_ = std::make_shared<Storage>();
   }
@@ -515,6 +575,7 @@ QueryEngine::QueryEngine(const std::vector<SourceFile> &files) {
     execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
     execute(db_, index_schema);
     load_index(db_, files);
+    lifetime_->files = std::move(files);
     execute(db_, indexes);
     execute(db_, "COMMIT;");
     protect();
@@ -524,7 +585,8 @@ QueryEngine::QueryEngine(const std::vector<SourceFile> &files) {
   }
 }
 
-QueryEngine::QueryEngine(ReaderTag, const QueryEngine &source) : storage_(source.storage_) {
+QueryEngine::QueryEngine(ReaderTag, const QueryEngine &source)
+    : lifetime_(source.lifetime_), storage_(source.storage_) {
   const char *name = storage_ ? storage_->path.c_str() : ":memory:";
   const int flags = storage_ ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
   const int opened = sqlite3_open_v2(name, &db_, flags, nullptr);
@@ -562,6 +624,9 @@ std::string QueryEngine::schema() { return index_schema; }
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto lookup = reference(sql, parameters)) {
     return std::move(*lookup);
+  }
+  if (auto walk = compile_lifecycle(sql, parameters)) {
+    return lifetime_->run(*walk);
   }
   if (auto navigation = compile_navigation(sql, parameters)) {
     return run_query(db_, navigation->sql, navigation->bindings);
