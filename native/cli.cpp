@@ -397,10 +397,11 @@ Options parse_options(int argc, char **argv) {
         options.version = true;
         return options;
       }
-      const auto toggle =
-          std::find_if(toggles.begin(), toggles.end(),
+      const auto *const toggle_end = toggles.data() + toggles.size();
+      const auto *const toggle =
+          std::find_if(toggles.data(), toggle_end,
                        [argument](const auto &entry) { return entry.first == argument; });
-      if (toggle != toggles.end()) {
+      if (toggle != toggle_end) {
         options.*(toggle->second) = true;
         continue;
       }
