@@ -9,6 +9,18 @@
 
 namespace sq {
 namespace {
+std::string cross_sql(const Bindings &bindings);
+} // namespace
+
+TraceQuery compile_origin_trace(std::int64_t parameter_id, int depth) {
+  if (depth < 1 || depth > 16) {
+    throw QueryError("TRACE DEPTH expects an integer from 1 through 16.");
+  }
+  Bindings bindings{{"origin_id", parameter_id}, {"depth", std::int64_t{depth}}};
+  return TraceQuery{cross_sql(bindings), std::move(bindings), true};
+}
+
+namespace {
 constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
 
@@ -277,14 +289,6 @@ ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id, wa
   return sql;
 }
 } // namespace
-
-TraceQuery compile_origin_trace(std::int64_t parameter_id, int depth) {
-  if (depth < 1 || depth > 16) {
-    throw QueryError("TRACE DEPTH expects an integer from 1 through 16.");
-  }
-  Bindings bindings{{"origin_id", parameter_id}, {"depth", std::int64_t{depth}}};
-  return TraceQuery{cross_sql(bindings), std::move(bindings), true};
-}
 
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters) {
   Lexer lexer(input);
