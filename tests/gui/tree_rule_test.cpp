@@ -94,6 +94,10 @@ void verifyRule() {
       "FILE 'compose%1''s\u00a0demo.js' DEPTH 4;");
   require(editor.document()->toRawText() == expected && history.topLevelItemCount() == 0,
           "The builder changed exact literals or ran the draft automatically");
+  // Restore activation before sending a shortcut after the modal builder closes offscreen.
+  window.activateWindow();
+  editor.setFocus();
+  require(QTest::qWaitFor([&] { return editor.hasFocus(); }, 5000), "Rule editor did not receive keyboard focus");
   editor.selectAll();
   QTest::keyClick(&editor, Qt::Key_Return, Qt::ControlModifier);
   require(QTest::qWaitFor([&] {
