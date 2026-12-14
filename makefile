@@ -19,6 +19,7 @@ SRC_OBJS   := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard *.cpp))
 TEST_OBJS  := $(OBJ)/tests/unit/args_test.o $(OBJ)/tests/unit/utils_test.o \
               $(OBJ)/tests/smoke/smoke_test.o
 UNIT_TESTS := $(BUILD)/tests/unit/args_test $(BUILD)/tests/unit/utils_test
+NATIVE_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard native/*.cpp))
 NATIVE_TEST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard tests/unit/*_native_test.cpp))
 TEST_OBJS += $(NATIVE_TEST_OBJS)
 UNIT_TESTS += $(BUILD)/tests/unit/native_test
@@ -47,9 +48,9 @@ $(BIN): $(SRC_OBJS)
 
 $(BUILD)/tests/unit/args_test: $(OBJ)/tests/unit/args_test.o $(OBJ)/args.o $(GTEST_OBJS)
 $(BUILD)/tests/unit/utils_test: $(OBJ)/tests/unit/utils_test.o $(OBJ)/utils.o $(OBJ)/scf.o $(GTEST_OBJS)
-$(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
-$(NATIVE_TEST_OBJS): | $(GRAMMARS_READY)
-$(BUILD)/tests/unit/native_test: $(NATIVE_TEST_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
+$(NATIVE_OBJS) $(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
+$(NATIVE_OBJS) $(NATIVE_TEST_OBJS): | $(GRAMMARS_READY)
+$(BUILD)/tests/unit/native_test: $(NATIVE_TEST_OBJS) $(NATIVE_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
 $(BUILD)/tests/unit/native_test: LDLIBS += $(SQLITE_LIBS)
 # The smoke tests run the real binary, so building them builds it as well.
 $(SMOKE_TEST): $(OBJ)/tests/smoke/smoke_test.o $(GTEST_OBJS) | $(BIN)
@@ -79,4 +80,4 @@ $(GTEST_TARBALL):
 	curl -fsSL -o $@ $(GTEST_URL)
 	echo '$(GTEST_SHA256)  $@' | sha256sum --check --quiet -
 
--include $(SRC_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+-include $(SRC_OBJS:.o=.d) $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
