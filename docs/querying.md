@@ -17,31 +17,6 @@ paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
-## Look up an API by name
-
-Use `DANGEROUS` for an offline reference on a known API. In the shell, enter
-one exact, case-sensitive name as a single-quoted string or a text binding.
-
-```sql
-DANGEROUS 'snprintf';
-DANGEROUS 'dangerouslySetInnerHTML';
-```
-
-The result explains a risk, suggests a migration, lists cases to test and
-links to documentation. For example, a bounded formatting call can still
-truncate output. The React prop `dangerouslySetInnerHTML` has its own entry
-and accepts the alias `dangerousinnerhtml`. The DOM property `innerHTML`
-has different semantics.
-
-A one-shot lookup skips indexing, even if a path was supplied.
-
-```sh
-build/sourcequery --param api=strcpy -q 'DANGEROUS :api'
-```
-
-This is a curated reference. A match says nothing about how a particular
-project uses the API. An unknown name returns a coverage note.
-
 ## Look up definitions and callers
 
 The shell accepts read-only SQLite `SELECT` and `WITH` statements. Use
@@ -79,27 +54,6 @@ Calls store their callee expression as written, such as `display` or
 sites. To inspect an argument-to-parameter link, use `argument_links` or
 trace with `DEPTH`.
 
-## Look up a source location
-
-`LOCATE value LINE n` lists indexed functions whose source ranges contain
-line `n`, including nested definitions. It reports one row per argument
-for calls that start on that line. Calls without arguments have null
-argument columns. Containing functions without calls on the line have
-null call and argument columns.
-
-Use a single-quoted exact path relative to the index root, or a named text
-binding such as `:path`. Lines are positive decimal integers starting at 1.
-For example, start `build/sourcequery examples/greetings` and enter the
-following statement.
-
-```sql
-LOCATE 'py/greetings.py' LINE 7;
-```
-
-The result includes the path, function name, start line and byte column,
-end line, callee, the call's start line and byte column, and the argument
-position and text.
-
 ## Follow a named parameter into call arguments
 
 ```text
@@ -113,9 +67,7 @@ filters output by exact callee expression and `LIMIT` accepts a
 nonnegative integer. With `DEPTH` omitted, the trace stays within its
 origin function. For example,
 `TRACE PARAMETER 'name' IN 'greet' TO 'display';` shows where a call to
-`display` receives an argument based on `greet`'s `name` parameter. It
-returns the path, function, parameter, aliases, callee, argument position,
-argument text and call line from `flows`.
+`display` receives an argument based on `greet`'s `name` parameter.
 
 Use repeatable `--param NAME=VALUE` options to provide values in scripts.
 The shell accepts the same syntax with `.param NAME=VALUE`. Use `.params`
@@ -144,20 +96,28 @@ ORDER BY path, call_line, argument_position;
 
 Supply `DEPTH` from 1 to 16 to follow statically resolved calls and
 their argument-to-parameter bindings. The origin's local calls count as
-hop 1. The shell groups each hop into a record with the origin, call site,
-argument, destination when resolved, status and breadcrumbs. A breadcrumb
-shows the call's source location and argument position, such as
-`compose.js:5:12[argument 1]`.
+hop 1. Both local and multi-hop traces display a tree rooted at each
+origin parameter. Branches show the argument, the receiving parameter when
+resolved, and the call location. Local aliases and the hop status appear
+where applicable.
 
 ```sh
+build/sourcequery examples/forwarding \
+  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
 build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 ```
 
 `compose.js` and `preview.js` both define `greet(name)`. The tour uses
 `FILE 'compose.js'` to select its origin and follows `name` into
 `addSalutation(person)` in `salutation.js`, then into `frame(text)` in
-`frame.js`. In the last statement, `TO 'frame'` shows the second hop.
-Its breadcrumbs still include the call to `addSalutation`.
+`frame.js`. In the last statement of the tour, `TO 'frame'` selects the
+second hop.
+
+Use `--format classic` to print the local trace table or multi-hop records.
+The records include breadcrumbs with the earlier call locations and argument
+positions, such as `compose.js:5:12[argument 1]`. Use `.format classic`
+or `.format tree` to switch the trace display in a running shell. SQL
+queries use tables in either mode.
 
 | Status | Meaning |
 | --- | --- |
@@ -244,3 +204,49 @@ Add `WHERE`, `ORDER BY` and `LIMIT` to narrow large results.
 utils/run_unit.sh
 utils/run_smoke.sh
 ```
+
+## Look up an API by name
+
+Use `DANGEROUS` for an offline reference on a known API. In the shell, enter
+one exact, case-sensitive name as a single-quoted string or a text binding.
+
+```sql
+DANGEROUS 'snprintf';
+DANGEROUS 'dangerouslySetInnerHTML';
+```
+
+The result explains a risk, suggests a migration, lists cases to test and
+links to documentation. For example, a bounded formatting call can still
+truncate output. The React prop `dangerouslySetInnerHTML` has its own entry
+and accepts the alias `dangerousinnerhtml`. The DOM property `innerHTML`
+has different semantics.
+
+A one-shot lookup skips indexing, even if a path was supplied.
+
+```sh
+build/sourcequery --param api=strcpy -q 'DANGEROUS :api'
+```
+
+This is a curated reference. A match says nothing about how a particular
+project uses the API. An unknown name returns a coverage note.
+
+## Look up a source location
+
+`LOCATE value LINE n` lists indexed functions whose source ranges contain
+line `n`, including nested definitions. It reports one row per argument
+for calls that start on that line. Calls without arguments have null
+argument columns. Containing functions without calls on the line have
+null call and argument columns.
+
+Use a single-quoted exact path relative to the index root, or a named text
+binding such as `:path`. Lines are positive decimal integers starting at 1.
+For example, start `build/sourcequery examples/greetings` and enter the
+following statement.
+
+```sql
+LOCATE 'py/greetings.py' LINE 7;
+```
+
+The result includes the path, function name, start line and byte column,
+end line, callee, the call's start line and byte column, and the argument
+position and text.

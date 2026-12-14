@@ -39,15 +39,32 @@ build/sourcequery examples/forwarding \
   -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
 ```
 
+See the [query guide](docs/querying.md) for named bindings, schema joins,
+the scope of parameter tracing and the stop statuses.
+
+## Reading a trace
+
+The default tree groups each argument under its caller. On the forwarding
+example above, the two indented calls form a path across three files.
+
+```text
+compose.js:3:1 greet(name)
+└─ salutation.js:3 addSalutation(person) ← argument 1: recipient [resolved]
+   at compose.js:5:12  via recipient
+   └─ frame.js:1 frame(text) ← argument 1: message [terminal]
+      at salutation.js:5:12  via message
+```
+
+Use `.format classic` for the earlier display or `.format tree` to switch
+back. The one-shot CLI accepts `--format classic` and `--format tree`.
+SQL queries always return tables.
+
 Use `LOCATE 'py/greetings.py' LINE 7;` in the greetings shell to see the
 enclosing function, the call on that line and its arguments. After editing
 the file, run `.reload` to update the index while keeping named bindings.
 
 For offline migration guidance on a known API, use
 `build/sourcequery -q "DANGEROUS 'snprintf'"`. This works outside a checkout.
-
-See the [query guide](docs/querying.md) for named bindings, schema joins,
-the scope of parameter tracing and the stop statuses.
 
 ## Taint analysis and security review
 

@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -339,12 +340,29 @@ std::size_t value_size(sqlite3_stmt *statement, int column) {
   return 8;
 }
 
-Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, bool cross_trace) {
+constexpr int trace_columns = 6;
+
+TraceRow read_trace_row(sqlite3_stmt *statement, int column) {
+  return {sqlite3_column_int64(statement, column),
+          sqlite3_column_int64(statement, column + 1),
+          sqlite3_column_int64(statement, column + 2),
+          sqlite3_column_int64(statement, column + 3),
+          std::get<std::string>(read_value(statement, column + 4)),
+          std::get<std::string>(read_value(statement, column + 5))};
+}
+
+struct TraceRun {
+  bool cross_trace;
+  std::optional<std::size_t> visible_limit;
+};
+
+Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
+                 std::optional<TraceRun> trace = std::nullopt) {
   const ProgressBudget progress(db);
   const char *tail = nullptr;
   auto statement = prepare(db, sql, &tail);
   if (!statement || sqlite3_column_count(statement.get()) == 0) {
-    throw QueryError("Enter a SELECT, WITH, TRACE, LOCATE or DANGEROUS statement.");
+    throw QueryError("Enter a query statement. Use .help in the shell to list supported statements.");
   }
   const auto trailing_size = static_cast<std::size_t>(sql.data() + sql.size() - tail);
   if (trailing_size != 0 && prepare(db, std::string_view(tail, trailing_size))) {
@@ -355,9 +373,11 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
   }
   bind_parameters(statement.get(), parameters);
 
-  const int column_count = sqlite3_column_count(statement.get());
+  const int column_count =
+      sqlite3_column_count(statement.get()) - (trace.has_value() ? trace_columns : 0);
   Result result;
-  result.cross_trace = cross_trace;
+  result.trace = trace.has_value();
+  result.cross_trace = trace.has_value() && trace->cross_trace;
   for (int column = 0; column < column_count; ++column) {
     const auto *name = sqlite3_column_name(statement.get(), column);
     if (name == nullptr) {
@@ -371,6 +391,11 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
        code = sqlite3_step(statement.get())) {
     if (code != SQLITE_ROW) {
       fail(db, code);
+    }
+    if (trace.has_value() && trace->visible_limit.has_value() &&
+        result.rows.size() == *trace->visible_limit) {
+      result.trace_limited = true;
+      break;
     }
     if (result.rows.size() == max_rows) {
       result.truncated = true;
@@ -394,6 +419,9 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
       row.push_back(read_value(statement.get(), column));
     }
     result.rows.push_back(std::move(row));
+    if (trace.has_value()) {
+      result.trace_rows.push_back(read_trace_row(statement.get(), column_count));
+    }
   }
   return result;
 }
@@ -427,14 +455,23 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return std::move(*lookup);
   }
   if (auto trace = compile_trace(sql, parameters)) {
-    return run_query(db_, trace->sql, trace->bindings, trace->cross_trace);
+    TraceRun run{trace->cross_trace, std::nullopt};
+    const auto limit = trace->bindings.find("limit");
+    if (limit != trace->bindings.end()) {
+      auto &count = std::get<std::int64_t>(limit->second);
+      if (count <= static_cast<std::int64_t>(max_rows)) {
+        run.visible_limit = static_cast<std::size_t>(count);
+        ++count;
+      }
+    }
+    return run_query(db_, trace->sql, trace->bindings, run);
   }
   if (auto locate = compile_locate(sql, parameters)) {
-    return run_query(db_, locate->sql, locate->bindings, locate->cross_trace);
+    return run_query(db_, locate->sql, locate->bindings);
   }
   if (sql.empty()) {
-    throw QueryError("Enter a SELECT, WITH, TRACE, LOCATE or DANGEROUS statement.");
+    throw QueryError("Enter a query statement. Use .help in the shell to list supported statements.");
   }
-  return run_query(db_, sql, parameters, false);
+  return run_query(db_, sql, parameters);
 }
 } // namespace sq

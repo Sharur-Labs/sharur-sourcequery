@@ -147,7 +147,8 @@ Result api_reference(std::string_view name) {
   if (name == "dangerousinnerhtml") {
     name = "dangerouslySetInnerHTML";
   }
-  Result result{{"section", "guidance"}, {}};
+  Result result;
+  result.columns = {"section", "guidance"};
   const auto add = [&](std::string_view section, std::string_view guidance) {
     if (!guidance.empty()) {
       result.rows.push_back({std::string(section), std::string(guidance)});
