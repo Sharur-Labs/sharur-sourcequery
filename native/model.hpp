@@ -12,7 +12,8 @@ using Names = std::vector<std::string>;
 struct Parameter {
   std::string name;
   int position = 0, line = 0, column = 0;
-  std::string kind = "positional"; // positional_only, keyword_only, variadic_positional, variadic_keyword
+  std::string kind =
+      "positional"; // positional_only, keyword_only, variadic_positional, variadic_keyword
 };
 struct Argument {
   std::string text;
@@ -31,7 +32,8 @@ struct Call {
 struct Assignment {
   std::string name;
   Names identifiers;
-  std::size_t offset = 0, scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
+  std::size_t offset = 0,
+              scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
 };
 struct Function {
   std::string name;
@@ -39,10 +41,10 @@ struct Function {
   std::vector<Parameter> parameters;
   std::vector<Call> calls;
   std::vector<Assignment> assignments;
-  bool eligible = true; // false for methods and nested definitions
+  bool eligible = true;    // false for methods and nested definitions
   bool file_local = false; // e.g. static in C
-  std::string scope{}; // :: separated C++ or Rust scope
-  Names exports{}; // JS/TS exported names including default
+  std::string scope{};     // :: separated C++ or Rust scope
+  Names exports{};         // JS/TS exported names including default
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding

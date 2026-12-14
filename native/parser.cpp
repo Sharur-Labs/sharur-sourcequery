@@ -45,15 +45,13 @@ struct Extension {
 };
 
 constexpr std::array<Extension, 26> extensions{{
-    {"py", "python"},     {"pyw", "python"},     {"pyi", "python"},
-    {"js", "javascript"}, {"jsx", "javascript"}, {"mjs", "javascript"},
-    {"cjs", "javascript"}, {"ts", "typescript"}, {"mts", "typescript"},
-    {"cts", "typescript"}, {"tsx", "tsx"},       {"c", "c"},
-    {"h", "cpp"},        {"cc", "cpp"},          {"cp", "cpp"},
-    {"cpp", "cpp"},      {"cxx", "cpp"},         {"c++", "cpp"},
-    {"hh", "cpp"},       {"hpp", "cpp"},         {"hxx", "cpp"},
-    {"h++", "cpp"},      {"ipp", "cpp"},         {"tpp", "cpp"},
-    {"rs", "rust"},      {"go", "go"},
+    {"py", "python"},      {"pyw", "python"},     {"pyi", "python"},     {"js", "javascript"},
+    {"jsx", "javascript"}, {"mjs", "javascript"}, {"cjs", "javascript"}, {"ts", "typescript"},
+    {"mts", "typescript"}, {"cts", "typescript"}, {"tsx", "tsx"},        {"c", "c"},
+    {"h", "cpp"},          {"cc", "cpp"},         {"cp", "cpp"},         {"cpp", "cpp"},
+    {"cxx", "cpp"},        {"c++", "cpp"},        {"hh", "cpp"},         {"hpp", "cpp"},
+    {"hxx", "cpp"},        {"h++", "cpp"},        {"ipp", "cpp"},        {"tpp", "cpp"},
+    {"rs", "rust"},        {"go", "go"},
 }};
 
 using Parser = std::unique_ptr<TSParser, decltype(&ts_parser_delete)>;
@@ -77,8 +75,9 @@ std::string language_for(std::string_view path) {
 }
 
 SourceFile parse_file(std::string path, std::string_view source, std::string language) {
-  const auto grammar = std::find_if(grammars.begin(), grammars.end(),
-      [&language](const Grammar &item) { return item.language == language; });
+  const auto grammar =
+      std::find_if(grammars.begin(), grammars.end(),
+                   [&language](const Grammar &item) { return item.language == language; });
   if (grammar == grammars.end())
     throw std::invalid_argument("Unsupported language: " + language);
   // Keep one-based byte columns representable in the syntax records.
