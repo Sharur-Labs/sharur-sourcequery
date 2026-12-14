@@ -150,24 +150,39 @@ std::int64_t read_integer(Token token, std::string_view clause, std::int64_t min
                    std::to_string(minimum) + " through " + std::to_string(maximum) + ".");
 }
 
-std::string local_sql(const Bindings &bindings) {
-  std::string sql = R"sql(SELECT path, function_name, parameter, via, callee,
-       argument_position, argument, call_line
-FROM flows WHERE parameter = :parameter)sql";
-  if (bindings.count("function_name") != 0) {
-    sql += " AND function_name = :function_name";
+void add_order_and_limit(std::string &sql, const Bindings &bindings, std::string_view order) {
+  const auto limit = bindings.find("limit");
+  // A LIMIT 0 lookahead checks existence without sorting rows that will never be displayed.
+  if (limit == bindings.end() || std::get<std::int64_t>(limit->second) != 0) {
+    sql += order;
   }
-  if (bindings.count("path") != 0) {
-    sql += " AND path = :path";
-  }
-  if (bindings.count("callee") != 0) {
-    sql += " AND callee = :callee";
-  }
-  sql += " ORDER BY path, function_line, call_line, call_id, argument_position, "
-         "parameter_position, via";
-  if (bindings.count("limit") != 0) {
+  if (limit != bindings.end()) {
     sql += " LIMIT :limit";
   }
+}
+
+std::string local_sql(const Bindings &bindings) {
+  std::string sql =
+      R"sql(SELECT step.path, step.function_name, step.parameter, step.via, step.callee,
+       step.argument_position, step.argument, step.call_line,
+       step.parameter_id, step.function_line, definition.column, site.column,
+       CAST(step.argument_id AS TEXT), ''
+FROM flows AS step
+JOIN functions AS definition ON definition.id = step.function_id
+JOIN calls AS site ON site.id = step.call_id
+WHERE step.parameter = :parameter)sql";
+  if (bindings.count("function_name") != 0) {
+    sql += " AND step.function_name = :function_name";
+  }
+  if (bindings.count("path") != 0) {
+    sql += " AND step.path = :path";
+  }
+  if (bindings.count("callee") != 0) {
+    sql += " AND step.callee = :callee";
+  }
+  add_order_and_limit(sql, bindings,
+                      " ORDER BY step.path, step.function_line, step.call_line, step.call_id, "
+                      "step.argument_position, step.parameter_position, step.via");
   return sql;
 }
 
@@ -175,6 +190,9 @@ std::string cross_sql(const Bindings &bindings) {
   constexpr std::string_view location =
       "step.path || ':' || step.call_line || ':' || step_call.column || "
       "'[argument ' || step.argument_position || ']'";
+  constexpr std::string_view callee_label =
+      "CASE WHEN length(step.callee) > 60 THEN substr(step.callee, 1, 59) || '…' "
+      "ELSE substr(step.callee, 1, 60) END";
 
   std::string sql = R"sql(
 WITH RECURSIVE
@@ -194,10 +212,13 @@ origin AS (
   }
   sql += R"sql(
 ),
-walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs) AS (
+walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs,
+     argument_path, parent_chain, callee_label) AS (
     SELECT origin.id, step.parameter_id, step.argument_id, 1,
            ',' || origin.id || ',', )sql";
   sql += location;
+  sql += ", CAST(step.argument_id AS TEXT), '', ";
+  sql += callee_label;
   sql += R"sql(
     FROM origin
     JOIN flows AS step ON step.parameter_id = origin.id
@@ -206,6 +227,11 @@ walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs) AS (
     SELECT walk.origin_id, step.parameter_id, step.argument_id, walk.hop + 1,
            walk.visited || step.parameter_id || ',', walk.breadcrumbs || ' -> ' || )sql";
   sql += location;
+  sql += R"sql(,
+           walk.argument_path || '/' || step.argument_id,
+           CASE WHEN walk.hop = 1 THEN walk.callee_label
+                ELSE walk.parent_chain || ' → ' || walk.callee_label END, )sql";
+  sql += callee_label;
   sql += R"sql(
     FROM walk
     CROSS JOIN argument_links AS link ON link.argument_id = walk.argument_id
@@ -229,7 +255,8 @@ SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_func
            WHEN walk.hop = :depth THEN 'depth_limit'
            ELSE 'resolved'
        END AS status,
-       walk.breadcrumbs
+       walk.breadcrumbs,
+       origin.id, origin.line, origin.column, step_call.column, walk.argument_path, walk.parent_chain
 FROM walk
 CROSS JOIN origin ON origin.id = walk.origin_id
 CROSS JOIN flows AS step ON step.parameter_id = walk.parameter_id AND step.argument_id = walk.argument_id
@@ -243,13 +270,10 @@ LEFT JOIN files AS target_file ON target_file.id = target_function.file_id)sql";
   if (bindings.count("callee") != 0) {
     sql += " WHERE step.callee = :callee";
   }
-  sql += R"sql(
+  add_order_and_limit(sql, bindings, R"sql(
 ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id, walk.hop,
          step.path, step.call_line, step_call.column, step.argument_position, walk.breadcrumbs,
-         step.argument_id)sql";
-  if (bindings.count("limit") != 0) {
-    sql += " LIMIT :limit";
-  }
+         step.argument_id)sql");
   return sql;
 }
 
