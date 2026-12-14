@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QString>
 
 #include <memory>
@@ -30,6 +31,7 @@ struct File {
   QString path;
   QString language;
   std::vector<Function> functions;
+  QByteArray digest;
 };
 
 struct Workspace {
