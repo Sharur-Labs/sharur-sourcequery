@@ -6,6 +6,28 @@
 
 namespace {
 
+auto shadowed_calls(const sq::Function &function, const std::string &name) -> sq::Names {
+  sq::Names result;
+  for (const auto &call : function.calls) {
+    const auto shadowed = std::any_of(
+        call.arguments.begin(), call.arguments.end(), [&](const sq::Argument &argument) {
+          return std::any_of(function.assignments.begin(), function.assignments.end(),
+                             [&](const sq::Assignment &assignment) {
+                               return assignment.name == name && assignment.identifiers.empty() &&
+                                      assignment.offset <= argument.offset &&
+                                      argument.offset < assignment.scope_end &&
+                                      std::find(argument.identifiers.begin(),
+                                                argument.identifiers.end(),
+                                                name) != argument.identifiers.end();
+                             });
+        });
+    if (shadowed) {
+      result.push_back(call.callee);
+    }
+  }
+  return result;
+}
+
 TEST(CompiledNative, HandlesCDeclaratorsAndCallIdentifiers) {
   const auto file = sq::parse_file("arrange.c", R"(
         void empty(void) {}
@@ -115,22 +137,30 @@ TEST(CompiledNative, TracksRustPatternsAndUseAliases) {
   ASSERT_EQ(show.parameters.size(), 2U);
   EXPECT_EQ(show.parameters[1].position, 3);
   ASSERT_EQ(show.assignments.size(), 3U);
-  sq::Names shadowed_calls;
-  for (const auto &call : show.calls) {
-    ASSERT_EQ(call.arguments.size(), 1U);
-    const auto offset = call.arguments[0].offset;
-    const auto shadows = std::any_of(show.assignments.begin(), show.assignments.end(),
-                                     [&](const sq::Assignment &item) {
-                                       return item.name == "x" && item.identifiers.empty() &&
-                                              item.offset <= offset && offset < item.scope_end;
-                                     });
-    if (shadows) {
-      shadowed_calls.push_back(call.callee);
-    }
-  }
-  EXPECT_EQ(shadowed_calls, (sq::Names{"during", "inside", "repeated"}));
+  EXPECT_EQ(shadowed_calls(show, "x"), (sq::Names{"during", "inside", "repeated"}));
   ASSERT_FALSE(show.calls.empty());
   EXPECT_TRUE(show.calls.back().supported);
+}
+
+TEST(CompiledNative, LimitsRustMatchBindingsToTheirArmAndGuard) {
+  const auto file = sq::parse_file("src/main.rs", R"(
+        fn run(x: i32, shade: i32) {
+            match choose(x) {
+                Preview::Label(x) | Preview::Theme { title: x } if guard(x, shade) => show(x),
+                Preview::Label(x) => label(x),
+                _ => fallback(x),
+            };
+            after(x);
+        }
+    )",
+                                   "rust");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 1U);
+  const auto &run = file.functions[0];
+  ASSERT_EQ(run.calls.size(), 6U);
+  ASSERT_EQ(run.assignments.size(), 2U);
+  EXPECT_EQ(shadowed_calls(run, "x"), (sq::Names{"guard", "show", "label"}));
+  EXPECT_TRUE(shadowed_calls(run, "shade").empty());
 }
 
 TEST(CompiledNative, TracksGoPackageSelectorsAndArgumentSlots) {

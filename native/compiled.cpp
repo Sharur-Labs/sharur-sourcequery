@@ -163,10 +163,10 @@ void rust_bindings(TSNode node, Nodes &bindings) {
     rust_bindings(prefer(field(node, "pattern"), field(node, "name")), bindings);
   } else if (is_one_of(kind, {"mut_pattern", "ref_pattern", "reference_pattern", "captured_pattern",
                               "tuple_pattern", "tuple_struct_pattern", "slice_pattern",
-                              "struct_pattern", "or_pattern"})) {
-    const auto pattern_type = field(node, "type");
+                              "struct_pattern", "or_pattern", "match_pattern"})) {
+    const auto excluded = prefer(field(node, "type"), field(node, "condition"));
     for (const TSNode child : named_children(node)) {
-      if (!ts_node_eq(child, pattern_type)) {
+      if (!ts_node_eq(child, excluded)) {
         rust_bindings(child, bindings);
       }
     }
@@ -501,6 +501,10 @@ private:
                       static_cast<int>(ts_node_end_point(node).row) + 1,
                       {},
                       {},
+                      {},
+                      true,
+                      false,
+                      {},
                       {}};
     auto scope = function_scope(node, function);
     if (type(node) == "method_declaration") {
@@ -688,6 +692,13 @@ private:
         return;
       }
       offset = start(body);
+      scope = end(body);
+    } else if (kind == "match_arm") {
+      const auto body = field(node, "value");
+      if (ts_node_is_null(body)) {
+        return;
+      }
+      offset = start(prefer(field(pattern, "condition"), body));
       scope = end(body);
     } else if (kind == "let_condition") {
       auto parent = ts_node_parent(node);
