@@ -87,3 +87,11 @@ The application embeds unmodified Google Fonts TrueType files for
 [IBM Plex Mono](https://github.com/google/fonts/tree/main/ofl/ibmplexmono).
 The corresponding SIL Open Font Licenses are in [fonts](fonts/) and the Qt
 resources. The Sharur mark follows the supplied brand kit.
+
+## Try the experimental tools
+
+The **Experiments** tab exposes eight optional tools. Select the unpacked
+[experiment gallery](experiments.md) as the trusted installation. Use a
+directory separate from the code you’re exploring. Select an experiment
+and enter its inputs, then choose **Run experiment**. Merely switching tabs
+does not launch an analysis. The other two workspaces run without the gallery.

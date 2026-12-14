@@ -1,6 +1,7 @@
 #include "window.hpp"
 
 #include "query_workspace.hpp"
+#include "experiments.hpp"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -876,6 +877,7 @@ void Window::buildUi() {
         showSource(*querySource, *queryLocation, location);
       }, reload);
   workspaceTabs_->addTab(queryWorkspace_, QStringLiteral("Query workspace"));
+  workspaceTabs_->addTab(makeExperiments(workspaceTabs_), QStringLiteral("Experiments"));
   connect(reloadButton_, &QPushButton::clicked, this, reload);
   auto *reloadShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_R), this);
   connect(reloadShortcut, &QShortcut::activated, this, reload);
@@ -1292,7 +1294,7 @@ void Window::updateActions() {
   parameterBox_->setEnabled(ready);
   depthBox_->setEnabled(ready);
   runButton_->setEnabled(ready);
-  traceShortcut_->setEnabled(ready && workspaceTabs_->currentWidget() != queryWorkspace_);
+  traceShortcut_->setEnabled(ready && workspaceTabs_->currentIndex() == 0);
   expandButton_->setEnabled(canExpand);
   collapseButton_->setEnabled(canExpand);
 }

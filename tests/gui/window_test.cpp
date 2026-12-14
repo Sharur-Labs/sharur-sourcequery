@@ -525,6 +525,13 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   window.show();
   window.activateWindow();
   auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  auto &experiments = control<QWidget>(window, "experimentsPanel");
+  require(tabs.indexOf(&experiments) >= 0, "Experiments panel missing from desktop tabs");
+  tabs.setCurrentWidget(&experiments);
+  require(control<QComboBox>(window, "experimentSelector").count() == 8,
+          "The desktop must expose all eight experiments");
+  require(!control<QPushButton>(window, "experimentCancel").isEnabled(),
+          "Opening the panel must not start an experiment");
   auto &editor = control<QPlainTextEdit>(window, "queryEditor");
   auto &run = control<QPushButton>(window, "runQuery");
   auto &reload = control<QPushButton>(window, "reloadWorkspace");
