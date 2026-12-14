@@ -112,6 +112,15 @@ TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
   EXPECT_TRUE(version.errors.empty());
 }
 
+TEST_F(NativeCliTest, EventsKeepsLongLifecycleSnippetsCopyable) {
+  const auto path = std::string(140, 'a') + "'badge.js";
+  write(path, "function browse(label) { return label; }\n");
+  const auto result = invoke({"--param", "path=" + path, "-q", "EVENTS :path LINE 1"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  const auto snippet = "LIFECYCLE FROM '" + std::string(140, 'a') + "''badge.js' LINE 1 COLUMN 17;";
+  EXPECT_NE(result.output.find(snippet), std::string::npos);
+}
+
 TEST_F(NativeCliTest, PacksAndRepeatedQueriesReportOrderedResultsAndFailures) {
   write("card.js", "function browse(label) { return label; }\n");
   write("checks pack.sql", "-- comment with a semicolon;\n"
