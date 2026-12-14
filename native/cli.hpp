@@ -3,6 +3,7 @@
 #include "model.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <string_view>
 
@@ -11,7 +12,10 @@ int run(int argc, char **argv);
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
         bool interactive = false);
 
-std::vector<SourceFile> discover(const std::filesystem::path &path, std::ostream &errors);
+// Called once per indexed file in result order, while the original bytes are available.
+using SourceObserver = std::function<void(std::string_view)>;
+std::vector<SourceFile> discover(const std::filesystem::path &path, std::ostream &errors,
+                                 const SourceObserver &observe = {});
 
 namespace detail {
 bool valid_utf8(std::string_view text);

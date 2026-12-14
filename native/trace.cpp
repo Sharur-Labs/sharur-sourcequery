@@ -9,6 +9,18 @@
 
 namespace sq {
 namespace {
+std::string cross_sql(const Bindings &bindings);
+} // namespace
+
+TraceQuery compile_origin_trace(std::int64_t parameter_id, int depth) {
+  if (depth < 1 || depth > 16) {
+    throw QueryError("TRACE DEPTH expects an integer from 1 through 16.");
+  }
+  Bindings bindings{{"origin_id", parameter_id}, {"depth", std::int64_t{depth}}};
+  return TraceQuery{cross_sql(bindings), std::move(bindings), true};
+}
+
+namespace {
 constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
 
@@ -201,7 +213,9 @@ origin AS (
     FROM parameters AS parameter
     JOIN functions AS definition ON definition.id = parameter.function_id
     JOIN files AS file ON file.id = definition.file_id
-    WHERE parameter.name = :parameter)sql";
+    WHERE )sql";
+  sql += bindings.count("origin_id") != 0 ? "parameter.id = :origin_id"
+                                          : "parameter.name = :parameter";
   if (bindings.count("function_name") != 0) {
     sql += " AND definition.name = :function_name";
   }
