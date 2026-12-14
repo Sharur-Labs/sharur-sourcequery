@@ -27,3 +27,15 @@ $(OBJ)/gui/fonts.cpp: gui/fonts.qrc $(wildcard gui/fonts/*)
 	$(QT_RCC) -name sharur_fonts -no-compress $< -o $@
 $(OBJ)/gui/fonts.o: $(OBJ)/gui/fonts.cpp
 	$(CXX) $(CXXFLAGS) -fPIC -c $< -o $@
+
+WINDOW_TEST_OBJ := $(OBJ)/tests/gui/window_test.o
+$(WINDOW_TEST_OBJ): CPPFLAGS += -Igui $(shell pkg-config --cflags $(QT_MODULES) Qt6Test)
+$(WINDOW_TEST_OBJ): CXXFLAGS += -fPIC
+$(BUILD)/tests/gui/window_test: $(WINDOW_TEST_OBJ) $(filter-out $(OBJ)/gui/main.o,$(GUI_OBJS)) $(OBJ)/gui/fonts.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) $(shell pkg-config --libs $(QT_MODULES) Qt6Test) -o $@
+.PHONY: gui-window-test
+gui-window-test: $(BUILD)/tests/gui/window_test $(BIN)
+	QT_QPA_PLATFORM=offscreen $< $(abspath $(BIN))
+gui-test: gui-window-test
+-include $(WINDOW_TEST_OBJ:.o=.d)
