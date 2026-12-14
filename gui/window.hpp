@@ -18,10 +18,12 @@ class QTreeWidgetItem;
 class QTextBrowser;
 class QWidget;
 class QShortcut;
+class QTabWidget;
 
 namespace sq::gui {
 
 class SourceView;
+class QueryWorkspace;
 
 class Window final : public QMainWindow {
 public:
@@ -43,6 +45,7 @@ private:
   void inspectNode(const QTreeWidgetItem *item);
   void clearInspector();
   void showSource(const Location &location);
+  void showSource(SourceView &view, QLabel &label, const Location &location);
   void copySelection() const;
   void setBusy(bool busy);
   void updateActions();
@@ -59,6 +62,9 @@ private:
 
   QLabel *workspaceLabel_ = nullptr;
   QPushButton *openButton_ = nullptr;
+  QPushButton *reloadButton_ = nullptr;
+  QTabWidget *workspaceTabs_ = nullptr;
+  QueryWorkspace *queryWorkspace_ = nullptr;
   QComboBox *fileBox_ = nullptr;
   QComboBox *functionBox_ = nullptr;
   QComboBox *parameterBox_ = nullptr;
@@ -87,6 +93,7 @@ private:
   QPushButton *warningButton_ = nullptr;
 };
 
+QSpinBox *makeStepper();
 void applyAppearance();
 
 } // namespace sq::gui
