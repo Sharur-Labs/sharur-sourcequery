@@ -29,3 +29,27 @@ origin fixture, `FILE` removed one unrelated row from `catalog/archive.py`
 and retained the downstream hop in `labels.py`. For the same call site,
 the trace reported `ambiguous` when `labels.py` and `src/labels.py` were both
 visible and `unresolved` when the imported module was absent.
+
+## Refreshing an open REPL
+
+Run `bash benchmarks/repl_refresh.sh PATH_TO_SOURCEQUERY baseline` with
+the native binary. The fixture queries `card.py` using three named
+bindings, then edits `prepare(label)` to `publish(label)` while the REPL
+is open. The same bound trace still shows `prepare`. A fresh REPL with
+the bindings restored shows `publish`. The driver also verifies that a
+bare relaunch loses the bindings.
+
+| Workflow | Actions after the edit | Result |
+| --- | ---: | --- |
+| Exit, relaunch, set three bindings, repeat the trace | 6 | Measured refreshed result |
+| Run `.reload` and repeat the trace | 2 | Proposed workflow with retained bindings |
+
+Run the driver with `reload` to verify that the same open session shows
+`publish` using the original bindings after one reload. The driver
+invokes the native binary through Bash and `stdbuf`.
+
+A repository overview grouped a separate fixture's Python, JavaScript
+and Go files by language in one SQL statement, including the Go file's
+parse error. The native trace already distinguished an ambiguous import
+from an absent import at the same call site. Refreshing the REPL addresses
+the observed stale index and binding loss together.
