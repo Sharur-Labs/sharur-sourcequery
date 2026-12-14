@@ -848,6 +848,8 @@ void verifyEventPicker(const QString &binary, const QString &images) {
   const QDir root(fixture.path());
   write(root, "badges.js", contents);
   write(root, "badge%1's.js", contents);
+  write(root, "badge copy.js", contents);
+  write(root, "badge copy.js", "function ordinarySpace() {}\n");
   write(root, "tab\tbadge.js", contents);
   write(root, "nested.js", "function page(name) { render(label(\n    name\n  )); }\n"
                            "function label(x) { return x; }\n");
@@ -925,6 +927,25 @@ void verifyEventPicker(const QString &binary, const QString &images) {
   pickEvents(window, QStringLiteral("badges.js"), 5);
   require(model->rowCount() == 0 && !start.isEnabled() && !destination.isEnabled(),
           "A line with no anchors offered a lifecycle action");
+
+  const auto nbspPath = QStringLiteral("badge\u00a0copy.js");
+  pickEvents(window, nbspPath, 2);
+  table.setCurrentIndex(model->index(1, 5));
+  start.click();
+  require(editor.document()->toRawText().contains(nbspPath) && destination.isEnabled(),
+          "A non-breaking space in a ready file path was changed before choosing a destination");
+  pickEvents(window, nbspPath, 4);
+  require(destination.isEnabled(), "Non-breaking-space path invalidated the original start draft");
+  destination.click();
+  const auto nbspWalk = editor.document()->toRawText();
+  require(nbspWalk.count(nbspPath) == 2, "A non-breaking-space path was changed while appending a destination");
+  editor.selectAll();
+  run.click();
+  auto *nbspRequest = history.topLevelItem(0);
+  waitFor([&] { return nbspRequest->childCount() == 1; }, "Non-breaking-space path query did not finish");
+  require(nbspRequest->child(0)->text(1) == QStringLiteral("ok") && model->rowCount() > 0 &&
+              location.text().startsWith(nbspPath),
+          "Running the selected query used the ordinary-space decoy path");
 
   pickEvents(window, QStringLiteral("tab\tbadge.js"), 2);
   require(model->rowCount() == 2 && value(0, 0).toString() == QStringLiteral("tab\tbadge.js") &&

@@ -86,6 +86,11 @@ QFont editorFont() {
   return font;
 }
 
+QString inputText(const QPlainTextEdit &edit) {
+  // Qt's plain-text convenience API folds non-breaking spaces into ordinary spaces.
+  return edit.document()->toRawText().replace(QChar::ParagraphSeparator, u'\n');
+}
+
 QString typeOf(const Value &value) {
   static const QStringList types{QStringLiteral("NULL"), QStringLiteral("INTEGER"),
                                  QStringLiteral("REAL"), QStringLiteral("TEXT"),
@@ -552,7 +557,7 @@ void QueryWorkspace::useEvent(bool destination) {
   auto command = currentEventCommand();
   if (!command.startsWith(lifecyclePrefix) || !command.endsWith(u';')) return;
   if (destination) {
-    if (generation_ != lifecycleStartGeneration_ || editor_->toPlainText().trimmed() != lifecycleStart_ ||
+    if (generation_ != lifecycleStartGeneration_ || inputText(*editor_).trimmed() != lifecycleStart_ ||
         lifecycleStart_.isEmpty()) return;
     command = lifecycleStart_.chopped(1) + QStringLiteral(" TO ") + command.mid(lifecyclePrefix.size());
   } else {
@@ -721,10 +726,10 @@ void QueryWorkspace::configureBindings() {
     }
     bool ok = true;
     Value parsed;
-    if (type->currentIndex() == 0) parsed = value->toPlainText().toStdString();
-    if (type->currentIndex() == 1) parsed = std::int64_t(value->toPlainText().toLongLong(&ok));
+    if (type->currentIndex() == 0) parsed = inputText(*value).toStdString();
+    if (type->currentIndex() == 1) parsed = std::int64_t(inputText(*value).toLongLong(&ok));
     if (type->currentIndex() == 2) {
-      const double real = value->toPlainText().toDouble(&ok);
+      const double real = inputText(*value).toDouble(&ok);
       ok = ok && std::isfinite(real);
       parsed = real;
     }
@@ -793,7 +798,7 @@ void QueryWorkspace::showGuide() {
 }
 
 void QueryWorkspace::updateControls() {
-  run_->setEnabled(running_ < maxRequests && !editor_->toPlainText().trimmed().isEmpty());
+  run_->setEnabled(running_ < maxRequests && !inputText(*editor_).trimmed().isEmpty());
   const auto *item = history_->currentItem();
   copyStatus_->setEnabled(item && (item->parent() || item->childCount() > 0));
   findEventsButton_->setEnabled(snapshot_ && !indexedPaths_.empty() && running_ < maxRequests);
@@ -802,7 +807,7 @@ void QueryWorkspace::updateControls() {
   format_->setVisible(!displayingEvents_);
   const bool available = !currentEventCommand().isEmpty();
   const bool editableStart = generation_ == lifecycleStartGeneration_ && !lifecycleStart_.isEmpty() &&
-                             editor_->toPlainText().trimmed() == lifecycleStart_;
+                             inputText(*editor_).trimmed() == lifecycleStart_;
   useStartButton_->setEnabled(available);
   useStartButton_->setToolTip(available ? QStringLiteral("Load the selected event as the lifecycle origin")
       : (displayedGeneration_ != generation_ ? QStringLiteral("Find this event again on the current index")
@@ -816,10 +821,10 @@ void QueryWorkspace::updateControls() {
 
 void QueryWorkspace::runEditor() {
   if (!run_->isEnabled()) return;
-  auto script = editor_->textCursor().selectedText();
-  const bool selection = editor_->textCursor().hasSelection();
-  if (selection) script.replace(QChar::ParagraphSeparator, u'\n');
-  else script = editor_->toPlainText();
+  const auto cursor = editor_->textCursor();
+  const bool selection = cursor.hasSelection();
+  auto script = inputText(*editor_);
+  if (selection) script = script.mid(cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart());
   const auto command = script.trimmed();
   if (command == QStringLiteral(".reload")) {
     reload_();
