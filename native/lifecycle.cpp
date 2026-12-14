@@ -542,18 +542,18 @@ private:
 
   void connect(const std::vector<SourceFile> &files) {
     std::unordered_map<Id, Id> linked_calls;
-    for (const auto &link : links(files)) {
+    visit_links(files, [&](const Link &link) {
       const auto argument = arguments_.at(link.argument);
       if (link.target == nullptr) {
         graph_->points[argument.input].stop = graph_->text.intern(link.status);
-        continue;
+        return;
       }
       const auto target = parameters_.at(link.target);
       graph_->add_edge(argument.input, target, argument.call);
       if (linked_calls.emplace(argument.call, graph_->points[target].function).second) {
         graph_->add_receiver(graph_->points[target].function, argument.call);
       }
-    }
+    });
   }
 
   Graph *graph_;
