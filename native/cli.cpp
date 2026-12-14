@@ -679,9 +679,12 @@ int print_query_pack(QueryEngine &engine, const Options &options,
   }
   bool failed = options.strict && !complete;
   if (failed) {
-    errors << "error: incomplete index (" << coverage.parse_error_files
-           << " files with parse errors, " << coverage.discovery_warnings
-           << " discovery warnings)\n";
+    errors << "error: incomplete index (";
+    if (coverage.indexed_files == 0) {
+      errors << "no indexed source files, ";
+    }
+    errors << coverage.parse_error_files << " files with parse errors, "
+           << coverage.discovery_warnings << " discovery warnings)\n";
   }
   run_query_pack(engine, options.bindings, queries, options.jobs.value_or(1),
                  [&](std::size_t index, const PackQuery &query, const PackOutcome &outcome) {

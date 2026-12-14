@@ -44,8 +44,9 @@ files alongside definition and call lookups so that those empty results
 can be interpreted in context. A pack file can contain up to 1 MiB of
 SQL, and a batch can contain up to 256 statements.
 
-Use `--strict` to also fail a batch when parsing reported errors, discovery
-warned about skipped sources, or the engine truncated a result.
+Use `--strict` to also fail a batch when the index has no source files,
+parsing reported errors, discovery warned about skipped sources, or the
+engine truncated a result.
 Requested query limits still apply. The batch prints its available results
 even when strict checks fail.
 
