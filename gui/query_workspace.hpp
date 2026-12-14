@@ -49,7 +49,7 @@ private:
   void showText(const QString &title, const QString &text);
   void showGuide();
   void updateControls();
-  void launch(QString script, QString title, int jobs);
+  void launch(QString script, QString title, int jobs, bool checkExpectations = false);
   void renderRequest(QTreeWidgetItem *item);
   void openSelectedLocation(bool target = false);
   void populateTrace(const Result &result);
@@ -77,6 +77,7 @@ private:
   QSpinBox *jobs_ = nullptr;
   QCheckBox *continueOnError_ = nullptr;
   QCheckBox *strict_ = nullptr;
+  QCheckBox *expectations_ = nullptr;
   QPushButton *run_ = nullptr;
   QPushButton *bindingsButton_ = nullptr;
   QPushButton *sourceButton_ = nullptr;

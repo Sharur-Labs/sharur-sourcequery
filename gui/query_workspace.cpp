@@ -222,6 +222,7 @@ struct QueryWorkspace::Statement {
   QString caseId;
   QString source;
   PackStatus status = PackStatus::error;
+  std::optional<PackExpectation> expectation;
   std::optional<std::size_t> rows;
   std::size_t line = 0;
   std::optional<Result> result;
@@ -294,6 +295,11 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   strict_->setObjectName(QStringLiteral("queryStrict"));
   strict_->setToolTip(QStringLiteral("Mark requests failed for incomplete indexing or truncated results."));
   editorHeader->addWidget(strict_);
+  expectations_ = new QCheckBox(QStringLiteral("Check row counts"));
+  expectations_->setObjectName(QStringLiteral("queryExpectations"));
+  expectations_->setAccessibleName(QStringLiteral("Check query pack row-count expectations"));
+  expectations_->setToolTip(QStringLiteral("Check expect-rows comments against complete query results."));
+  editorHeader->addWidget(expectations_);
   run_ = button(QStringLiteral("Run query"), QStringLiteral("runQuery"));
   run_->setToolTip(QStringLiteral("Run selection or editor contents (Ctrl+Enter)"));
   editorHeader->addWidget(run_);
@@ -686,6 +692,7 @@ void QueryWorkspace::showGuide() {
       "Each request keeps the bindings and index generation it started with.\n"
       "Parallel readers continue after individual statement errors. For stop-on-error, use one reader.\n"
       "Strict mode fails a request on incomplete indexing or truncated results. Copy status exports JSON Lines.\n"
+      "Check row counts to evaluate -- expect-rows: N before a statement. Include the comment when running a selection.\n"
       "Select a result row to open its indexed location. For TRACE, choose Tree or Classic table.\n\n"
       "SELECT …;  WITH … SELECT …;  OVERVIEW;\n"
       "DEFINITIONS 'greet' FILE 'compose.js';\n"
@@ -748,10 +755,10 @@ void QueryWorkspace::runEditor() {
   } else if (selection) {
     source = QStringLiteral("Editor selection");
   }
-  launch(script, source, jobs_->value());
+  launch(script, source, jobs_->value(), expectations_->isChecked());
 }
 
-void QueryWorkspace::launch(QString script, QString title, int jobs) {
+void QueryWorkspace::launch(QString script, QString title, int jobs, bool checkExpectations) {
   if (requests_.size() >= maxHistory) {
     const auto oldest = std::find_if(requests_.begin(), requests_.end(),
                                      [](const auto &request) { return !request->pending; });
@@ -782,9 +789,10 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
   const auto queued = Clock::now();
   const auto snapshot = snapshot_;
   const auto bindings = bindings_;
+  const auto coverage = coverage_;
   const bool keepGoing = jobs > 1 || continueOnError_->isChecked();
   workers_.start([this, id, script = std::move(script), title = std::move(title), jobs, keepGoing,
-                  snapshot, bindings, queued] {
+                  snapshot, bindings, queued, coverage, checkExpectations] {
     const auto started = Clock::now();
     QMetaObject::invokeMethod(this, [this, id] {
       const auto found = std::find_if(requests_.begin(), requests_.end(),
@@ -793,8 +801,9 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
     }, Qt::QueuedConnection);
     std::vector<Statement> statements;
     try {
-      const auto queries = parse_query_pack(script.toStdString(), title.toStdString());
+      const auto queries = parse_query_pack(script.toStdString(), title.toStdString(), checkExpectations);
       if (queries.empty()) throw QueryError("Enter at least one statement.");
+      if (checkExpectations) require_pack_expectations(queries);
       // Validate all identifiers before serial fail-fast or offline execution can return early.
       std::set<std::string> identifiers;
       for (std::size_t index = 0; index < queries.size(); ++index) {
@@ -809,6 +818,7 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
         statement.source = QString::fromStdString(query.source);
         statement.line = query.line;
         statement.status = pack_status(outcome);
+        statement.expectation = pack_expectation(query, outcome, coverage);
         if (auto *result = std::get_if<Result>(&outcome)) {
           statement.rows = result->rows.size();
           std::size_t bytes = result->rows.size() * sizeof(std::vector<Value>);
@@ -882,24 +892,42 @@ void QueryWorkspace::finish(std::uint64_t id, std::vector<Statement> statements,
   request.statements = std::move(statements);
   int errors = 0;
   bool truncated = false;
+  bool checked = false;
+  bool failed = false;
+  bool incomplete = false;
   for (std::size_t index = 0; index < request.statements.size(); ++index) {
     const auto &statement = request.statements[index];
     if (statement.status == PackStatus::error) ++errors;
     truncated |= statement.status == PackStatus::truncated;
+    auto statementStatus = QString::fromLatin1(pack_status_name(statement.status));
+    if (statement.expectation.has_value()) {
+      checked = true;
+      const auto status = statement.expectation->status;
+      failed |= status == PackExpectationStatus::failed;
+      incomplete |= status == PackExpectationStatus::incomplete;
+      statementStatus += QStringLiteral(" · expectation %1")
+                             .arg(QString::fromLatin1(pack_expectation_status_name(status)));
+    }
     auto *item = new QTreeWidgetItem(request.item,
         {statement.caseId.startsWith(QStringLiteral("query-")) ? statement.label :
              (statement.caseId.isEmpty() ? statement.label : statement.caseId),
-         QString::fromLatin1(pack_status_name(statement.status))});
+         statementStatus});
+    if (statement.expectation.has_value()) {
+      item->setToolTip(1, QString::fromStdString(pack_expectation_message(*statement.expectation)));
+    }
     item->setData(0, requestIdRole, QVariant::fromValue<qulonglong>(id));
     item->setData(0, statementIndexRole, static_cast<int>(index));
     item->setToolTip(0, statement.status == PackStatus::error ? plain(statement.error.toStdString(), 512)
         : QStringLiteral("%1\n%2:%3").arg(statement.label, statement.source).arg(statement.line));
   }
   const bool strictFailure = request.strict && (truncated || !pack_coverage_complete(request.coverage));
-  auto status = QStringLiteral("Done");
+  auto status = checked ? QStringLiteral("Expectations passed") : QStringLiteral("Done");
   if (errors == 1) status = QStringLiteral("1 error");
   if (errors > 1) status = QStringLiteral("%1 errors").arg(errors);
-  request.item->setText(1, strictFailure ? QStringLiteral("Strict failed") : status);
+  if (strictFailure) status = QStringLiteral("Strict failed");
+  if (incomplete) status = QStringLiteral("Expectations incomplete");
+  if (failed) status = QStringLiteral("Expectations failed");
+  request.item->setText(1, status);
   request.item->setToolTip(0, QStringLiteral("Request %1 · generation %2\nQueued %3 · ran %4")
                                     .arg(id).arg(request.generation).arg(formatDuration(queueMs), formatDuration(runMs)));
   request.item->setExpanded(true);
@@ -936,9 +964,13 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
     return;
   }
   const auto &statement = request.statements.at(static_cast<std::size_t>(index));
+  const auto expectation = statement.expectation.has_value()
+      ? QString::fromStdString(pack_expectation_message(*statement.expectation)) : QString{};
   if (!statement.result) {
     resultStatus_->setText(meta + (statement.omitted ? QStringLiteral(" · Rows omitted") : QStringLiteral(" · Error")));
-    notice_->setPlainText(plain(statement.error.toStdString(), 4096));
+    auto notice = plain(statement.error.toStdString(), 4096);
+    if (!expectation.isEmpty()) notice += u'\n' + expectation;
+    notice_->setPlainText(notice);
     updateControls();
     return;
   }
@@ -952,6 +984,7 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
   }
   if (result.truncated) status += QStringLiteral(" · Truncated");
   if (result.trace_limited) status += QStringLiteral(" · Trace limit");
+  if (!expectation.isEmpty()) status += QStringLiteral(" · ") + expectation;
   resultStatus_->setText(status);
   format_->setEnabled(result.trace);
   model_->show(&result);
@@ -1085,6 +1118,15 @@ void QueryWorkspace::copyRequestStatus() {
                        {key("line"), statement.source.isEmpty() ? QJsonValue() : QJsonValue(static_cast<qint64>(statement.line))},
                        {key("rows"), statement.rows ? QJsonValue(static_cast<qint64>(*statement.rows)) : QJsonValue()}};
     if (statement.status == PackStatus::error) record.insert(key("error"), statement.error);
+    if (statement.expectation.has_value()) {
+      const auto &expectation = *statement.expectation;
+      QJsonObject check{{key("status"), QString::fromLatin1(pack_expectation_status_name(expectation.status))},
+                        {key("expected_rows"), static_cast<qint64>(expectation.expected_rows)},
+                        {key("actual_rows"), expectation.actual_rows.has_value()
+                            ? QJsonValue(static_cast<qint64>(*expectation.actual_rows)) : QJsonValue()}};
+      if (!expectation.reason.empty()) check.insert(key("reason"), QString::fromLatin1(expectation.reason));
+      record.insert(key("expectation"), check);
+    }
     output += jsonLine(record);
   }
   QApplication::clipboard()->setText(QString::fromUtf8(output));

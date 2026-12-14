@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -52,6 +53,46 @@ TEST(QueryPackTest, UsesExplicitIdsOrFallsBackToInputOrder) {
       sq::parse_query_pack("-- id: repeated\nSELECT 1;\n-- id: repeated\nSELECT 2;", "ids.sql");
   sq::QueryEngine engine({});
   EXPECT_THROW(sq::run_query_pack(engine, {}, duplicates, 2, {}), std::invalid_argument);
+}
+
+TEST(QueryPackTest, RowExpectationCommentsApplyOnlyWithOptIn) {
+  constexpr auto script = "-- id: none\r\n"
+                          "-- expect-rows: 0\r\nSELECT 0 WHERE 0;\n"
+                          "-- expect-rows-other: 0\n-- expect-rows_suffix: 0\nSELECT 1;\n"
+                          "-- expect-rows: 9223372036854775807\nSELECT 2";
+  const auto checked = sq::parse_query_pack(script, "counts.sql", true);
+  ASSERT_EQ(checked.size(), 3U);
+  EXPECT_EQ(checked[0].id, "none");
+  EXPECT_EQ(checked[0].line, 3U);
+  EXPECT_EQ(checked[0].expected_rows, 0);
+  EXPECT_FALSE(checked[1].expected_rows.has_value());
+  EXPECT_EQ(checked[2].expected_rows, std::numeric_limits<std::int64_t>::max());
+  EXPECT_NO_THROW(sq::require_pack_expectations(checked));
+
+  const auto unchecked = sq::parse_query_pack(script, "counts.sql");
+  ASSERT_EQ(unchecked.size(), 3U);
+  EXPECT_FALSE(unchecked[0].expected_rows.has_value());
+  EXPECT_THROW(sq::require_pack_expectations(unchecked), std::invalid_argument);
+}
+
+TEST(QueryPackTest, RejectsMalformedDuplicateAndDanglingRowExpectations) {
+  for (const auto *script : {
+           "-- expect-rows: -1\nSELECT 1;",
+           "-- expect-rows: +1\nSELECT 1;",
+           "-- expect-rows: 1.0\nSELECT 1;",
+           "-- expect-rows: 9223372036854775808\nSELECT 1;",
+           "-- expect-rows:\nSELECT 1;",
+           "-- expect-rows\nSELECT 1;",
+           "-- expect-rows 0\nSELECT 1;",
+           "-- expect-rows : 0\nSELECT 1;",
+           "-- expect-rows=0\nSELECT 1;",
+           "-- expect-rows: 0\n-- expect-rows: 1\nSELECT 1;",
+           "SELECT 1;\n-- expect-rows: 1\n",
+       }) {
+    SCOPED_TRACE(script);
+    EXPECT_THROW(sq::parse_query_pack(script, "counts.sql", true), std::invalid_argument);
+    EXPECT_NO_THROW(sq::parse_query_pack(script, "counts.sql"));
+  }
 }
 
 TEST(QueryPackTest, DeliversParallelResultsOnTheCallerThreadInInputOrder) {

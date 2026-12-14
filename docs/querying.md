@@ -69,6 +69,47 @@ even if the script is reordered. IDs must be unique in a batch and use
 up to 64 letters, digits, dots, underscores or hyphens. Queries without
 explicit IDs get `query-1`, `query-2` and so on in input order.
 
+### Check expected row counts
+
+Place `-- expect-rows: N` before a statement to check its exact returned row
+count. For example, a pack for a project with one `render` call and no
+`preview` calls could contain these two cases.
+
+```sql
+-- id: render-call
+-- expect-rows: 1
+CALLS TO 'render';
+-- id: no-preview
+-- expect-rows: 0
+CALLS TO 'preview';
+```
+
+```sh
+build/sourcequery /path/to/project --pack checks.sql --check-expectations \
+  --jobs 3 --status-json
+```
+
+Use one nonnegative decimal count per annotated statement. With the flag
+enabled, the batch requires at least one annotation and rejects malformed,
+duplicate or dangling annotations. A leading `expect-rows` keyword requires
+a colon immediately after it. Comments with a different leading token, such
+as `expect-rows-other`, stay ordinary comments. Without the flag these lines
+are ordinary SQL comments. Statements without an annotation still run as usual.
+
+An expectation **passes** when a complete, untruncated result has the
+expected row count. A complete result with a different count **fails**.
+An empty index, a parse error, a discovery warning, an execution error or an
+engine-truncated result makes the check **incomplete**. A failure or an
+incomplete check exits with status 1 and reports the labeled expected and
+returned counts on stderr. The batch still runs the remaining statements.
+Requested query limits apply before the row count, and a scalar `SELECT
+count(*)` returns one row regardless of the value in that row.
+
+Each checked query's JSON record adds an `expectation` object containing
+`status` (`passed`, `failed` or `incomplete`), `expected_rows`, `actual_rows`,
+and a `reason` for incomplete evidence. `actual_rows` counts the rows returned
+before any engine truncation, or is null if the query failed to execute.
+
 ## Look up definitions and call sites
 
 The shell accepts read-only SQLite `SELECT` and `WITH` statements. Use

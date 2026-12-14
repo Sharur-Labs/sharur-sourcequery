@@ -29,13 +29,14 @@ namespace sq {
 namespace {
 constexpr auto usage =
     R"(Usage: sourcequery [PATH] [-q SQL ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
-                   [--param NAME=VALUE ...] [--format tree|classic]
+                   [--check-expectations] [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
   -q, --query SQL       Add one statement (repeatable)
   --pack FILE           Add statements from a query script
   --jobs N              Run up to N queries in parallel (1–8, default: 1)
   --strict              Fail a batch on incomplete indexing or truncated results
+  --check-expectations  Check -- expect-rows: N comments in query packs
   --status-json         Write coverage and ordered query statuses as JSON lines
   -p, --param NAME=VALUE
                         Bind a named value (repeatable)
@@ -364,12 +365,18 @@ struct Options {
   TraceFormat format = TraceFormat::tree;
   std::optional<std::size_t> jobs;
   bool strict = false;
+  bool check_expectations = false;
   bool status_json = false;
   bool help = false;
   bool version = false;
 };
 
 Options parse_options(int argc, char **argv) {
+  constexpr std::array<std::pair<std::string_view, bool Options::*>, 3> toggles{{
+      {"--strict", &Options::strict},
+      {"--status-json", &Options::status_json},
+      {"--check-expectations", &Options::check_expectations},
+  }};
   Options options;
   bool has_path = false;
   bool flags = true;
@@ -390,12 +397,12 @@ Options parse_options(int argc, char **argv) {
         options.version = true;
         return options;
       }
-      if (argument == "--strict" || argument == "--status-json") {
-        if (argument == "--strict") {
-          options.strict = true;
-        } else {
-          options.status_json = true;
-        }
+      const auto *const toggle_end = toggles.data() + toggles.size();
+      const auto *const toggle =
+          std::find_if(toggles.data(), toggle_end,
+                       [argument](const auto &entry) { return entry.first == argument; });
+      if (toggle != toggle_end) {
+        options.*(toggle->second) = true;
         continue;
       }
       const bool query = name == "-q" || name == "--query";
@@ -430,14 +437,20 @@ Options parse_options(int argc, char **argv) {
   if (options.queries.empty() && (options.jobs || options.strict || options.status_json)) {
     throw std::invalid_argument("--jobs, --strict and --status-json require -q or --pack");
   }
+  if (options.check_expectations &&
+      std::none_of(options.queries.begin(), options.queries.end(),
+                   [](const QueryInput &input) { return input.pack_file; })) {
+    throw std::invalid_argument("--check-expectations requires --pack");
+  }
   return options;
 }
 
-std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
+std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs,
+                                      bool check_expectations) {
   std::vector<PackQuery> queries;
   for (const auto &input : inputs) {
     if (input.pack_file) {
-      auto statements = read_query_pack(std::filesystem::path(input.value));
+      auto statements = read_query_pack(std::filesystem::path(input.value), check_expectations);
       if (statements.size() > max_pack_queries - queries.size()) {
         throw std::invalid_argument("query batch exceeds 256 statements");
       }
@@ -450,6 +463,9 @@ std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
       }
       queries.push_back({std::string(input.value), {}, 0, {}});
     }
+  }
+  if (check_expectations) {
+    require_pack_expectations(queries);
   }
   return queries;
 }
@@ -616,7 +632,8 @@ std::string json_string(std::string_view text) {
 }
 
 void print_status_json(std::ostream &output, std::size_t index, const PackQuery &query,
-                       const PackOutcome &outcome) {
+                       const PackOutcome &outcome,
+                       const std::optional<PackExpectation> &expectation) {
   output << R"({"type":"query","id":)" << json_string(pack_query_id(query, index)) << R"(,"index":)"
          << index + 1 << R"(,"status":)" << json_string(pack_status_name(pack_status(outcome)));
   if (query.source.empty()) {
@@ -628,6 +645,20 @@ void print_status_json(std::ostream &output, std::size_t index, const PackQuery 
     output << R"(,"rows":)" << result->rows.size();
   } else {
     output << R"(,"rows":null,"error":)" << json_string(std::get<std::string>(outcome));
+  }
+  if (expectation.has_value()) {
+    output << R"(,"expectation":{"status":)"
+           << json_string(pack_expectation_status_name(expectation->status))
+           << R"(,"expected_rows":)" << expectation->expected_rows << R"(,"actual_rows":)";
+    if (expectation->actual_rows.has_value()) {
+      output << *expectation->actual_rows;
+    } else {
+      output << "null";
+    }
+    if (!expectation->reason.empty()) {
+      output << R"(,"reason":)" << json_string(expectation->reason);
+    }
+    output << '}';
   }
   output << "}\n" << std::flush;
 }
@@ -645,11 +676,12 @@ std::string query_label(std::size_t index, const PackQuery &query) {
 }
 
 void print_pack_outcome(std::ostream &output, std::ostream &errors, const Options &options,
-                        std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
+                        std::size_t index, const PackQuery &query, const PackOutcome &outcome,
+                        const std::optional<PackExpectation> &expectation) {
   const auto label = query_label(index, query);
   const auto *result = std::get_if<Result>(&outcome);
   if (options.status_json) {
-    print_status_json(output, index, query, outcome);
+    print_status_json(output, index, query, outcome, expectation);
     if (result != nullptr) {
       print_truncation(errors, *result, label);
     }
@@ -669,6 +701,13 @@ void print_pack_outcome(std::ostream &output, std::ostream &errors, const Option
   if (result == nullptr) {
     errors << "error: " << label << ": "
            << detail::display_text(std::get<std::string>(outcome), 300) << '\n';
+  }
+  if (expectation.has_value()) {
+    if (expectation->status != PackExpectationStatus::passed) {
+      errors << "error: " << label << ": " << pack_expectation_message(*expectation) << '\n';
+    } else if (!options.status_json) {
+      output << pack_expectation_message(*expectation) << '\n';
+    }
   }
 }
 
@@ -693,10 +732,13 @@ int print_query_pack(QueryEngine &engine, const Options &options,
   }
   run_query_pack(engine, options.bindings, queries, options.jobs.value_or(1),
                  [&](std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
-                   print_pack_outcome(output, errors, options, index, query, outcome);
+                   const auto expectation = pack_expectation(query, outcome, coverage);
+                   print_pack_outcome(output, errors, options, index, query, outcome, expectation);
                    const auto status = pack_status(outcome);
                    failed = failed || status == PackStatus::error ||
-                            (options.strict && status == PackStatus::truncated);
+                            (options.strict && status == PackStatus::truncated) ||
+                            (expectation.has_value() &&
+                             expectation->status != PackExpectationStatus::passed);
                  });
   return failed ? 1 : 0;
 }
@@ -914,7 +956,8 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
   try {
     const bool standalone = options.queries.size() == 1 && !options.queries.front().pack_file &&
                             !options.strict && !options.status_json;
-    const auto queries = standalone ? std::vector<PackQuery>{} : expand_queries(options.queries);
+    const auto queries = standalone ? std::vector<PackQuery>{}
+                                    : expand_queries(options.queries, options.check_expectations);
     if (standalone) {
       const auto query = options.queries.front().value;
       if (!detail::valid_utf8(query)) {

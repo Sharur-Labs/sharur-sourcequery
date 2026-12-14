@@ -40,6 +40,12 @@ flag partial indexing or a truncated result. With one reader you can clear
 **Continue after errors** to stop on the first error. **Copy status** copies
 CLI-compatible coverage and per-statement JSON Lines to the clipboard.
 
+Use **Check row counts** to evaluate `-- expect-rows: N` comments before
+statements. Include the comment when running a selection. The request and
+statement history shows whether each check passed, failed or had incomplete
+evidence. Select a statement to inspect its expected and returned counts, or
+use **Copy status** to export the same expectation fields as the CLI.
+
 Select a result row to preview its source. `TRACE` supports both tree and
 classic table views. Press **Ctrl+R** to reload the open folder while keeping
 bindings and valid trace selections. Earlier results keep their generation
