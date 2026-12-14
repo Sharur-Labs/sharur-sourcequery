@@ -294,15 +294,8 @@ JOIN files AS file ON file.id = definition.file_id
 WHERE )sql";
 
 constexpr auto overview_sql = R"sql(
-SELECT file.language, count(*) AS files,
-       sum((SELECT count(*) FROM functions WHERE file_id = file.id)) AS definitions,
-       sum((SELECT count(*) FROM functions
-            JOIN calls ON calls.function_id = functions.id
-            WHERE functions.file_id = file.id)) AS call_sites,
-       sum(file.has_errors) AS files_with_parse_errors
-FROM files AS file
-GROUP BY file.language
-ORDER BY file.language)sql";
+SELECT language, files, definitions, call_sites, files_with_parse_errors
+FROM language_totals ORDER BY language)sql";
 
 } // namespace
 

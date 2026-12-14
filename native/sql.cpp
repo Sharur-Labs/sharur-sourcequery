@@ -23,6 +23,14 @@ constexpr const char *index_schema = R"sql(CREATE TABLE files (
     has_errors INTEGER NOT NULL
 );
 
+CREATE TABLE language_totals (
+    language TEXT PRIMARY KEY,
+    files INTEGER NOT NULL,
+    definitions INTEGER NOT NULL,
+    call_sites INTEGER NOT NULL,
+    files_with_parse_errors INTEGER NOT NULL
+);
+
 CREATE TABLE functions (
     id INTEGER PRIMARY KEY,
     file_id INTEGER NOT NULL REFERENCES files(id),
@@ -201,6 +209,10 @@ std::string alias_path(const Names &names) {
 }
 
 void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
+  struct Counts {
+    std::int64_t files = 0, definitions = 0, calls = 0, partial = 0;
+  };
+  std::map<std::string, Counts> totals;
   const auto add_file =
       prepare(db, "INSERT INTO files(path, language, has_errors) VALUES (?, ?, ?)");
   const auto add_function = prepare(
@@ -222,9 +234,14 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
   std::int64_t argument_count = 0;
 
   for (const auto &file : files) {
+    auto &count = totals[file.language];
+    ++count.files;
+    count.partial += file.has_errors ? 1 : 0;
+    count.definitions += static_cast<std::int64_t>(file.functions.size());
     const auto file_id = insert(add_file.get(), file.path, file.language, file.has_errors);
     for (const auto &function : file.functions) {
       std::unordered_map<const Argument *, std::int64_t> argument_ids;
+      count.calls += static_cast<std::int64_t>(function.calls.size());
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
                                       function.column, function.end_line);
       for (const auto &parameter : function.parameters) {
@@ -250,6 +267,11 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
                alias_path(flow.via));
       }
     }
+  }
+
+  const auto add_totals = prepare(db, "INSERT INTO language_totals VALUES (?, ?, ?, ?, ?)");
+  for (const auto &[language, count] : totals) {
+    insert(add_totals.get(), language, count.files, count.definitions, count.calls, count.partial);
   }
 
   std::int64_t argument_id = 0;
