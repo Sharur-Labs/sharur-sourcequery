@@ -13,11 +13,22 @@ namespace sq {
 using Blob = std::vector<unsigned char>;
 using Value = std::variant<std::monostate, std::int64_t, double, std::string, Blob>;
 using Bindings = std::map<std::string, Value>;
+struct TraceRow {
+  std::int64_t origin_id = 0;
+  std::int64_t origin_line = 0;
+  std::int64_t origin_column = 0;
+  std::int64_t call_column = 0;
+  std::string argument_path; // Slash-separated index argument IDs from the first hop.
+  std::string parent_chain;  // Display labels for earlier hops, if any.
+};
 struct Result {
   Names columns;
   std::vector<std::vector<Value>> rows;
   bool truncated = false;
   bool cross_trace = false;
+  bool trace = false;
+  bool trace_limited = false;       // An explicit TRACE LIMIT omitted additional rows.
+  std::vector<TraceRow> trace_rows; // Aligned with rows for TRACE commands.
 };
 struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;
