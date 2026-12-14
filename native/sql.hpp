@@ -28,8 +28,10 @@ public:
   ~QueryEngine();
   QueryEngine(const QueryEngine &) = delete;
   QueryEngine &operator=(const QueryEngine &) = delete;
+  QueryEngine(QueryEngine &&) = delete;
+  QueryEngine &operator=(QueryEngine &&) = delete;
   Result query(std::string_view sql, const Bindings &parameters = {});
-  std::string schema() const;
+  [[nodiscard]] static std::string schema();
 
 private:
   sqlite3 *db_ = nullptr;
