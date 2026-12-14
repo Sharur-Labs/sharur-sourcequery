@@ -498,6 +498,7 @@ private:
   void add_function(Id path, const Function &function) {
     const auto id = index_of(graph_->definitions.size());
     graph_->definitions.push_back({path, graph_->text.intern(function.name)});
+    definitions_.emplace(&function, id);
     Bindings bindings(*graph_, id);
     for (const auto &parameter : function.parameters) {
       const auto point = graph_->add_point(id, Kind::parameter, parameter.line, parameter.column,
@@ -519,6 +520,7 @@ private:
       const auto branch = branch_text(call.branches);
       const auto result = graph_->add_point(id, Kind::call_result, call.line, call.column,
                                             call.callee, snippet(call.callee), branch);
+      calls_.push_back(result);
       if (call.end_offset > call.offset) {
         spans.emplace(std::make_pair(call.offset, call.end_offset), result);
       }
@@ -541,21 +543,29 @@ private:
   }
 
   void connect(const std::vector<SourceFile> &files) {
-    std::unordered_map<Id, Id> linked_calls;
-    visit_links(files, [&](const Link &link) {
-      const auto argument = arguments_.at(link.argument);
-      if (link.target == nullptr) {
-        graph_->points[argument.input].stop = graph_->text.intern(link.status);
-        return;
-      }
-      const auto target = parameters_.at(link.target);
-      graph_->add_edge(argument.input, target, argument.call);
-      if (linked_calls.emplace(argument.call, graph_->points[target].function).second) {
-        graph_->add_receiver(graph_->points[target].function, argument.call);
-      }
-    });
+    // A resolved call receives a return independently of argument binding.
+    // Keep the same file/function/call order as visit_links, including f().
+    std::size_t index = 0;
+    visit_links(
+        files,
+        [&](const Link &link) {
+          const auto argument = arguments_.at(link.argument);
+          if (link.target == nullptr) {
+            graph_->points[argument.input].stop = graph_->text.intern(link.status);
+            return;
+          }
+          graph_->add_edge(argument.input, parameters_.at(link.target), argument.call);
+        },
+        [&](const Call &, const Function *target) {
+          const auto call = calls_.at(index++);
+          if (target != nullptr) {
+            graph_->add_receiver(definitions_.at(target), call);
+          }
+        });
   }
 
+  std::vector<Id> calls_;
+  std::unordered_map<const Function *, Id> definitions_;
   Graph *graph_;
   std::unordered_map<const Parameter *, Id> parameters_;
   std::unordered_map<const Argument *, ArgumentPoints> arguments_;

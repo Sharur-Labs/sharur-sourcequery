@@ -123,4 +123,27 @@ TEST(LifecycleQuery, KeepsThePathWhenTheDestinationWouldFallPastTheOutputCap) {
   EXPECT_EQ(std::get<std::int64_t>(result.rows[1][7]), 1003);
   EXPECT_EQ(std::get<std::string>(result.rows[1][12]), "destination");
 }
+TEST(LifecycleQuery, ReturnCanReachAnAliasedCallWithNoArguments) {
+  sq::QueryEngine engine({
+      sq::parse_file("titles.js", "export function title() { const text = 'Guest'; return text; }",
+                     "javascript"),
+      sq::parse_file("board.js", R"(import { title as caption } from './titles.js';
+function page() {
+  const heading = caption();
+  show(heading);
+}
+function other() {
+  const heading = missing();
+  show(heading);
+})", "javascript")});
+  const auto result = engine.query("LIFECYCLE FROM 'titles.js' LINE 1 COLUMN 33 SYMBOL 'text' "
+                                   "TO 'board.js' LINE 4 COLUMN 8 SYMBOL 'heading'");
+  ASSERT_FALSE(result.rows.empty());
+  EXPECT_EQ(std::get<std::string>(result.rows[0][13]), "reached");
+  for (const auto &row : result.rows) {
+    EXPECT_NE(std::get<std::string>(row[9]), "other");
+  }
+  const auto args = engine.query("SELECT count(*) FROM argument_links");
+  EXPECT_EQ(std::get<std::int64_t>(args.rows.at(0)[0]), 2);
+}
 } // namespace

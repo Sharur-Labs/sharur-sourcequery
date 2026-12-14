@@ -712,16 +712,23 @@ std::vector<Flow> flows(const Function &function) {
 }
 
 void visit_links(const std::vector<SourceFile> &files,
-                 const std::function<void(const Link &)> &visit) {
+                 const std::function<void(const Link &)> &visit,
+                 const CallTargetVisitor &target) {
   const Resolver resolver(files);
   std::unordered_map<const Function *, Signature> signatures;
   for (const auto &file : files) {
     for (const auto &caller : file.functions) {
       for (const auto &call : caller.calls) {
-        if (call.arguments.empty()) {
+        if (call.arguments.empty() && !target) {
           continue;
         }
         const auto resolution = resolver.resolve(file, caller, call);
+        if (target) {
+          target(call, resolution.function);
+        }
+        if (call.arguments.empty()) {
+          continue;
+        }
         if (resolution.function == nullptr) {
           for (const auto &argument : call.arguments) {
             visit({&argument, nullptr, resolution.status});
