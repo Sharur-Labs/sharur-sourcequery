@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -33,7 +34,8 @@ Query a local source directory. PATH defaults to the current directory.
 A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
 Use --help for the shell and --param NAME=VALUE for named bindings.
 )";
-constexpr auto shell_help = R"(End each SELECT, WITH, or TRACE PARAMETER statement with a semicolon.
+constexpr auto shell_help =
+    R"(End each SELECT, WITH, TRACE PARAMETER or LOCATE statement with a semicolon.
 
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.
@@ -41,7 +43,12 @@ FILE selects the exact index-relative origin path.
 DEPTH 1–16 follows resolved call hops. The local call is hop 1.
 Try TRACE PARAMETER 'name' IN 'greet' TO 'display';
 
+LOCATE value LINE n
+Find functions containing a positive source line and arguments of calls starting there.
+Use an exact index-relative path, for example LOCATE 'py/greetings.py' LINE 7;
+
 .schema             Show the tables and columns
+.reload             Rebuild the index and keep bindings
 .param NAME=VALUE   Bind a value to :NAME
 .params             List current bindings
 .unset NAME         Remove a binding
@@ -513,8 +520,9 @@ bool handle_command(Bindings &bindings, std::string_view line, std::ostream &out
   return false;
 }
 
-int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ostream &output,
-          std::ostream &errors, bool interactive) {
+int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
+          Bindings &bindings, std::istream &input, std::ostream &output, std::ostream &errors,
+          bool interactive) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -523,7 +531,7 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
   const auto execute = [&](std::string_view sql) {
     if (!empty_sql(sql)) {
       try {
-        print_result(output, errors, engine.query(sql, bindings));
+        print_result(output, errors, engine->query(sql, bindings));
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -558,6 +566,17 @@ int shell(QueryEngine &engine, Bindings &bindings, std::istream &input, std::ost
     }
     const auto trimmed = trim(line);
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
+      if (trimmed == ".reload") {
+        try {
+          auto replacement = std::make_unique<QueryEngine>(discover(root, errors));
+          engine.swap(replacement);
+        } catch (const std::exception &error) {
+          fail("could not reload index: " + std::string(error.what()));
+          continue;
+        }
+        output << "Index reloaded.\n";
+        continue;
+      }
       try {
         if (handle_command(bindings, trimmed, output)) {
           break;
@@ -644,15 +663,16 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   try {
-    QueryEngine engine(discover(options.path, errors));
+    const auto root = std::filesystem::canonical(options.path);
+    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
     if (options.query) {
       if (!detail::valid_utf8(*options.query)) {
         throw QueryError("query must be valid UTF-8");
       }
-      print_result(output, errors, engine.query(*options.query, options.bindings));
+      print_result(output, errors, engine->query(*options.query, options.bindings));
       return 0;
     }
-    return shell(engine, options.bindings, input, output, errors, interactive);
+    return shell(std::move(engine), root, options.bindings, input, output, errors, interactive);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;

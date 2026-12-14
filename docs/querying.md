@@ -13,7 +13,9 @@ symlinks inside the index root and directories named `.git`, `.hg`, `.svn`,
 `.venv`, `venv`, `__pycache__`, `build`, `dist`, `node_modules` or
 `target`. The scan is based on these directory and extension rules. It
 reports and skips unreadable files, files larger than 4 MiB and source or
-paths with invalid UTF-8. Reopen the directory to index edits.
+paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
+It rescans the original directory and keeps named bindings. If the rebuild
+fails, the shell reports the error and keeps the previous index available.
 
 ## Look up definitions and callers
 
@@ -51,6 +53,27 @@ Calls store their callee expression as written, such as `display` or
 `console.log`. Exact name searches may return several definitions or call
 sites. To inspect an argument-to-parameter link, use `argument_links` or
 trace with `DEPTH`.
+
+## Look up a source location
+
+`LOCATE value LINE n` lists indexed functions whose source ranges contain
+line `n`, including nested definitions. It reports one row per argument
+for calls that start on that line. Calls without arguments have null
+argument columns. Containing functions without calls on the line have
+null call and argument columns.
+
+Use a single-quoted exact path relative to the index root, or a named text
+binding such as `:path`. Lines are positive decimal integers starting at 1.
+For example, start `build/sourcequery examples/greetings` and enter the
+following statement.
+
+```sql
+LOCATE 'py/greetings.py' LINE 7;
+```
+
+The result includes the path, function name, start line and byte column,
+end line, callee, the call's start line and byte column, and the argument
+position and text.
 
 ## Follow a named parameter into call arguments
 
@@ -149,10 +172,13 @@ their availability depends on the condition.
 JavaScript and TypeScript follow supported static imports with relative
 paths and named, default or namespace bindings. C and C++ use eligible
 free-function definitions and account for file-local names and ambiguity.
-Rust supports selected module paths and `use` bindings. Go resolves
-same-package functions and supported directory-relative package imports.
-Dynamic calls, arbitrary package resolution, overload selection and type
-inference are outside this model.
+Rust supports selected module paths and `use` bindings. For cross-file
+module hops, it looks for the nearest enclosing directory containing
+`main.rs` or `lib.rs` and skips hops whose crate ownership is ambiguous,
+such as modules beside both roots. Cargo target metadata is outside this
+model. Go resolves same-package functions and supported directory-relative
+package imports. Dynamic calls, arbitrary package resolution, overload
+selection and type inference are outside this model.
 
 ## Schema
 
