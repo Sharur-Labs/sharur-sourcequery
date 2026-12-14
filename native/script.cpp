@@ -36,13 +36,15 @@ public:
   ~Cursor() { ts_tree_cursor_delete(&cursor_); }
   Cursor(const Cursor &) = delete;
   Cursor &operator=(const Cursor &) = delete;
+  Cursor(Cursor &&) = delete;
+  Cursor &operator=(Cursor &&) = delete;
 
   bool first_child() { return ts_tree_cursor_goto_first_child(&cursor_); }
   bool next_sibling() { return ts_tree_cursor_goto_next_sibling(&cursor_); }
-  TSNode node() const { return ts_tree_cursor_current_node(&cursor_); }
-  std::string_view field_name() const {
+  [[nodiscard]] TSNode node() const { return ts_tree_cursor_current_node(&cursor_); }
+  [[nodiscard]] std::string_view field_name() const {
     const auto *name = ts_tree_cursor_current_field_name(&cursor_);
-    return name ? std::string_view(name) : std::string_view{};
+    return name != nullptr ? std::string_view(name) : std::string_view{};
   }
 
 private:
@@ -55,12 +57,10 @@ std::vector<TSNode> named_children(TSNode node) {
     return children;
   }
   Cursor cursor(node);
-  if (cursor.first_child()) {
-    do {
-      if (ts_node_is_named(cursor.node())) {
-        children.push_back(cursor.node());
-      }
-    } while (cursor.next_sibling());
+  for (bool valid = cursor.first_child(); valid; valid = cursor.next_sibling()) {
+    if (ts_node_is_named(cursor.node())) {
+      children.push_back(cursor.node());
+    }
   }
   return children;
 }
@@ -87,12 +87,10 @@ TSNode unparenthesize(TSNode node) {
 
 bool token(TSNode node, std::string_view value) {
   Cursor cursor(node);
-  if (cursor.first_child()) {
-    do {
-      if (!ts_node_is_named(cursor.node()) && type(cursor.node()) == value) {
-        return true;
-      }
-    } while (cursor.next_sibling());
+  for (bool valid = cursor.first_child(); valid; valid = cursor.next_sibling()) {
+    if (!ts_node_is_named(cursor.node()) && type(cursor.node()) == value) {
+      return true;
+    }
   }
   return false;
 }
@@ -107,28 +105,28 @@ class ScriptSyntax {
 public:
   ScriptSyntax(std::string_view source, bool python) : source_(source), python_(python) {}
 
-  std::string text(TSNode node) const {
+  [[nodiscard]] std::string text(TSNode node) const {
     const auto begin = ts_node_start_byte(node);
     return std::string(source_.substr(begin, ts_node_end_byte(node) - begin));
   }
 
-  bool function_node(TSNode node) const {
+  [[nodiscard]] bool function_node(TSNode node) const {
     return python_ ? is(node, {"function_definition", "lambda"})
                    : is(node, {"arrow_function", "function_declaration", "function_expression",
                                "generator_function", "generator_function_declaration",
                                "method_definition"});
   }
 
-  bool nested_scope(TSNode node) const {
+  [[nodiscard]] bool nested_scope(TSNode node) const {
     return function_node(node) || is(node, {"class", "class_definition", "class_declaration",
                                             "abstract_class_declaration"});
   }
 
-  bool is_call(TSNode node) const {
+  [[nodiscard]] bool is_call(TSNode node) const {
     return python_ ? type(node) == "call" : is(node, {"call_expression", "new_expression"});
   }
 
-  std::optional<std::pair<std::string, TSNode>> definition(TSNode node) const {
+  [[nodiscard]] std::optional<std::pair<std::string, TSNode>> definition(TSNode node) const {
     if (is(node, {"lambda", "arrow_function", "function_expression", "generator_function"})) {
       auto wrapper = node;
       auto parent = ts_node_parent(wrapper);
@@ -147,7 +145,7 @@ public:
     return std::nullopt;
   }
 
-  std::string property_name(TSNode node) const {
+  [[nodiscard]] std::string property_name(TSNode node) const {
     if (type(node) == "computed_property_name") {
       const auto child = first_child(node);
       if (is(child, {"string", "number"})) {
@@ -158,7 +156,7 @@ public:
     return type(node) == "string" && value.size() >= 2 ? value.substr(1, value.size() - 2) : value;
   }
 
-  TSNode parameter_binding(TSNode node) const {
+  static TSNode parameter_binding(TSNode node) {
     while (present(node) && !is(node, {"identifier", "this"})) {
       if (is(node, {"typed_default_parameter", "default_parameter"})) {
         node = field(node, "name");
@@ -176,7 +174,7 @@ public:
     return node;
   }
 
-  std::vector<std::string> bindings(TSNode target) const {
+  [[nodiscard]] std::vector<std::string> bindings(TSNode target) const {
     std::vector<std::string> names;
     std::vector<TSNode> pending{target};
     while (!pending.empty()) {
@@ -198,7 +196,7 @@ public:
     return names;
   }
 
-  std::vector<std::string> comprehension_bindings(TSNode node) const {
+  [[nodiscard]] std::vector<std::string> comprehension_bindings(TSNode node) const {
     std::vector<std::string> names;
     auto parent = ts_node_parent(node);
     while (present(parent) && !nested_scope(parent)) {
@@ -221,7 +219,7 @@ public:
     return names;
   }
 
-  std::vector<std::string> identifiers(TSNode expression, TSNode owner) const {
+  [[nodiscard]] std::vector<std::string> identifiers(TSNode expression, TSNode owner) const {
     std::vector<std::string> names;
     std::vector<TSNode> pending{expression};
     while (!pending.empty()) {
@@ -266,7 +264,7 @@ public:
     return names;
   }
 
-  bool python() const { return python_; }
+  [[nodiscard]] bool python() const { return python_; }
 
 private:
   static bool comprehension(TSNode node) {
@@ -274,8 +272,8 @@ private:
                      "generator_expression"});
   }
 
-  std::optional<std::pair<std::string, TSNode>> function_binding(TSNode parent,
-                                                                 TSNode expression) const {
+  [[nodiscard]] std::optional<std::pair<std::string, TSNode>>
+  function_binding(TSNode parent, TSNode expression) const {
     std::string_view name_field = "name";
     std::string_view value_field = "value";
     if (is(parent, {"assignment", "assignment_expression"})) {
@@ -359,7 +357,7 @@ void parameters(Function &function, std::unordered_set<std::string> &locals, TSN
     if (type(child) == "comment") {
       continue;
     }
-    const auto name = syntax.parameter_binding(child);
+    const auto name = ScriptSyntax::parameter_binding(child);
     if (type(name) == "this") {
       continue;
     }
@@ -422,7 +420,9 @@ std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax) {
                       line(child),
                       column(child),
                       ts_node_start_byte(child),
-                      syntax.identifiers(child, node)};
+                      syntax.identifiers(child, node),
+                      "positional",
+                      {}};
     if (type(child) == "keyword_argument") {
       argument.kind = "keyword";
       const auto name = field(child, "name");
@@ -506,8 +506,7 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   }
 }
 
-void iteration_and_handler_bindings(std::vector<Assignment> &records, TSNode node,
-                                    const ScriptSyntax &syntax) {
+void implicit_bindings(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax) {
   TSNode target{};
   TSNode start{};
   std::size_t scope_end = 0;
@@ -523,9 +522,14 @@ void iteration_and_handler_bindings(std::vector<Assignment> &records, TSNode nod
     target = field(node, "parameter");
     start = target;
     scope_end = ts_node_end_byte(node);
-  } else if (type(node) == "except_clause") {
+  } else if (is(node, {"except_clause", "with_item"})) {
     start = field(node, "value");
-    target = field(start, "alias");
+    if (type(start) == "as_pattern") {
+      target = field(start, "alias");
+    }
+  } else if (is(node, {"function_definition", "class_definition"})) {
+    start = node;
+    target = field(node, "name");
   }
   if (present(target) && present(start)) {
     for (auto name : syntax.bindings(target)) {
@@ -557,38 +561,35 @@ std::string python_module(TSNode node, const ScriptSyntax &syntax) {
   return module;
 }
 
-std::vector<Import> imports(TSNode node, const ScriptSyntax &syntax) {
+std::vector<Import> python_imports(TSNode node, const ScriptSyntax &syntax) {
   std::vector<Import> result;
-  if (!is(node, {"import_statement", "import_from_statement"}) || ts_node_has_error(node)) {
-    return result;
-  }
-  if (syntax.python()) {
-    const auto module = field(node, "module_name");
-    Cursor cursor(node);
-    if (cursor.first_child()) {
-      do {
-        if (cursor.field_name() != "name") {
-          continue;
-        }
-        const auto child = cursor.node();
-        const bool aliased = type(child) == "aliased_import";
-        const auto name = aliased ? field(child, "name") : child;
-        const auto alias = field(child, "alias");
-        if (!present(name)) {
-          continue;
-        }
-        const auto imported = python_module(name, syntax);
-        const auto head = imported.substr(0, imported.find('.'));
-        const auto local = present(alias) ? syntax.text(alias) : head;
-        if (present(module)) {
-          result.push_back({local, python_module(module, syntax), imported});
-        } else if (!aliased || local != head || imported == head) {
-          result.push_back({local, imported, {}});
-        }
-      } while (cursor.next_sibling());
+  const auto module = field(node, "module_name");
+  Cursor cursor(node);
+  for (bool valid = cursor.first_child(); valid; valid = cursor.next_sibling()) {
+    if (cursor.field_name() != "name") {
+      continue;
     }
-    return result;
+    const auto child = cursor.node();
+    const bool aliased = type(child) == "aliased_import";
+    const auto name = aliased ? field(child, "name") : child;
+    const auto alias = field(child, "alias");
+    if (!present(name)) {
+      continue;
+    }
+    const auto imported = python_module(name, syntax);
+    const auto head = imported.substr(0, imported.find('.'));
+    const auto local = present(alias) ? syntax.text(alias) : head;
+    if (present(module)) {
+      result.push_back({local, python_module(module, syntax), imported});
+    } else if (!aliased || local != head || imported == head) {
+      result.push_back({local, imported, {}});
+    }
   }
+  return result;
+}
+
+std::vector<Import> javascript_imports(TSNode node, const ScriptSyntax &syntax) {
+  std::vector<Import> result;
   const auto source = static_specifier(node, syntax);
   if (source.empty() || token(node, "type")) {
     return result;
@@ -618,6 +619,13 @@ std::vector<Import> imports(TSNode node, const ScriptSyntax &syntax) {
     }
   }
   return result;
+}
+
+std::vector<Import> imports(TSNode node, const ScriptSyntax &syntax) {
+  if (!is(node, {"import_statement", "import_from_statement"}) || ts_node_has_error(node)) {
+    return {};
+  }
+  return syntax.python() ? python_imports(node, syntax) : javascript_imports(node, syntax);
 }
 
 TSNode module_statement(TSNode node, TSNode root) {
@@ -673,6 +681,11 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     pending.pop_back();
     const auto locals = binding_names(node, syntax);
     local_names.insert(locals.begin(), locals.end());
+    const auto earlier = function.assignments.size();
+    implicit_bindings(function.assignments, node, syntax);
+    for (auto index = earlier; index < function.assignments.size(); ++index) {
+      local_names.insert(function.assignments[index].name);
+    }
     if (syntax.nested_scope(node)) {
       continue;
     }
@@ -687,12 +700,7 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
         function.calls.push_back(std::move(*call));
       }
     } else {
-      const auto earlier = function.assignments.size();
       assignments(function.assignments, node, syntax);
-      iteration_and_handler_bindings(function.assignments, node, syntax);
-      for (auto index = earlier; index < function.assignments.size(); ++index) {
-        local_names.insert(function.assignments[index].name);
-      }
     }
     append_children(pending, node);
   }
@@ -823,10 +831,17 @@ void extract_script(SourceFile &file, TSNode root, std::string_view source) {
     }
     const auto &[name, start] = *definition;
     const auto statement = module_statement(start, root);
-    Function function{
-        name, line(start), column(start), static_cast<int>(ts_node_end_point(node).row) + 1, {},
-        {},   {}};
-    function.eligible = module_binding(start, statement);
+    Function function{name,
+                      line(start),
+                      column(start),
+                      static_cast<int>(ts_node_end_point(node).row) + 1,
+                      {},
+                      {},
+                      {},
+                      module_binding(start, statement),
+                      false,
+                      {},
+                      {}};
     if (function.eligible) {
       known_bindings.insert(ts_node_start_byte(start));
       if (type(statement) == "export_statement" && !ts_node_has_error(statement)) {

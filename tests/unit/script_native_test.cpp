@@ -52,11 +52,65 @@ def outer(label):
   EXPECT_TRUE(outer.calls[0].arguments[0].identifiers.empty());
   EXPECT_EQ(outer.calls[1].arguments[0].identifiers, (sq::Names{"label"}));
   EXPECT_EQ(outer.calls[2].arguments[0].identifiers, (sq::Names{"label"}));
-  ASSERT_EQ(outer.assignments.size(), 1U);
-  EXPECT_EQ(outer.assignments[0].name, "label");
-  EXPECT_EQ(outer.assignments[0].scope_end, 0U);
+  ASSERT_EQ(outer.assignments.size(), 2U);
+  EXPECT_EQ(outer.assignments[0].name, "nested");
+  EXPECT_EQ(outer.assignments[1].name, "label");
+  EXPECT_EQ(outer.assignments[1].scope_end, 0U);
   ASSERT_EQ(nested.calls.size(), 1U);
   EXPECT_FALSE(nested.calls[0].supported);
+}
+
+TEST(ScriptNative, PythonWithBindsTargetsAfterEachContextExpression) {
+  const std::string source = R"(
+async def show(label):
+    async with reader(label) as label, reader(label) as other:
+        draw(label, other)
+    draw(label)
+)";
+  const auto file = sq::parse_file("labels.py", source, "python");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 1U);
+  const auto &function = file.functions.front();
+  ASSERT_EQ(function.assignments.size(), 2U);
+  const auto &label = function.assignments[0];
+  const auto &other = function.assignments[1];
+  EXPECT_EQ(label.name, "label");
+  EXPECT_EQ(other.name, "other");
+  EXPECT_TRUE(label.identifiers.empty());
+  EXPECT_TRUE(other.identifiers.empty());
+  EXPECT_EQ(label.scope_end, 0U);
+  EXPECT_EQ(other.scope_end, 0U);
+  ASSERT_EQ(function.calls.size(), 4U);
+  EXPECT_EQ(function.calls[0].arguments[0].identifiers, (sq::Names{"label"}));
+  EXPECT_LT(function.calls[0].arguments[0].offset, label.offset);
+  EXPECT_LT(label.offset, function.calls[1].arguments[0].offset);
+  EXPECT_LT(function.calls[1].arguments[0].offset, other.offset);
+  EXPECT_LT(other.offset, function.calls[2].arguments[0].offset);
+}
+
+TEST(ScriptNative, PythonNestedDefinitionRebindsItsNameAfterDeclaration) {
+  const auto file = sq::parse_file("labels.py", R"(
+def show(label):
+    draw(label)
+    def label(item):
+        paint(item)
+    draw(label)
+)",
+                                   "python");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 2U);
+  const auto &outer = file.functions[0];
+  const auto &inner = file.functions[1];
+  ASSERT_EQ(outer.assignments.size(), 1U);
+  const auto &binding = outer.assignments.front();
+  EXPECT_EQ(binding.name, "label");
+  EXPECT_TRUE(binding.identifiers.empty());
+  EXPECT_EQ(binding.scope_end, 0U);
+  ASSERT_EQ(outer.calls.size(), 2U);
+  EXPECT_LT(outer.calls[0].arguments[0].offset, binding.offset);
+  EXPECT_LT(binding.offset, outer.calls[1].arguments[0].offset);
+  ASSERT_EQ(inner.calls.size(), 1U);
+  EXPECT_EQ(inner.calls[0].callee, "paint");
 }
 
 TEST(ScriptNative, PythonImportsAndShadowedCallTargets) {
