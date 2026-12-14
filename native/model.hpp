@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace sq {
+// Source lines, UTF-8 byte columns and positions are one-based.
+// Offsets are zero-based byte indices, and end offsets are exclusive.
+using Names = std::vector<std::string>;
+
+struct Parameter {
+  std::string name;
+  int position = 0, line = 0, column = 0;
+  std::string kind = "positional"; // positional_only, keyword_only, variadic_positional, variadic_keyword
+};
+struct Argument {
+  std::string text;
+  int position = 0, line = 0, column = 0;
+  std::size_t offset = 0;
+  Names identifiers;
+  std::string kind = "positional"; // keyword, variadic_positional, variadic_keyword
+  std::string keyword{};
+};
+struct Call {
+  std::string callee;
+  int line = 0, column = 0;
+  std::vector<Argument> arguments;
+  bool supported = true; // false for dynamic calls or locally shadowed callees
+};
+struct Assignment {
+  std::string name;
+  Names identifiers;
+  std::size_t offset = 0, scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
+};
+struct Function {
+  std::string name;
+  int line = 0, column = 0, end_line = 0;
+  std::vector<Parameter> parameters;
+  std::vector<Call> calls;
+  std::vector<Assignment> assignments;
+  bool eligible = true; // false for methods and nested definitions
+  bool file_local = false; // e.g. static in C
+  std::string scope{}; // :: separated C++ or Rust scope
+  Names exports{}; // JS/TS exported names including default
+};
+struct Import {
+  std::string local, module, member; // member empty denotes module binding
+};
+struct SourceFile {
+  std::string path, language;
+  std::vector<Function> functions;
+  bool has_errors = false;
+  std::vector<Import> imports{};
+  std::string package{}; // Go package name
+};
+} // namespace sq
