@@ -17,6 +17,57 @@ paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
+## Run a query pack
+
+Use `--pack FILE` to run a UTF-8 script and label each result with its
+query number, script path and starting line. The pack accepts multiline
+statements, SQL comments and quotes. Separate queries with semicolons.
+The final statement can end at EOF. Dot commands such as `.reload`,
+`.format` and `.param` belong to the interactive shell.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql --jobs 2
+```
+
+Repeat `-q` or mix it with `--pack` to add queries in command-line order.
+Use `--param` to supply named bindings for the whole batch. All indexed
+queries use the same index generation, and `--jobs 1` through `--jobs 8`
+controls concurrency. Results and diagnostics are printed in input order
+regardless of scheduling. A single `-q` keeps its usual unlabeled output.
+
+Each result reports `ok`, `error`, or `truncated` and successful results
+include a row count. A failed query emits its labeled diagnostic and the
+remaining queries still run. The process exits with status 1 when a query
+fails, or when a pack cannot be read or parsed. Successful queries can
+return zero rows. The included pack reports index coverage and partial
+files alongside definition and call lookups so that those empty results
+can be interpreted in context. A pack file can contain up to 1 MiB of
+SQL, and a batch can contain up to 256 statements.
+
+Use `--strict` to also fail a batch when parsing reported errors, discovery
+warned about skipped sources, or the engine truncated a result.
+Requested query limits still apply. The batch prints its available results
+even when strict checks fail.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql \
+  --jobs 2 --strict --status-json
+```
+
+`--status-json` writes JSON Lines to stdout. The first record has
+`type: "coverage"` and reports indexed files, files with parse errors,
+discovery warnings and whether coverage is complete. Each following record
+has `type: "query"`, a stable `id`, a 1-based `index`, `source` and
+`line` when read from a pack, a `status`, and a row count. Query errors
+include error text and a null row count. The output contains statuses and
+counts. Human tables remain the default without `--status-json`, and
+diagnostics go to stderr in both modes.
+
+Place a `-- id: name` comment before a statement to give it a stable ID
+even if the script is reordered. IDs must be unique in a batch and use
+up to 64 letters, digits, dots, underscores or hyphens. Queries without
+explicit IDs get `query-1`, `query-2` and so on in input order.
+
 ## Look up definitions and call sites
 
 The shell accepts read-only SQLite `SELECT` and `WITH` statements. Use
@@ -81,6 +132,9 @@ ORDER BY files.path, functions.line;
 ```
 
 ## Follow a named parameter into call arguments
+
+For a specific variable, argument or return location, use the [lifecycle query](lifecycle.md).
+
 
 ```text
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
