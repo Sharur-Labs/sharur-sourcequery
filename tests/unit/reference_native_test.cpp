@@ -22,18 +22,25 @@ TEST(ApiReference, ReturnsSpecificMigrationAndValidationGuidance) {
   EXPECT_FALSE(strcpy.truncated);
   EXPECT_FALSE(strcpy.cross_trace);
   EXPECT_TRUE(contains(strcpy, "Risk", "destination capacity"));
-  EXPECT_TRUE(contains(strcpy, "Migration", "snprintf(dst, cap, \"%s\", src)"));
+  EXPECT_TRUE(contains(strcpy, "Migration", "int n = snprintf(dst, cap, \"%s\", src)"));
+  EXPECT_TRUE(contains(strcpy, "Migration", "actual dst capacity"));
+  EXPECT_TRUE(contains(strcpy, "Migration", "non-overlapping NUL-terminated src"));
   EXPECT_TRUE(contains(strcpy, "Migration", "n >= 0 && (size_t)n < cap"));
   EXPECT_TRUE(contains(strcpy, "Validate", "exact fit"));
-  EXPECT_TRUE(contains(strcpy, "Docs", "https://en.cppreference.com/"));
+  EXPECT_TRUE(contains(strcpy, "Docs", "https://en.cppreference.com/w/c/string/byte/strcpy"));
+  EXPECT_TRUE(contains(strcpy, "Docs", "https://en.cppreference.com/w/c/io/fprintf"));
 
   const auto strcat = sq::api_reference("strcat");
   EXPECT_TRUE(contains(strcat, "Migration", "Find dst's NUL within cap"));
   EXPECT_TRUE(contains(strcat, "Migration", "src_len < cap - used"));
 
-  const auto snprintf = sq::api_reference("snprintf");
-  EXPECT_TRUE(contains(snprintf, "Risk", "truncate"));
-  EXPECT_TRUE(contains(snprintf, "Migration", "n >= 0 && (size_t)n < cap"));
+  for (const auto name : {"sprintf", "snprintf"}) {
+    const auto formatting = sq::api_reference(name);
+    EXPECT_TRUE(contains(formatting, "Migration", "actual dst capacity"));
+    EXPECT_TRUE(contains(formatting, "Migration", "n to snprintf's return value"));
+    EXPECT_TRUE(contains(formatting, "Migration", "n >= 0 && (size_t)n < cap"));
+  }
+  EXPECT_TRUE(contains(sq::api_reference("snprintf"), "Risk", "truncate"));
 
   const auto gets = sq::api_reference("gets");
   EXPECT_TRUE(contains(gets, "Migration", "fgets"));
