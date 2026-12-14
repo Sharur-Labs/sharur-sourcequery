@@ -30,8 +30,8 @@ Query a local source directory. PATH defaults to the current directory.
   --help                Show this help
   --version             Show the program version
 
-When first, -h and -p select the legacy CLI. Use --help and --param
-to start with a query-shell option.
+A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
+Use --help for the shell and --param NAME=VALUE for named bindings.
 )";
 constexpr auto shell_help = R"(End each SELECT, WITH, or TRACE PARAMETER statement with a semicolon.
 

@@ -1,6 +1,6 @@
-# C++ prototype
+# Legacy C++ options
 
-The C++ CLI walks source directories and formats **SCF records** describing
+The legacy CLI walks source directories and formats **SCF records** describing
 a function, its location and the symbols it uses. It builds and parses both
 modes. Generating SCF records from source code and running a server are planned.
 
@@ -40,12 +40,14 @@ These commands print the selected configuration. SCF mode also walks the
 directory. Neither mode currently writes records or opens a network socket.
 
 ```sh
-build/sourcequery                                # server mode on 127.0.0.1:8000
+build/sourcequery --host 127.0.0.1               # print default server settings
 build/sourcequery --host 0.0.0.0 --port 9000     # server mode on a chosen address
 build/sourcequery -d src/ -o project.scf -r 3    # SCF mode
 ```
 
-Giving `-d` or `-o` selects SCF mode. Otherwise the CLI selects server mode.
+Put a legacy flag first to select this parser. Giving `-d` or `-o` selects
+SCF mode. Use `--host` or `--port` for server settings. Without arguments
+the binary opens the [query shell](querying.md) in the current directory.
 
 ### Server mode
 
@@ -54,7 +56,9 @@ Giving `-d` or `-o` selects SCF mode. Otherwise the CLI selects server mode.
 | `-h`, `--host <host>` | `127.0.0.1` | Address to listen on |
 | `-p`, `--port <port>` | `8000` | Port to listen on |
 
-`-h` means `--host`, not help.
+A leading `-h ADDRESS` sets the host. Use `--help` or a standalone `-h` for
+the query CLI. A leading `-p NUMBER` sets the port, while `-p NAME=VALUE`
+binds a named query parameter.
 
 ### SCF mode
 
@@ -122,7 +126,8 @@ requests into `main` or `develop`. Lint runs on every push to any branch.
 
 ```
 .
-├── main.cpp            entry point; selects server or SCF mode
+├── main.cpp            dispatches to the query shell or legacy parser
+├── native/             parsers, value tracing, SQL engine and shell
 ├── args.hpp/.cpp       command-line parsing (ServerMode, ScfMode)
 ├── scf.hpp/.cpp        the Scf record and functions to create and format it
 ├── utils.hpp/.cpp      directory walking and writing .scf files
@@ -135,7 +140,7 @@ requests into `main` or `develop`. Lint runs on every push to any branch.
 └── .github/workflows/  CI: build, unit, smoke, lint
 ```
 
-## C++ project status
+## Legacy mode status
 
 - **Argument parsing:** implemented for both modes.
 - **Server mode:** prints the address it would listen on; no server yet.

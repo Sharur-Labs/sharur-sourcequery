@@ -33,11 +33,11 @@ std::string shell_quote(const std::string &arg) {
   return quoted + "'";
 }
 
-RunResult run(std::initializer_list<std::string> args) {
+RunResult run(std::initializer_list<std::string> args, const std::string &input = "") {
   std::string command = shell_quote(SOURCEQUERY_BIN);
   for (const auto &arg : args)
     command += " " + shell_quote(arg);
-  command += " 2>&1";
+  command = "printf %s " + shell_quote(input) + " | " + command + " 2>&1";
 
   RunResult result{-1, ""};
   FILE *pipe = popen(command.c_str(), "r");
@@ -78,10 +78,21 @@ protected:
   fs::path out_;
 };
 
-TEST_F(SmokeTest, NoArgumentsStartsTheServerOnTheDefaults) {
-  const RunResult r = run({});
+TEST_F(SmokeTest, NoArgumentsReadsQueriesFromStdin) {
+  const RunResult r = run({}, "SELECT 'query-ready' AS state;\n.quit\n");
   EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_EQ(r.output, "Starting server at host: 127.0.0.1 at port: 8000\n");
+  EXPECT_NE(r.output.find("query-ready"), std::string::npos) << r.output;
+}
+
+TEST_F(SmokeTest, FollowsAParameterThroughTwoFiles) {
+  std::ofstream(src_ / "send.cpp") << "void send(int x) { int label = x; render(label); }\n";
+  std::ofstream(src_ / "sub" / "render.cpp") << "void render(int text) { display(text); }\n";
+  const RunResult r = run({"-p", "name=x", src_.string(), "-q",
+      "TRACE PARAMETER :name IN 'send' FILE 'send.cpp' TO 'display' DEPTH 2;"});
+  ASSERT_EQ(r.exit_status, 0) << r.output;
+  EXPECT_NE(r.output.find("sub/render.cpp"), std::string::npos) << r.output;
+  EXPECT_NE(r.output.find("display"), std::string::npos) << r.output;
+  EXPECT_NE(r.output.find("send.cpp"), std::string::npos) << r.output;
 }
 
 TEST_F(SmokeTest, HostAndPortAreHonoured) {
@@ -106,8 +117,8 @@ TEST_F(SmokeTest, ScfModeRunsWithOnlyAnInputDir) {
 
 TEST_F(SmokeTest, UnknownArgumentIsRejected) {
   const RunResult r = run({"--bogus"});
-  EXPECT_EQ(r.exit_status, 1) << r.output;
-  EXPECT_EQ(r.output, "Error: Unknown argument:--bogus\n");
+  EXPECT_EQ(r.exit_status, 2) << r.output;
+  EXPECT_NE(r.output.find("--bogus"), std::string::npos) << r.output;
 }
 
 TEST_F(SmokeTest, FlagWithoutAValueIsRejected) {

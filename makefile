@@ -43,7 +43,8 @@ tests: unit smoke
 unit: $(UNIT_TESTS)
 smoke: $(SMOKE_TEST)
 
-$(BIN): $(SRC_OBJS)
+$(BIN): LDLIBS += $(SQLITE_LIBS)
+$(BIN): $(SRC_OBJS) $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(BUILD)/tests/unit/args_test: $(OBJ)/tests/unit/args_test.o $(OBJ)/args.o $(GTEST_OBJS)
