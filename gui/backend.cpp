@@ -3,6 +3,7 @@
 #include "cli.hpp"
 #include "sql.hpp"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <algorithm>
@@ -59,11 +60,19 @@ public:
       throw QueryError("Select an existing project directory.");
     }
     std::ostringstream warnings;
-    const auto sources = discover(QFile::encodeName(workspace.root).toStdString(), warnings);
+    std::vector<QByteArray> digests;
+    const auto sources = discover(
+        QFile::encodeName(workspace.root).toStdString(), warnings, [&](std::string_view bytes) {
+          const QByteArrayView view(bytes.data(), static_cast<qsizetype>(bytes.size()));
+          digests.push_back(QCryptographicHash::hash(view, QCryptographicHash::Sha256));
+        });
     workspace.files.reserve(sources.size());
     int partial = 0;
     for (const auto &source : sources) {
-      File file{QString::fromStdString(source.path), QString::fromStdString(source.language), {}};
+      File file{QString::fromStdString(source.path),
+                QString::fromStdString(source.language),
+                {},
+                std::move(digests.at(workspace.files.size()))};
       if (source.has_errors) {
         ++partial;
       }
