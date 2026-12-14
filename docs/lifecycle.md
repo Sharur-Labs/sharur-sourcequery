@@ -72,3 +72,11 @@ selected destination, the output puts one complete path to it first, then
 fills remaining space in discovery order. Event IDs stay unchanged. The
 first column can therefore skip numbers. If even a single complete path
 exceeds the byte budget, the query reports an error.
+
+A walk entering a function through an argument returns to that same call.
+When a walk starts inside a function there is no prior caller context.
+The engine follows the returned value to each statically resolved calling
+site, including calls that pass no arguments. Unresolved and ambiguous
+sites have no confirmed target. Loop bodies are modeled for one pass,
+with a possible skipped entry for conditioned loops. The model does not
+compute values carried across repeated iterations.

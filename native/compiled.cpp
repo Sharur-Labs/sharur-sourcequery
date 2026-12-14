@@ -803,9 +803,11 @@ private:
         value = values.front();
       }
     }
+    const auto expression = prefer(value, node);
     return {
         line(node),         column(node),       ts_node_is_null(value) ? end(node) : start(value),
-        identifiers(value), result_call(value), lifecycle_syntax::branches(prefer(value, node))};
+        identifiers(value), result_call(value), lifecycle_syntax::branches(expression),
+        end(expression)};
   }
 
   void explicit_return(TSNode child, TSNode definition, Function &function) const {
