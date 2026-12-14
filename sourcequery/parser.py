@@ -19,6 +19,21 @@ LANGUAGES: dict[str, str] = {
     ".mts": "typescript",
     ".cts": "typescript",
     ".tsx": "tsx",
+    ".c": "c",
+    ".h": "cpp",
+    ".cc": "cpp",
+    ".cp": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".c++": "cpp",
+    ".hh": "cpp",
+    ".hpp": "cpp",
+    ".hxx": "cpp",
+    ".h++": "cpp",
+    ".ipp": "cpp",
+    ".tpp": "cpp",
+    ".rs": "rust",
+    ".go": "go",
 }
 
 _GRAMMARS = {
@@ -26,6 +41,10 @@ _GRAMMARS = {
     "javascript": ("tree_sitter_javascript", "language"),
     "typescript": ("tree_sitter_typescript", "language_typescript"),
     "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "c": ("tree_sitter_c", "language"),
+    "cpp": ("tree_sitter_cpp", "language"),
+    "rust": ("tree_sitter_rust", "language"),
+    "go": ("tree_sitter_go", "language"),
 }
 
 
@@ -39,7 +58,10 @@ def parse_file(path: str, source: bytes, language: str) -> SourceFile:
     """Parse a source file, retaining definitions from recoverable syntax errors."""
     if language not in _GRAMMARS:
         raise ValueError(f"Unsupported language: {language}")
-    from .script import extract
+    if language in {"python", "javascript", "typescript", "tsx"}:
+        from .script import extract
+    else:
+        from .native import extract
 
     root = Parser(_grammar(language)).parse(source).root_node
     return SourceFile(path, language, extract(root, source, language), root.has_error)
