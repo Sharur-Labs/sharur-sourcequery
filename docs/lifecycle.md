@@ -39,6 +39,47 @@ Each event, including an assignment or a return, costs a step. A `TRACE`
 depth counts calls, so the two commands can take different depths to
 reach the same location.
 
+## Pick an anchor from a source line
+
+The experimental `EVENTS value LINE n` query lists the lifecycle anchors
+that start on a line. Supply the exact path relative to the index root,
+using a single-quoted string or named text binding. Lines start at one.
+The result includes the owning function, event kind, symbol, byte column,
+and position for parameters and arguments.
+
+```sh
+build/sourcequery examples/events -q "EVENTS 'badges.js' LINE 2"
+```
+
+Line 2 has two assignment targets. The accented character in `café`
+means `card` starts at UTF-8 byte column 30. Copy the command from
+`lifecycle_from` and run it against the same index.
+
+```sql
+LIFECYCLE FROM 'badges.js' LINE 2 COLUMN 30;
+```
+
+`EVENTS` reports active parameters, assignments, call results, call arguments
+and returns from the same graph used by `LIFECYCLE`. It skips events that
+are inactive in the model, such as statements after an unconditional return.
+A ready command includes `SYMBOL` when a symbol selects exactly one of
+several events at the same byte position. An ambiguous event has an
+`ambiguous` status and a null command. Lines with no modeled anchor
+events return zero rows.
+
+If the terminal would escape a required path or symbol, the command is
+null and the status is `unavailable`. Use a named binding for the exact
+text. For example, a tab in a path can be represented in a JSON-quoted
+shell binding.
+
+```text
+.param path="tab\tpath.js"
+LIFECYCLE FROM :path LINE 1 COLUMN 16;
+```
+
+Use the same technique with `SYMBOL :symbol` if a required symbol contains
+newlines. The JSON escape `\n` supplies a newline to the binding.
+
 ## Reading the results
 
 - `id` identifies an event within this result. Follow `parent` to find the
@@ -61,10 +102,11 @@ search is not proof of absence. Check `OVERVIEW` and the index warnings.
 The shell limits displayed results to 1,000 rows and 8 MiB. Deep recursion,
 large branching paths and work limits can also stop a walk earlier.
 
-The session keeps parsed facts until the first lifecycle walk. It builds the
-graph once for the indexed snapshot and shares it with concurrent readers.
-This first walk can use additional time and memory. Reload the project to
-include edits made since the snapshot was built.
+The session keeps parsed facts until the first `EVENTS` or `LIFECYCLE`
+query. It builds the graph once for the indexed snapshot and shares it
+with concurrent readers. The first query can use additional time and
+memory. Reload the project to include edits made since the snapshot
+was built.
 
 The first row always records the source with a null parent, even when a
 cycle leads back to that event. For a capped result that reaches the

@@ -24,7 +24,6 @@ TraceQuery compile_origin_trace(std::int64_t parameter_id, int depth) {
 namespace {
 constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
-constexpr std::string_view locate_syntax = "LOCATE value LINE n";
 
 enum class Kind : std::uint8_t { end, word, text, binding, integer, punctuation };
 
@@ -162,6 +161,37 @@ std::int64_t read_integer(Token token, std::string_view clause, std::int64_t min
   }
   throw QueryError(std::string(command) + " " + std::string(clause) + " expects an integer from " +
                    std::to_string(minimum) + " through " + std::to_string(maximum) + ".");
+}
+
+struct LineSelection {
+  std::string path;
+  std::int64_t line;
+};
+
+std::optional<LineSelection> compile_line_selection(std::string_view input,
+                                                    const Bindings &parameters,
+                                                    std::string_view command,
+                                                    std::int64_t maximum) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), command)) {
+    return std::nullopt;
+  }
+  auto path = read_text(lexer.next(), parameters, command);
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    throw QueryError(std::string(command) + " requires a nonempty path without null bytes.");
+  }
+  if (!keyword(lexer.next(), "LINE")) {
+    throw QueryError("Expected " + std::string(command) + " value LINE n.");
+  }
+  const auto line = read_integer(lexer.next(), "LINE", 1, maximum, command);
+  auto token = lexer.next();
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(command) + " value LINE n.");
+  }
+  return LineSelection{std::move(path), line};
 }
 
 void add_order_and_limit(std::string &sql, const Bindings &bindings, std::string_view order) {
@@ -372,6 +402,14 @@ std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bi
   return request;
 }
 
+std::optional<EventsQuery> compile_events(std::string_view input, const Bindings &parameters) {
+  if (auto selection =
+          compile_line_selection(input, parameters, "EVENTS", std::numeric_limits<int>::max())) {
+    return EventsQuery{std::move(selection->path), static_cast<int>(selection->line)};
+  }
+  return std::nullopt;
+}
+
 std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters) {
   Lexer lexer(input);
   const auto first = lexer.next();
@@ -481,28 +519,12 @@ std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &
 }
 
 std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters) {
-  Lexer lexer(input);
-  if (!keyword(lexer.next(), "LOCATE")) {
+  auto selection =
+      compile_line_selection(input, parameters, "LOCATE", std::numeric_limits<std::int64_t>::max());
+  if (!selection) {
     return std::nullopt;
   }
-
-  auto path = read_text(lexer.next(), parameters, "LOCATE");
-  if (path.empty() || path.find('\0') != std::string::npos) {
-    throw QueryError("LOCATE requires a nonempty path without null bytes.");
-  }
-  Bindings bindings{{"path", std::move(path)}};
-  if (!keyword(lexer.next(), "LINE")) {
-    throw QueryError("Expected " + std::string(locate_syntax) + ".");
-  }
-  bindings.emplace("line", read_integer(lexer.next(), "LINE", 1,
-                                        std::numeric_limits<std::int64_t>::max(), "LOCATE"));
-  auto token = lexer.next();
-  if (token.kind == Kind::punctuation && token.text == ";") {
-    token = lexer.next();
-  }
-  if (token.kind != Kind::end) {
-    throw QueryError("Expected " + std::string(locate_syntax) + ".");
-  }
+  Bindings bindings{{"path", std::move(selection->path)}, {"line", selection->line}};
 
   return TraceQuery{R"sql(
 SELECT files.path, functions.name AS function_name,

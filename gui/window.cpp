@@ -976,15 +976,14 @@ void Window::openWorkspace(const QString &path) {
         const auto function = functionBox_->currentText();
         const auto parameter = parameterBox_->currentText();
         workspace_ = std::move(workspace);
-        queryWorkspace_->setSnapshot(workspace_.generation, workspace_.coverage, backend_->snapshot());
+        queryWorkspace_->setSnapshot(workspace_, backend_->snapshot());
         auto name = QFileInfo(workspace_.root).fileName();
         if (name.isEmpty()) {
           name = workspace_.root;
         }
         workspaceLabel_->setText(QFontMetrics(workspaceLabel_->font()).elidedText(name, Qt::ElideMiddle, 230));
         workspaceLabel_->setToolTip(QStringLiteral("%1 · index generation %2")
-                                        .arg(QDir::toNativeSeparators(workspace_.root))
-                                        .arg(workspace_.generation));
+                                        .arg(QDir::toNativeSeparators(workspace_.root), QString::number(workspace_.generation)));
         const auto files = workspace_.files.size();
         statusFiles_->setText(files == 1 ? QStringLiteral("1 indexed file")
                                          : QStringLiteral("%1 indexed files").arg(files));
