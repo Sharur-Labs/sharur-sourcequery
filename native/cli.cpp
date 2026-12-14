@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "pack.hpp"
 #include "sql.hpp"
 #include "tree.hpp"
 
@@ -14,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -26,10 +28,15 @@
 namespace sq {
 namespace {
 constexpr auto usage =
-    R"(Usage: sourcequery [PATH] [-q SQL] [--param NAME=VALUE ...] [--format tree|classic]
+    R"(Usage: sourcequery [PATH] [-q SQL ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
+                   [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
-  -q, --query SQL       Execute one statement and exit
+  -q, --query SQL       Add one statement (repeatable)
+  --pack FILE           Add statements from a query script
+  --jobs N              Run up to N queries in parallel (1–8, default: 1)
+  --strict              Fail a batch on incomplete indexing or truncated results
+  --status-json         Write coverage and ordered query statuses as JSON lines
   -p, --param NAME=VALUE
                         Bind a named value (repeatable)
   --format tree|classic
@@ -330,11 +337,29 @@ TraceFormat parse_format(std::string_view value) {
   throw std::invalid_argument("expected TRACE format tree or classic");
 }
 
+std::size_t parse_jobs(std::string_view value) {
+  std::size_t jobs = 0;
+  const auto parsed = std::from_chars(value.data(), value.data() + value.size(), jobs);
+  if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || jobs == 0 ||
+      jobs > max_pack_jobs) {
+    throw std::invalid_argument("jobs must be between 1 and 8");
+  }
+  return jobs;
+}
+
+struct QueryInput {
+  std::string_view value;
+  bool pack_file;
+};
+
 struct Options {
   std::filesystem::path path{"."};
-  std::optional<std::string_view> query;
+  std::vector<QueryInput> queries;
   Bindings bindings;
   TraceFormat format = TraceFormat::tree;
+  std::optional<std::size_t> jobs;
+  bool strict = false;
+  bool status_json = false;
   bool help = false;
   bool version = false;
 };
@@ -360,9 +385,19 @@ Options parse_options(int argc, char **argv) {
         options.version = true;
         return options;
       }
+      if (argument == "--strict" || argument == "--status-json") {
+        if (argument == "--strict") {
+          options.strict = true;
+        } else {
+          options.status_json = true;
+        }
+        continue;
+      }
       const bool query = name == "-q" || name == "--query";
+      const bool pack = name == "--pack";
       const bool format = name == "--format";
-      if (!query && !format && name != "-p" && name != "--param") {
+      const bool jobs = name == "--jobs";
+      if (!query && !pack && !format && !jobs && name != "-p" && name != "--param") {
         throw std::invalid_argument("unknown option: " + std::string(name));
       }
       if (equals == std::string_view::npos && i + 1 == argc) {
@@ -370,10 +405,12 @@ Options parse_options(int argc, char **argv) {
       }
       const std::string_view value = equals == std::string_view::npos ? std::string_view(argv[++i])
                                                                       : argument.substr(equals + 1);
-      if (query) {
-        options.query = value;
+      if (query || pack) {
+        options.queries.push_back({value, pack});
       } else if (format) {
         options.format = parse_format(value);
+      } else if (jobs) {
+        options.jobs = parse_jobs(value);
       } else {
         bind(options.bindings, value);
       }
@@ -385,7 +422,31 @@ Options parse_options(int argc, char **argv) {
       has_path = true;
     }
   }
+  if (options.queries.empty() && (options.jobs || options.strict || options.status_json)) {
+    throw std::invalid_argument("--jobs, --strict and --status-json require -q or --pack");
+  }
   return options;
+}
+
+std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
+  std::vector<PackQuery> queries;
+  for (const auto &input : inputs) {
+    if (input.pack_file) {
+      auto statements = read_query_pack(std::filesystem::path(input.value));
+      if (statements.size() > max_pack_queries - queries.size()) {
+        throw std::invalid_argument("query batch exceeds 256 statements");
+      }
+      for (auto &statement : statements) {
+        queries.push_back(std::move(statement));
+      }
+    } else {
+      if (queries.size() == max_pack_queries) {
+        throw std::invalid_argument("query batch exceeds 256 statements");
+      }
+      queries.push_back({std::string(input.value), {}, 0, {}});
+    }
+  }
+  return queries;
 }
 
 std::string display_cell(const Value &value) {
@@ -503,8 +564,21 @@ void print_hops(std::ostream &output, const Result &result) {
   }
 }
 
+void print_truncation(std::ostream &errors, const Result &result, std::string_view label) {
+  if (result.truncated) {
+    if (!label.empty()) {
+      errors << label << ": ";
+    }
+    if (result.rows.empty()) {
+      errors << "No rows shown because the first row exceeds the result size limit.\n";
+    } else {
+      errors << "Showing the first " << result.rows.size() << " rows.\n";
+    }
+  }
+}
+
 void print_result(std::ostream &output, std::ostream &errors, const Result &result,
-                  TraceFormat format) {
+                  TraceFormat format, std::string_view label = {}) {
   if (result.trace && format == TraceFormat::tree) {
     print_tree(output, result);
   } else if (result.cross_trace) {
@@ -512,13 +586,130 @@ void print_result(std::ostream &output, std::ostream &errors, const Result &resu
   } else {
     print_table(output, result);
   }
-  if (result.truncated) {
-    if (result.rows.empty()) {
-      errors << "No rows shown because the first row exceeds the result size limit.\n";
+  print_truncation(errors, result, label);
+}
+
+std::string json_string(std::string_view text) {
+  constexpr std::string_view hex = "0123456789abcdef";
+  const auto valid_text = detail::valid_utf8(text)
+                              ? std::string(text)
+                              : detail::display_text(text, std::numeric_limits<std::size_t>::max());
+  std::string quoted = "\"";
+  for (const unsigned char byte : valid_text) {
+    if (byte == '"' || byte == '\\') {
+      quoted += '\\';
+      quoted += static_cast<char>(byte);
+    } else if (byte < 0x20) {
+      quoted += "\\u00";
+      quoted += hex[byte >> 4];
+      quoted += hex[byte & 0xf];
     } else {
-      errors << "Showing the first " << result.rows.size() << " rows.\n";
+      quoted += static_cast<char>(byte);
     }
   }
+  return quoted + '"';
+}
+
+void print_status_json(std::ostream &output, std::size_t index, const PackQuery &query,
+                       const PackOutcome &outcome) {
+  output << R"({"type":"query","id":)" << json_string(pack_query_id(query, index)) << R"(,"index":)"
+         << index + 1 << R"(,"status":)" << json_string(pack_status_name(pack_status(outcome)));
+  if (query.source.empty()) {
+    output << R"(,"source":null,"line":null)";
+  } else {
+    output << R"(,"source":)" << json_string(query.source) << R"(,"line":)" << query.line;
+  }
+  if (const auto *result = std::get_if<Result>(&outcome)) {
+    output << R"(,"rows":)" << result->rows.size();
+  } else {
+    output << R"(,"rows":null,"error":)" << json_string(std::get<std::string>(outcome));
+  }
+  output << "}\n" << std::flush;
+}
+
+std::string query_label(std::size_t index, const PackQuery &query) {
+  auto label = "Query " + std::to_string(index + 1);
+  if (!query.id.empty()) {
+    label += " [" + query.id + ']';
+  }
+  if (!query.source.empty()) {
+    label +=
+        " (" + detail::display_text(query.source, 200) + ':' + std::to_string(query.line) + ')';
+  }
+  return label;
+}
+
+void print_pack_outcome(std::ostream &output, std::ostream &errors, const Options &options,
+                        std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
+  const auto label = query_label(index, query);
+  const auto *result = std::get_if<Result>(&outcome);
+  if (options.status_json) {
+    print_status_json(output, index, query, outcome);
+    if (result != nullptr) {
+      print_truncation(errors, *result, label);
+    }
+  } else {
+    if (index != 0) {
+      output << '\n';
+    }
+    output << "== " << label << " ==\n";
+    if (result != nullptr) {
+      print_result(output, errors, *result, options.format, label);
+      output << "Status: " << pack_status_name(pack_status(outcome)) << " (" << result->rows.size()
+             << " rows)\n";
+    } else {
+      output << "Status: error\n" << std::flush;
+    }
+  }
+  if (result == nullptr) {
+    errors << "error: " << label << ": "
+           << detail::display_text(std::get<std::string>(outcome), 300) << '\n';
+  }
+}
+
+int print_query_pack(QueryEngine &engine, const Options &options,
+                     const std::vector<PackQuery> &queries, const PackCoverage &coverage,
+                     std::ostream &output, std::ostream &errors) {
+  const bool complete = pack_coverage_complete(coverage);
+  if (options.status_json) {
+    output << R"({"type":"coverage","indexed_files":)" << coverage.indexed_files
+           << R"(,"parse_error_files":)" << coverage.parse_error_files
+           << R"(,"discovery_warnings":)" << coverage.discovery_warnings << R"(,"complete":)"
+           << (complete ? "true" : "false") << "}\n";
+  }
+  bool failed = options.strict && !complete;
+  if (failed) {
+    errors << "error: incomplete index (";
+    if (coverage.indexed_files == 0) {
+      errors << "no indexed source files, ";
+    }
+    errors << coverage.parse_error_files << " files with parse errors, "
+           << coverage.discovery_warnings << " discovery warnings)\n";
+  }
+  run_query_pack(engine, options.bindings, queries, options.jobs.value_or(1),
+                 [&](std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
+                   print_pack_outcome(output, errors, options, index, query, outcome);
+                   const auto status = pack_status(outcome);
+                   failed = failed || status == PackStatus::error ||
+                            (options.strict && status == PackStatus::truncated);
+                 });
+  return failed ? 1 : 0;
+}
+
+int query_pack(const std::filesystem::path &root, const Options &options,
+               const std::vector<PackQuery> &queries, std::ostream &output, std::ostream &errors) {
+  std::unique_ptr<QueryEngine> engine;
+  PackCoverage coverage;
+  {
+    std::ostringstream discovery;
+    auto files = discover(root, discovery);
+    const auto warnings = discovery.str();
+    errors << warnings;
+    coverage = pack_coverage(
+        files, static_cast<std::size_t>(std::count(warnings.begin(), warnings.end(), '\n')));
+    engine = std::make_unique<QueryEngine>(std::move(files));
+  }
+  return print_query_pack(*engine, options, queries, coverage, output, errors);
 }
 
 bool empty_sql(std::string_view text) {
@@ -716,19 +907,27 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   try {
-    if (options.query) {
-      if (!detail::valid_utf8(*options.query)) {
+    const bool standalone = options.queries.size() == 1 && !options.queries.front().pack_file &&
+                            !options.strict && !options.status_json;
+    const auto queries = standalone ? std::vector<PackQuery>{} : expand_queries(options.queries);
+    if (standalone) {
+      const auto query = options.queries.front().value;
+      if (!detail::valid_utf8(query)) {
         throw QueryError("query must be valid UTF-8");
       }
-      if (const auto answer = QueryEngine::reference(*options.query, options.bindings)) {
+      if (const auto answer = QueryEngine::reference(query, options.bindings)) {
         print_result(output, errors, *answer, options.format);
         return 0;
       }
     }
     const auto root = std::filesystem::canonical(options.path);
+    if (!queries.empty()) {
+      return query_pack(root, options, queries, output, errors);
+    }
     auto engine = std::make_unique<QueryEngine>(discover(root, errors));
-    if (options.query) {
-      print_result(output, errors, engine->query(*options.query, options.bindings), options.format);
+    if (standalone) {
+      print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
+                   options.format);
       return 0;
     }
     return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
