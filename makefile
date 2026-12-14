@@ -93,3 +93,14 @@ $(GUI_OBJS): CXXFLAGS += -fPIC
 $(BUILD)/sourcequery-gui: $(GUI_OBJS) $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) $(shell pkg-config --libs $(QT_MODULES)) -o $@
 -include $(GUI_OBJS:.o=.d)
+
+GUI_TEST_OBJ := $(OBJ)/tests/gui/backend_test.o
+$(GUI_TEST_OBJ): CPPFLAGS += -Igui $(shell pkg-config --cflags $(QT_MODULES))
+$(GUI_TEST_OBJ): CXXFLAGS += -fPIC -UNDEBUG
+$(BUILD)/tests/gui/backend_test: $(GUI_TEST_OBJ) $(OBJ)/gui/backend.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) $(shell pkg-config --libs $(QT_MODULES)) -o $@
+.PHONY: gui-test
+gui-test: $(BUILD)/tests/gui/backend_test
+	$<
+-include $(GUI_TEST_OBJ:.o=.d)
