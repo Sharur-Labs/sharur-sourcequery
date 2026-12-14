@@ -221,6 +221,8 @@ std::optional<double> peak_rss_mib() {
 #if defined(__APPLE__)
     return static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0);
 #else
+    // glibc exposes this named getrusage field through an anonymous union.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access)
     return static_cast<double>(usage.ru_maxrss) / 1024.0;
 #endif
   }
