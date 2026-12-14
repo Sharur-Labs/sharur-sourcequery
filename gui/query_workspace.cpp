@@ -1,4 +1,5 @@
 #include "query_workspace.hpp"
+#include "tree_rule_builder.hpp"
 #include "window.hpp"
 
 #include "../native/cli.hpp"
@@ -259,6 +260,15 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   toolbar->addWidget(builder);
   toolbar->addWidget(bindingsButton_);
   toolbar->addWidget(schema);
+  auto *ruleBuilder = button(QStringLiteral("Build rule"), QStringLiteral("treeRuleBuilder"));
+  ruleBuilder->setToolTip(QStringLiteral("Compose a rule over a selected parameter trace"));
+  toolbar->addWidget(ruleBuilder);
+  connect(ruleBuilder, &QPushButton::clicked, this, [this] {
+    const auto rule = buildTreeRule(this);
+    if (rule.isEmpty()) return;
+    editor_->setPlainText(rule);
+    editor_->setFocus();
+  });
   toolbar->addWidget(help);
   toolbar->addStretch();
   toolbar->addWidget(generationLabel_);
@@ -692,6 +702,8 @@ void QueryWorkspace::showGuide() {
       "CALLS TO 'frame';  CALLS FROM 'greet';\n"
       "LOCATE 'compose.js' LINE 5;\n"
       "TRACE PARAMETER :name IN 'greet' FILE 'compose.js' DEPTH 2;\n"
+      "RULE 'forwarding' WHEN HOP >= 2 AND FANOUT >= 1 EMIT 'Inspect this argument'\n"
+      "  ON TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 4;\n"
       "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22;\n"
       "  Optionally add TO 'path' LINE n COLUMN n [SYMBOL 'name'] before DEPTH.\n"
       "DANGEROUS 'strcpy';  Exact offline migration reference for one known API.\n\n"
@@ -712,10 +724,11 @@ void QueryWorkspace::updateControls() {
 
 void QueryWorkspace::runEditor() {
   if (!run_->isEnabled()) return;
-  auto script = editor_->textCursor().selectedText();
-  const bool selection = editor_->textCursor().hasSelection();
-  if (selection) script.replace(QChar::ParagraphSeparator, u'\n');
-  else script = editor_->toPlainText();
+  const auto cursor = editor_->textCursor();
+  const bool selection = cursor.hasSelection();
+  // The convenience plain-text accessor converts nonbreaking spaces in rule literals.
+  auto script = editor_->document()->toRawText().replace(QChar::ParagraphSeparator, u'\n');
+  if (selection) script = script.mid(cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart());
   const auto command = script.trimmed();
   if (command == QStringLiteral(".reload")) {
     reload_();

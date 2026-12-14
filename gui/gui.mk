@@ -20,6 +20,18 @@ gui-test: $(BUILD)/tests/gui/backend_test
 	$<
 -include $(GUI_TEST_OBJ:.o=.d)
 
+TREE_RULE_TEST_OBJ := $(OBJ)/tests/gui/tree_rule_test.o
+$(TREE_RULE_TEST_OBJ): CPPFLAGS += -Igui $(shell pkg-config --cflags $(QT_MODULES) Qt6Test)
+$(TREE_RULE_TEST_OBJ): CXXFLAGS += -fPIC
+$(BUILD)/tests/gui/tree_rule_test: $(TREE_RULE_TEST_OBJ) $(filter-out $(OBJ)/gui/main.o,$(GUI_OBJS)) $(OBJ)/gui/fonts.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) $(shell pkg-config --libs $(QT_MODULES) Qt6Test) -o $@
+.PHONY: gui-rule-test
+gui-rule-test: $(BUILD)/tests/gui/tree_rule_test
+	QT_QPA_PLATFORM=offscreen $<
+gui-test: gui-rule-test
+-include $(TREE_RULE_TEST_OBJ:.o=.d)
+
 # Embed the licensed fonts so the desktop application can run offline.
 QT_RCC ?= $(shell pkg-config --variable=libexecdir Qt6Core)/rcc
 $(OBJ)/gui/fonts.cpp: gui/fonts.qrc $(wildcard gui/fonts/*)
