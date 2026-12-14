@@ -37,6 +37,7 @@ public:
                    std::shared_ptr<const QuerySnapshot> snapshot);
   void focusEditor();
   void runEditor();
+  [[nodiscard]] bool captureSourceContext() const;
 
 private:
   using Clock = std::chrono::steady_clock;
@@ -52,6 +53,7 @@ private:
   void launch(QString script, QString title, int jobs);
   void renderRequest(QTreeWidgetItem *item);
   void openSelectedLocation(bool target = false);
+  void loadSourceContext(bool target);
   void populateTrace(const Result &result);
   [[nodiscard]] Location selectedLocation(const Result &result, bool target) const;
   void copySelectedCells();
@@ -86,6 +88,7 @@ private:
   QTableView *table_ = nullptr;
   ResultModel *model_ = nullptr;
   std::uint64_t displayedGeneration_ = 0;
+  QCheckBox *captureContext_ = nullptr;
   QString scriptName_;
 };
 

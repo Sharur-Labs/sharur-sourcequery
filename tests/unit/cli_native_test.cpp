@@ -318,6 +318,28 @@ TEST_F(NativeCliTest, ExplainsWhenTheFirstRowExceedsTheResultSizeLimit) {
   EXPECT_EQ(result.errors, "No rows shown because the first row exceeds the result size limit.\n");
 }
 
+TEST_F(NativeCliTest, ContextKeepsOriginalBytesUntilAnOptInReload) {
+  const auto original = "# " + std::string(140, 'a') + " Café\tend";
+  write("labels.py", original + "\n\ndef card(): return 'Aurora'\n");
+  const std::string context = "CONTEXT 'labels.py' LINE 1 RADIUS 0;\n";
+  const auto disabled = invoke({}, context);
+  EXPECT_EQ(disabled.status, 1);
+  EXPECT_NE(disabled.errors.find("Enable capture"), std::string::npos);
+
+  InputWithEdit input_buffer(context, [&] { write("labels.py", "# revised catalog\n"); },
+                             context + ".reload\n" + context);
+  std::istream input(&input_buffer);
+  const auto result = invoke({"--source-context"}, input);
+  EXPECT_EQ(result.status, 0) << result.errors;
+  const auto old = "# " + std::string(140, 'a') + " Café\\x09end";
+  const auto beginning = result.output.find(old);
+  ASSERT_NE(beginning, std::string::npos);
+  const auto snapshot = result.output.find(old, beginning + 1);
+  ASSERT_NE(snapshot, std::string::npos);
+  EXPECT_GT(result.output.find("# revised catalog"), snapshot);
+  EXPECT_NE(result.output.find("# revised catalog"), std::string::npos);
+}
+
 TEST_F(NativeCliTest, ReloadRescansTheRootAndPreservesBindings) {
   write("card.js", "function browse(label) { prepare(label); }\n");
   const std::string query = "TRACE PARAMETER :item IN 'browse' FILE :path;\n";

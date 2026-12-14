@@ -1,4 +1,5 @@
 #include "trace.hpp"
+#include "context.hpp"
 #include "reference.hpp"
 
 #include <algorithm>
@@ -312,6 +313,35 @@ SELECT language, files, definitions, call_sites, files_with_parse_errors
 FROM language_totals ORDER BY language)sql";
 
 } // namespace
+
+std::optional<ContextQuery> compile_context(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "CONTEXT")) {
+    return std::nullopt;
+  }
+  constexpr std::string_view usage = "Expected CONTEXT path LINE n [RADIUS n].";
+  auto path = read_text(lexer.next(), parameters, "CONTEXT");
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    throw QueryError("CONTEXT requires a nonempty path without null bytes.");
+  }
+  if (!keyword(lexer.next(), "LINE")) {
+    throw QueryError(std::string(usage));
+  }
+  const auto line = read_integer(lexer.next(), "LINE", 1, std::numeric_limits<int>::max(), "CONTEXT");
+  int radius = default_context_radius;
+  auto next = lexer.next();
+  if (keyword(next, "RADIUS")) {
+    radius = static_cast<int>(read_integer(lexer.next(), "RADIUS", 0, max_context_radius, "CONTEXT"));
+    next = lexer.next();
+  }
+  if (next.kind == Kind::punctuation && next.text == ";") {
+    next = lexer.next();
+  }
+  if (next.kind != Kind::end) {
+    throw QueryError(std::string(usage));
+  }
+  return ContextQuery{std::move(path), line, radius};
+}
 
 std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bindings &parameters) {
   Lexer lexer(input);

@@ -8,6 +8,12 @@
 namespace sq {
 struct TraceQuery;
 TraceQuery compile_origin_trace(std::int64_t parameter_id, int depth);
+struct ContextQuery {
+  std::string path;
+  std::int64_t line;
+  int radius;
+};
+std::optional<ContextQuery> compile_context(std::string_view input, const Bindings &parameters);
 struct LifecycleQuery {
   LifecycleAnchor source, destination;
   std::size_t depth = 32;

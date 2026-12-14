@@ -12,6 +12,7 @@
 struct sqlite3;
 
 namespace sq {
+class SourceContext;
 using Blob = std::vector<unsigned char>;
 using Value = std::variant<std::monostate, std::int64_t, double, std::string, Blob>;
 using Bindings = std::map<std::string, Value>;
@@ -29,6 +30,7 @@ struct Result {
   bool truncated = false;
   bool cross_trace = false;
   bool trace = false;
+  bool source_context = false;
   bool trace_limited = false;       // LIMIT 0 was requested, or a positive limit hid further rows.
   std::vector<TraceRow> trace_rows; // Aligned with rows for TRACE commands.
 };
@@ -37,7 +39,8 @@ struct QueryError : std::runtime_error {
 };
 class QueryEngine {
 public:
-  explicit QueryEngine(std::vector<SourceFile> files);
+  explicit QueryEngine(std::vector<SourceFile> files,
+                       std::shared_ptr<const SourceContext> context = {});
   ~QueryEngine();
   // Create readers before dispatch. Give each worker its own connection.
   [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;
@@ -57,6 +60,7 @@ private:
   static constexpr int max_sql_bytes = 100'000;
   struct Lifetime;
   std::shared_ptr<Lifetime> lifetime_;
+  std::shared_ptr<const SourceContext> context_;
   struct Storage;
   struct ReaderTag {};
   QueryEngine(ReaderTag, const QueryEngine &source);
