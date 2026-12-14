@@ -6,6 +6,7 @@ arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
 C++, Rust and Go.
 
 ## Quickstart
+For the Linux binary, see the [installation guide](docs/install.md).
 
 Build with a C compiler, a C++17 compiler, GNU make, SQLite development
 headers and libraries, and `curl`, `sha256sum` and `tar` to fetch and

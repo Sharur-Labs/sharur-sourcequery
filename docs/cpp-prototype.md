@@ -1,7 +1,7 @@
 # Legacy C++ options
 
-The legacy CLI walks source directories and formats **SCF records** describing
-a function, its location and the symbols it uses. It builds and parses both
+The legacy C++ code includes a directory walker and a formatter for **SCF records** describing
+a function, its location and the symbols it uses. The CLI parses options for both
 modes. Generating SCF records from source code and running a server are planned.
 
 ## SCF output
