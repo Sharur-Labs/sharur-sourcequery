@@ -5,8 +5,10 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -68,7 +70,12 @@ Rune utf8_at(std::string_view text, std::size_t index) {
   if (lead < 0x80) {
     return {lead, 1};
   }
-  const std::size_t size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  std::size_t size = 4;
+  if (lead < 0xe0) {
+    size = 2;
+  } else if (lead < 0xf0) {
+    size = 3;
+  }
   if (lead < 0xc2 || lead > 0xf4 || size > text.size() - index) {
     return {};
   }
@@ -104,8 +111,9 @@ std::string escaped_code(char32_t code) {
 
 std::string_view trim(std::string_view text) {
   const auto first = text.find_first_not_of(whitespace);
-  return first == text.npos ? std::string_view{}
-                            : text.substr(first, text.find_last_not_of(whitespace) - first + 1);
+  return first == std::string_view::npos
+             ? std::string_view{}
+             : text.substr(first, text.find_last_not_of(whitespace) - first + 1);
 }
 
 bool ascii_digit(char ch) { return ch >= '0' && ch <= '9'; }
@@ -266,7 +274,7 @@ Value parameter_value(std::string_view raw) {
   if (!json_number(value)) {
     return std::string(raw);
   }
-  if (value.find_first_of(".eE") == value.npos) {
+  if (value.find_first_of(".eE") == std::string_view::npos) {
     std::int64_t number{};
     const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
     if (parsed.ec != std::errc{}) {
@@ -284,13 +292,13 @@ Value parameter_value(std::string_view raw) {
 void bind(Bindings &bindings, std::string_view assignment) {
   const auto equals = assignment.find('=');
   const auto name = assignment.substr(0, equals);
-  if (equals == assignment.npos || !parameter_name(name)) {
+  if (equals == std::string_view::npos || !parameter_name(name)) {
     throw std::invalid_argument("expected NAME=VALUE with a valid parameter name");
   }
   bindings.insert_or_assign(std::string(name), parameter_value(assignment.substr(equals + 1)));
 }
 
-enum class TraceFormat { tree, classic };
+enum class TraceFormat : std::uint8_t { tree, classic };
 
 TraceFormat parse_format(std::string_view value) {
   if (value == "tree") {
@@ -337,11 +345,11 @@ Options parse_options(int argc, char **argv) {
       if (!query && !format && name != "-p" && name != "--param") {
         throw std::invalid_argument("unknown option: " + std::string(name));
       }
-      if (equals == argument.npos && i + 1 == argc) {
+      if (equals == std::string_view::npos && i + 1 == argc) {
         throw std::invalid_argument("missing value for " + std::string(name));
       }
-      const std::string_view value =
-          equals == argument.npos ? std::string_view(argv[++i]) : argument.substr(equals + 1);
+      const std::string_view value = equals == std::string_view::npos ? std::string_view(argv[++i])
+                                                                      : argument.substr(equals + 1);
       if (query) {
         options.query = value;
       } else if (format) {
@@ -368,9 +376,9 @@ std::string display_cell(const Value &value) {
     return std::to_string(*integer);
   }
   if (const auto *number = std::get_if<double>(&value)) {
-    char buffer[64];
-    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), *number);
-    return {buffer, result.ptr};
+    std::array<char, 64> buffer{};
+    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *number);
+    return {buffer.data(), result.ptr};
   }
   if (const auto *blob = std::get_if<Blob>(&value)) {
     constexpr std::string_view digits = "0123456789abcdef";
@@ -439,7 +447,7 @@ void print_breadcrumbs(std::ostream &output, std::string_view breadcrumbs) {
     return;
   }
   std::size_t start = 0;
-  for (auto end = text.find(" -> "); end != text.npos; end = text.find(" -> ", start)) {
+  for (auto end = text.find(" -> "); end != std::string::npos; end = text.find(" -> ", start)) {
     output << std::string_view(text).substr(start, end - start) << "\n               -> ";
     start = end + 4;
   }
@@ -457,7 +465,8 @@ void print_hops(std::ostream &output, const Result &result) {
            << cell("function_name") << '(' << cell("parameter") << ")  [" << cell("status") << "]\n"
            << "  Call  " << cell("callee") << "  argument " << cell("argument_position") << " = "
            << cell("argument") << '\n';
-    if (const auto *via = std::get_if<std::string>(&field("via")); via && !via->empty()) {
+    if (const auto *via = std::get_if<std::string>(&field("via"));
+        via != nullptr && !via->empty()) {
       output << "  Via  " << cell("via") << '\n';
     }
     if (!std::holds_alternative<std::monostate>(field("target_path"))) {
@@ -495,7 +504,7 @@ void print_result(std::ostream &output, std::ostream &errors, const Result &resu
 bool empty_sql(std::string_view text) {
   while (!text.empty()) {
     const auto meaningful = text.find_first_not_of(" \t\r\n\f\v;");
-    if (meaningful == text.npos) {
+    if (meaningful == std::string_view::npos) {
       return true;
     }
     text.remove_prefix(meaningful);
@@ -504,7 +513,7 @@ bool empty_sql(std::string_view text) {
       return false;
     }
     const auto end = comment ? text.find('\n') : text.find("*/", 2);
-    if (end == text.npos) {
+    if (end == std::string_view::npos) {
       return comment;
     }
     text.remove_prefix(end + (comment ? 1 : 2));
@@ -516,7 +525,8 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
                     std::ostream &output) {
   const auto separator = line.find_first_of(whitespace);
   const auto command = line.substr(0, separator);
-  const auto arguments = separator == line.npos ? std::string_view{} : trim(line.substr(separator));
+  const auto arguments =
+      separator == std::string_view::npos ? std::string_view{} : trim(line.substr(separator));
   if (command == ".quit" && arguments.empty()) {
     return true;
   }
@@ -581,7 +591,7 @@ int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istr
       }
       break;
     }
-    if (!detail::valid_utf8(line) || line.find('\0') != line.npos) {
+    if (!detail::valid_utf8(line) || line.find('\0') != std::string::npos) {
       fail("shell input must be valid UTF-8 without NUL bytes");
       pending.clear();
       continue;
@@ -601,7 +611,7 @@ int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istr
     pending += line;
     pending += '\n';
     std::size_t start = 0;
-    for (auto end = pending.find(';', appended_at); end != pending.npos;
+    for (auto end = pending.find(';', appended_at); end != std::string::npos;
          end = pending.find(';', end + 1)) {
       const auto statement = pending.substr(start, end + 1 - start);
       if (sqlite3_complete(statement.c_str()) != 0) {
