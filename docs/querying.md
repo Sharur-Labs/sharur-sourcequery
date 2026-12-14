@@ -354,3 +354,5 @@ Parsing and link resolution still use memory during index construction.
 The disk threshold limits SQLite storage pressure and does not bound overall
 peak memory. A database size threshold alone cannot demonstrate support for
 a repository the size of Chromium.
+
+See [tree rules](tree-rules.md) for the experimental RULE grammar and query pack.

@@ -702,6 +702,9 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto navigation = compile_navigation(sql, parameters)) {
     return run_query(db_, navigation->sql, navigation->bindings);
   }
+  if (auto rule = compile_rule(sql, parameters)) {
+    return run_query(db_, rule->sql, rule->bindings);
+  }
   if (auto trace = compile_trace(sql, parameters)) {
     TraceRun run{trace->cross_trace, std::nullopt};
     const auto limit = trace->bindings.find("limit");

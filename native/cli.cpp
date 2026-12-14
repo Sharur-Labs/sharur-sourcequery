@@ -68,6 +68,10 @@ With examples/greetings open, run
 With examples/forwarding open, run
   TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
 
+RULE id WHEN HOP >= 2 [AND FANOUT >= 2] EMIT message ON TRACE PARAMETER value DEPTH n
+  Use HOP or FANOUT with =, >= or <= to inspect argument handoffs.
+  RULE 'long' WHEN HOP >= 2 EMIT 'Check handoff' ON TRACE PARAMETER 'name' DEPTH 4;
+
 LIFECYCLE FROM path LINE n COLUMN n [SYMBOL value]
           [TO path LINE n COLUMN n [SYMBOL value]] [DEPTH n]
 Use one-based UTF-8 byte positions. Omit TO to inspect all observed branches.
