@@ -194,4 +194,60 @@ SELECT zeroblob(3100000), zeroblob(3100000), zeroblob(3100000);
   EXPECT_EQ(next.rows, ready);
   EXPECT_FALSE(next.truncated);
 }
+
+TEST(NativeSql, LocatesContainingFunctionsAndExplicitCallsWithArguments) {
+  const std::string path = "src/layout's.py";
+  const Function outer{"outer", 1, 1, 6, {}, {}, {}, true, false, {}, {}};
+  const Argument first{"title", 1, 4, 14, 42, {"title"}, "positional", {}};
+  const Argument second{"subtitle", 2, 4, 21, 49, {"subtitle"}, "positional", {}};
+  const Function inner{
+      "inner", 2,     5,     4,  {}, {{"draw", 4, 9, {first, second}}, {"finish", 4, 32, {}}},
+      {},      false, false, {}, {}};
+  QueryEngine engine({{path, "python", {outer, inner}, false, {}, {}}});
+  const auto result = engine.query("/* exact location */ LOCATE 'src/layout''s.py' LiNe 4;");
+
+  const Names columns{"path",   "function_name", "start_line",  "start_column",      "end_line",
+                      "callee", "call_line",     "call_column", "argument_position", "argument"};
+  const Value missing = std::monostate{};
+  const Rows expected{
+      {path, std::string("outer"), std::int64_t{1}, std::int64_t{1}, std::int64_t{6}, missing,
+       missing, missing, missing, missing},
+      {path, std::string("inner"), std::int64_t{2}, std::int64_t{5}, std::int64_t{4},
+       std::string("draw"), std::int64_t{4}, std::int64_t{9}, std::int64_t{1},
+       std::string("title")},
+      {path, std::string("inner"), std::int64_t{2}, std::int64_t{5}, std::int64_t{4},
+       std::string("draw"), std::int64_t{4}, std::int64_t{9}, std::int64_t{2},
+       std::string("subtitle")},
+      {path, std::string("inner"), std::int64_t{2}, std::int64_t{5}, std::int64_t{4},
+       std::string("finish"), std::int64_t{4}, std::int64_t{32}, missing, missing},
+  };
+  EXPECT_EQ(result.columns, columns);
+  EXPECT_EQ(result.rows, expected);
+  EXPECT_FALSE(result.cross_trace);
+
+  const auto bound = engine.query("LOCATE :path LINE 4", {{"path", path}});
+  EXPECT_EQ(bound.rows, expected);
+  EXPECT_TRUE(engine.query("LOCATE 'src/layout''s.py' LINE 7").rows.empty());
+  EXPECT_TRUE(engine.query("LOCATE './src/layout''s.py' LINE 4").rows.empty());
+}
+
+TEST(NativeSql, RejectsMalformedLocateCommandsAndMissingBindings) {
+  QueryEngine engine(files());
+  for (const auto *sql : {
+           "LOCATE 'app.py'",
+           "LOCATE app.py LINE 4",
+           "LOCATE 'app.py' LINE 0",
+           "LOCATE 'app.py' LINE -1",
+           "LOCATE 'app.py' LINE 4.5",
+           "LOCATE 'app.py' LINE 9223372036854775808",
+           "LOCATE 'app.py' LINE 4; SELECT 1;",
+           "LOCATE :missing LINE 4",
+       }) {
+    SCOPED_TRACE(sql);
+    EXPECT_THROW(engine.query(sql), QueryError);
+  }
+  EXPECT_THROW(engine.query("LOCATE :path LINE 4", {{"path", std::int64_t{4}}}), QueryError);
+  EXPECT_TRUE(engine.query("LOCATE 'missing.py' LINE 4").rows.empty());
+  EXPECT_EQ(engine.query("LOCATE 'app.py' LINE 4").rows.size(), 2U);
+}
 } // namespace

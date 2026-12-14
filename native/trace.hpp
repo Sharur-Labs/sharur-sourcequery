@@ -12,4 +12,5 @@ struct TraceQuery {
 };
 
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters);
+std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters);
 } // namespace sq

@@ -11,6 +11,7 @@ namespace sq {
 namespace {
 constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
+constexpr std::string_view locate_syntax = "LOCATE value LINE n";
 
 enum class Kind : std::uint8_t { end, word, text, binding, integer, punctuation };
 
@@ -108,7 +109,7 @@ bool keyword(Token token, std::string_view expected) {
                     });
 }
 
-std::string read_text(Token token, const Bindings &parameters) {
+std::string read_text(Token token, const Bindings &parameters, std::string_view command = "TRACE") {
   if (token.kind == Kind::text) {
     const auto text = token.text.substr(1, token.text.size() - 2);
     std::string value;
@@ -129,13 +130,15 @@ std::string read_text(Token token, const Bindings &parameters) {
     if (const auto *text = std::get_if<std::string>(&position->second)) {
       return *text;
     }
-    throw QueryError(std::string(token.text) + " must be text in a TRACE command.");
+    throw QueryError(std::string(token.text) + " must be text in a " + std::string(command) +
+                     " command.");
   }
-  throw QueryError("TRACE expects a single-quoted string or a named value such as :name.");
+  throw QueryError(std::string(command) +
+                   " expects a single-quoted string or a named value such as :name.");
 }
 
 std::int64_t read_integer(Token token, std::string_view clause, std::int64_t minimum,
-                          std::int64_t maximum) {
+                          std::int64_t maximum, std::string_view command = "TRACE") {
   if (token.kind == Kind::integer) {
     std::int64_t number = 0;
     const auto *end = token.text.data() + token.text.size();
@@ -144,7 +147,7 @@ std::int64_t read_integer(Token token, std::string_view clause, std::int64_t min
       return number;
     }
   }
-  throw QueryError("TRACE " + std::string(clause) + " expects an integer from " +
+  throw QueryError(std::string(command) + " " + std::string(clause) + " expects an integer from " +
                    std::to_string(minimum) + " through " + std::to_string(maximum) + ".");
 }
 
@@ -291,5 +294,41 @@ std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &
 
   auto sql = cross_trace ? cross_sql(bindings) : local_sql(bindings);
   return TraceQuery{std::move(sql), std::move(bindings), cross_trace};
+}
+
+std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "LOCATE")) {
+    return std::nullopt;
+  }
+
+  Bindings bindings{{"path", read_text(lexer.next(), parameters, "LOCATE")}};
+  if (!keyword(lexer.next(), "LINE")) {
+    throw QueryError("Expected " + std::string(locate_syntax) + ".");
+  }
+  bindings.emplace("line", read_integer(lexer.next(), "LINE", 1,
+                                        std::numeric_limits<std::int64_t>::max(), "LOCATE"));
+  auto token = lexer.next();
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(locate_syntax) + ".");
+  }
+
+  return TraceQuery{R"sql(
+SELECT files.path, functions.name AS function_name,
+       functions.line AS start_line, functions.column AS start_column, functions.end_line,
+       calls.callee, calls.line AS call_line, calls.column AS call_column,
+       arguments.position AS argument_position, arguments.text AS argument
+FROM files
+JOIN functions ON functions.file_id = files.id
+LEFT JOIN calls ON calls.function_id = functions.id AND calls.line = :line
+LEFT JOIN arguments ON arguments.call_id = calls.id
+WHERE files.path = :path AND :line BETWEEN functions.line AND functions.end_line
+ORDER BY functions.line, functions.column, functions.end_line, functions.id,
+         calls.column, calls.id, arguments.position, arguments.id
+)sql",
+                    std::move(bindings), false};
 }
 } // namespace sq

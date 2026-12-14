@@ -98,7 +98,7 @@ constexpr const char *indexes = R"sql(
 CREATE INDEX functions_by_file ON functions(file_id);
 CREATE INDEX functions_by_name ON functions(name);
 CREATE INDEX parameters_by_name ON parameters(name);
-CREATE INDEX calls_by_function ON calls(function_id);
+CREATE INDEX calls_by_function ON calls(function_id, line);
 CREATE INDEX calls_by_callee ON calls(callee);
 CREATE INDEX argument_links_by_target ON argument_links(target_parameter_id);
 CREATE INDEX flows_by_parameter ON _flow_edges(parameter_id, argument_id);
@@ -345,7 +345,7 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
   const char *tail = nullptr;
   auto statement = prepare(db, sql, &tail);
   if (!statement || sqlite3_column_count(statement.get()) == 0) {
-    throw QueryError("Enter a SELECT query or TRACE command.");
+    throw QueryError("Enter a SELECT query, TRACE command, or LOCATE command.");
   }
   const auto trailing_size = static_cast<std::size_t>(sql.data() + sql.size() - tail);
   if (trailing_size != 0 && prepare(db, std::string_view(tail, trailing_size))) {
@@ -433,8 +433,11 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto trace = compile_trace(sql, parameters)) {
     return run_query(db_, trace->sql, trace->bindings, trace->cross_trace);
   }
+  if (auto locate = compile_locate(sql, parameters)) {
+    return run_query(db_, locate->sql, locate->bindings, locate->cross_trace);
+  }
   if (sql.empty()) {
-    throw QueryError("Enter a SELECT query or TRACE command.");
+    throw QueryError("Enter a SELECT query, TRACE command, or LOCATE command.");
   }
   return run_query(db_, sql, parameters, false);
 }
