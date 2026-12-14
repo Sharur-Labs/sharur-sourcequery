@@ -5,7 +5,7 @@ C++17 compiler and the SQLite development package. Open a local directory
 with `build/sourcequery PATH`. The default directory is `.`. Use
 `build/sourcequery --help` to see the query options.
 
-The shell and source queries build an in-memory index from source files. The index uses
+The shell and source queries build a temporary index from source files. The index uses
 relative paths with forward slashes and supports Python, JavaScript (including
 JSX), TypeScript, TSX, C, C++, Rust and Go. Extension matching is
 case-insensitive. Ambiguous `.h` headers use the C++ parser. Sourcequery skips
@@ -16,6 +16,58 @@ reports and skips unreadable files, files larger than 4 MiB and source or
 paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
+
+## Run a query pack
+
+Use `--pack FILE` to run a UTF-8 script and label each result with its
+query number, script path and starting line. The pack accepts multiline
+statements, SQL comments and quotes. Separate queries with semicolons.
+The final statement can end at EOF. Dot commands such as `.reload`,
+`.format` and `.param` belong to the interactive shell.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql --jobs 2
+```
+
+Repeat `-q` or mix it with `--pack` to add queries in command-line order.
+Use `--param` to supply named bindings for the whole batch. All indexed
+queries use the same index generation, and `--jobs 1` through `--jobs 8`
+controls concurrency. Results and diagnostics are printed in input order
+regardless of scheduling. A single `-q` keeps its usual unlabeled output.
+
+Each result reports `ok`, `error`, or `truncated` and successful results
+include a row count. A failed query emits its labeled diagnostic and the
+remaining queries still run. The process exits with status 1 when a query
+fails, or when a pack cannot be read or parsed. Successful queries can
+return zero rows. The included pack reports index coverage and partial
+files alongside definition and call lookups so that those empty results
+can be interpreted in context. A pack file can contain up to 1 MiB of
+SQL, and a batch can contain up to 256 statements.
+
+Use `--strict` to also fail a batch when the index has no source files,
+parsing reported errors, discovery warned about skipped sources, or the
+engine truncated a result.
+Requested query limits still apply. The batch prints its available results
+even when strict checks fail.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql \
+  --jobs 2 --strict --status-json
+```
+
+`--status-json` writes JSON Lines to stdout. The first record has
+`type: "coverage"` and reports indexed files, files with parse errors,
+discovery warnings and whether coverage is complete. Each following record
+has `type: "query"`, a stable `id`, a 1-based `index`, `source` and
+`line` when read from a pack, a `status`, and a row count. Query errors
+include error text and a null row count. The output contains statuses and
+counts. Human tables remain the default without `--status-json`, and
+diagnostics go to stderr in both modes.
+
+Place a `-- id: name` comment before a statement to give it a stable ID
+even if the script is reordered. IDs must be unique in a batch and use
+up to 64 letters, digits, dots, underscores or hyphens. Queries without
+explicit IDs get `query-1`, `query-2` and so on in input order.
 
 ## Look up definitions and call sites
 
@@ -81,6 +133,9 @@ ORDER BY files.path, functions.line;
 ```
 
 ## Follow a named parameter into call arguments
+
+For a specific variable, argument or return location, use the [lifecycle query](lifecycle.md).
+
 
 ```text
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
@@ -276,3 +331,26 @@ LOCATE 'py/greetings.py' LINE 7;
 The result includes the path, function name, start line and byte column,
 end line, callee, the call's start line and byte column, and the argument
 position and text.
+
+## Index storage and parallel readers
+
+Sourcequery builds one index per session. The engine keeps small indexes in
+memory. With 10,000 or more files, 100,000 or more combined function,
+parameter, call and argument rows, or 8 MiB of argument text, it builds a
+SQLite file in a private temporary directory. Set `TMPDIR` to a trusted
+directory with enough disk space. The temporary database includes source
+excerpts and paths. The last connection removes the database on normal
+shutdown. A crash or forced termination can leave a `sourcequery-XXXXXX`
+directory behind. Consider this when working with confidential sources.
+
+Native clients can call `QueryEngine::reader()` before starting worker threads.
+Use one connection per worker. Each reader has independent named bindings,
+a fresh execution budget per query and the same read-only rules. Small
+in-memory indexes are copied into worker connections. Larger indexes share
+one disk file. Readers keep their snapshot alive even if the original engine
+closes or the application reloads the repository. Use a thread-safe SQLite build.
+
+Parsing and link resolution still use memory during index construction.
+The disk threshold limits SQLite storage pressure and does not bound overall
+peak memory. A database size threshold alone cannot demonstrate support for
+a repository the size of Chromium.

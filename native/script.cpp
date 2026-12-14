@@ -310,6 +310,31 @@ private:
 int line(TSNode node) { return static_cast<int>(ts_node_start_point(node).row) + 1; }
 int column(TSNode node) { return static_cast<int>(ts_node_start_point(node).column) + 1; }
 
+std::optional<CallSite> result_call(TSNode value, const ScriptSyntax &syntax) {
+  value = unparenthesize(value);
+  if (!syntax.is_call(value) || ts_node_has_error(value)) {
+    return std::nullopt;
+  }
+  return CallSite{ts_node_start_byte(value), ts_node_end_byte(value)};
+}
+
+ReturnValue return_value(TSNode node, TSNode value, const ScriptSyntax &syntax) {
+  const auto offset = present(value) ? ts_node_start_byte(value) : ts_node_end_byte(node);
+  return {line(node),
+          column(node),
+          offset,
+          syntax.identifiers(value, node),
+          result_call(value, syntax),
+          lifecycle_syntax::branches(present(value) ? value : node),
+          ts_node_end_byte(present(value) ? value : node)};
+}
+
+void append_returns(Function &function, TSNode node, TSNode value, const ScriptSyntax &syntax) {
+  lifecycle_syntax::returned_expressions(value, [&](TSNode expression) {
+    function.returns.push_back(return_value(node, expression, syntax));
+  });
+}
+
 std::string parameter_kind(TSNode syntax, bool positional_only, bool keyword_only) {
   if (type(syntax) == "typed_parameter") {
     syntax = first_child(syntax);
@@ -402,6 +427,9 @@ std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax) {
     return std::nullopt;
   }
   Call result{syntax.text(callee), line(node), column(node), {}};
+  result.offset = ts_node_start_byte(node);
+  result.end_offset = ts_node_end_byte(node);
+  result.branches = lifecycle_syntax::branches(node);
   const auto arguments = field(node, "arguments");
   result.supported = !constructor && !ts_node_has_error(node) &&
                      type(arguments) != "template_string" && call_head(callee, syntax).has_value();
@@ -495,14 +523,17 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   }
   const auto augmented =
       is(node, {"augmented_assignment", "augmented_assignment_expression", "update_expression"});
-  const auto references =
-      type(unparenthesize(target)) == "identifier" ? syntax.identifiers(value, node) : Names{};
+  const auto simple = type(unparenthesize(target)) == "identifier";
+  const auto references = simple ? syntax.identifiers(value, node) : Names{};
+  const auto call = simple && !augmented ? result_call(value, syntax) : std::nullopt;
+  const auto branches = lifecycle_syntax::branches(node);
   for (auto name : syntax.bindings(target)) {
     auto inputs = references;
     if (augmented && std::find(inputs.begin(), inputs.end(), name) == inputs.end()) {
       inputs.insert(inputs.begin(), name);
     }
-    records.push_back({std::move(name), std::move(inputs), ts_node_end_byte(owner), scope_end});
+    records.push_back({std::move(name), std::move(inputs), ts_node_end_byte(owner), scope_end,
+                       line(target), column(target), call, branches});
   }
 }
 
@@ -533,7 +564,14 @@ void implicit_bindings(std::vector<Assignment> &records, TSNode node, const Scri
   }
   if (present(target) && present(start)) {
     for (auto name : syntax.bindings(target)) {
-      records.push_back({std::move(name), {}, ts_node_end_byte(start), scope_end});
+      records.push_back({std::move(name),
+                         {},
+                         ts_node_end_byte(start),
+                         scope_end,
+                         line(target),
+                         column(target),
+                         std::nullopt,
+                         lifecycle_syntax::branches(node)});
     }
   }
 }
@@ -668,6 +706,9 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
                       const ScriptSyntax &syntax) {
   std::unordered_set<std::string> local_names;
   parameters(function, local_names, declaration, syntax);
+  if (type(declaration) == "arrow_function" && type(body) != "statement_block") {
+    append_returns(function, body, body, syntax);
+  }
   if (is(declaration, {"function_expression", "generator_function"})) {
     const auto inner = field(declaration, "name");
     if (present(inner)) {
@@ -701,6 +742,9 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
       }
     } else {
       assignments(function.assignments, node, syntax);
+      if (type(node) == "return_statement") {
+        append_returns(function, node, first_child(node), syntax);
+      }
     }
     append_children(pending, node);
   }

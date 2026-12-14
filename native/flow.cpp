@@ -711,20 +711,27 @@ std::vector<Flow> flows(const Function &function) {
   return result;
 }
 
-std::vector<Link> links(const std::vector<SourceFile> &files) {
+void visit_links(const std::vector<SourceFile> &files,
+                 const std::function<void(const Link &)> &visit,
+                 const CallTargetVisitor &target) {
   const Resolver resolver(files);
   std::unordered_map<const Function *, Signature> signatures;
-  std::vector<Link> result;
   for (const auto &file : files) {
     for (const auto &caller : file.functions) {
       for (const auto &call : caller.calls) {
-        if (call.arguments.empty()) {
+        if (call.arguments.empty() && !target) {
           continue;
         }
         const auto resolution = resolver.resolve(file, caller, call);
+        if (target) {
+          target(call, resolution.function);
+        }
+        if (call.arguments.empty()) {
+          continue;
+        }
         if (resolution.function == nullptr) {
           for (const auto &argument : call.arguments) {
-            result.push_back({&argument, nullptr, resolution.status});
+            visit({&argument, nullptr, resolution.status});
           }
           continue;
         }
@@ -733,12 +740,17 @@ std::vector<Link> links(const std::vector<SourceFile> &files) {
         const auto parameters = signature.first->second.bind(call);
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];
-          result.push_back(
+          visit(
               {&call.arguments[index], parameter, parameter != nullptr ? "resolved" : "unmapped"});
         }
       }
     }
   }
+}
+
+std::vector<Link> links(const std::vector<SourceFile> &files) {
+  std::vector<Link> result;
+  visit_links(files, [&](const Link &link) { result.push_back(link); });
   return result;
 }
 } // namespace sq

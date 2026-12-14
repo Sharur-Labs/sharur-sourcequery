@@ -294,17 +294,69 @@ JOIN files AS file ON file.id = definition.file_id
 WHERE )sql";
 
 constexpr auto overview_sql = R"sql(
-SELECT file.language, count(*) AS files,
-       sum((SELECT count(*) FROM functions WHERE file_id = file.id)) AS definitions,
-       sum((SELECT count(*) FROM functions
-            JOIN calls ON calls.function_id = functions.id
-            WHERE functions.file_id = file.id)) AS call_sites,
-       sum(file.has_errors) AS files_with_parse_errors
-FROM files AS file
-GROUP BY file.language
-ORDER BY file.language)sql";
+SELECT language, files, definitions, call_sites, files_with_parse_errors
+FROM language_totals ORDER BY language)sql";
 
 } // namespace
+
+std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "LIFECYCLE")) {
+    return std::nullopt;
+  }
+  constexpr std::string_view command = "LIFECYCLE";
+  auto next = lexer.next();
+  const auto expect = [&](std::string_view word) {
+    if (!keyword(next, word)) {
+      throw QueryError("LIFECYCLE expected " + std::string(word) + ".");
+    }
+    next = lexer.next();
+  };
+  const auto text = [&]() {
+    auto value = read_text(next, parameters, command);
+    if (value.empty() || value.find('\0') != std::string::npos) {
+      throw QueryError("LIFECYCLE requires nonempty paths and symbols without null bytes.");
+    }
+    next = lexer.next();
+    return value;
+  };
+  const auto coordinate = [&](std::string_view word) {
+    expect(word);
+    auto value = read_integer(next, word, 1, std::numeric_limits<int>::max(), command);
+    next = lexer.next();
+    return static_cast<int>(value);
+  };
+  const auto anchor = [&]() {
+    LifecycleAnchor result;
+    result.path = text();
+    result.line = coordinate("LINE");
+    result.column = coordinate("COLUMN");
+    if (keyword(next, "SYMBOL")) {
+      next = lexer.next();
+      result.symbol = text();
+    }
+    return result;
+  };
+
+  LifecycleQuery request;
+  expect("FROM");
+  request.source = anchor();
+  if (keyword(next, "TO")) {
+    next = lexer.next();
+    request.destination = anchor();
+  }
+  if (keyword(next, "DEPTH")) {
+    request.depth = static_cast<std::size_t>(read_integer(lexer.next(), "DEPTH", 1, 64, command));
+    next = lexer.next();
+  }
+  if (next.kind == Kind::punctuation && next.text == ";") {
+    next = lexer.next();
+  }
+  if (next.kind != Kind::end) {
+    throw QueryError("Unexpected input after LIFECYCLE. Use .help to see the supported clauses.");
+  }
+  return request;
+}
 
 std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters) {
   Lexer lexer(input);

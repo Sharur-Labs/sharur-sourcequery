@@ -5,8 +5,12 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -18,6 +22,14 @@ constexpr const char *index_schema = R"sql(CREATE TABLE files (
     path TEXT NOT NULL UNIQUE,
     language TEXT NOT NULL,
     has_errors INTEGER NOT NULL
+);
+
+CREATE TABLE language_totals (
+    language TEXT PRIMARY KEY,
+    files INTEGER NOT NULL,
+    definitions INTEGER NOT NULL,
+    call_sites INTEGER NOT NULL,
+    files_with_parse_errors INTEGER NOT NULL
 );
 
 CREATE TABLE functions (
@@ -198,6 +210,10 @@ std::string alias_path(const Names &names) {
 }
 
 void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
+  struct Counts {
+    std::int64_t files = 0, definitions = 0, calls = 0, partial = 0;
+  };
+  std::map<std::string, Counts> totals;
   const auto add_file =
       prepare(db, "INSERT INTO files(path, language, has_errors) VALUES (?, ?, ?)");
   const auto add_function = prepare(
@@ -214,11 +230,19 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
   const auto add_link = prepare(
       db, "INSERT INTO argument_links(argument_id, target_parameter_id, status) VALUES (?, ?, ?)");
   std::unordered_map<const Parameter *, std::int64_t> parameter_ids;
-  std::unordered_map<const Argument *, std::int64_t> argument_ids;
+  // Only local flows need reverse lookup. Cross-file links are streamed in
+  // insertion order, so no repository-wide map or vector of links is needed.
+  std::int64_t argument_count = 0;
 
   for (const auto &file : files) {
+    auto &count = totals[file.language];
+    ++count.files;
+    count.partial += file.has_errors ? 1 : 0;
+    count.definitions += static_cast<std::int64_t>(file.functions.size());
     const auto file_id = insert(add_file.get(), file.path, file.language, file.has_errors);
     for (const auto &function : file.functions) {
+      std::unordered_map<const Argument *, std::int64_t> argument_ids;
+      count.calls += static_cast<std::int64_t>(function.calls.size());
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
                                       function.column, function.end_line);
       for (const auto &parameter : function.parameters) {
@@ -233,6 +257,9 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
           const auto id =
               insert(add_argument.get(), call_id, argument.text, argument.position, argument.line,
                      argument.column, static_cast<std::int64_t>(argument.offset));
+          if (id != ++argument_count) {
+            throw QueryError("Unexpected argument index order.");
+          }
           argument_ids.emplace(&argument, id);
         }
       }
@@ -243,13 +270,22 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
     }
   }
 
-  for (const auto &link : links(files)) {
-    const auto argument_id = argument_ids.at(link.argument);
+  const auto add_totals = prepare(db, "INSERT INTO language_totals VALUES (?, ?, ?, ?, ?)");
+  for (const auto &[language, count] : totals) {
+    insert(add_totals.get(), language, count.files, count.definitions, count.calls, count.partial);
+  }
+
+  std::int64_t argument_id = 0;
+  visit_links(files, [&](const Link &link) {
+    ++argument_id;
     if (link.target != nullptr) {
       insert(add_link.get(), argument_id, parameter_ids.at(link.target), link.status);
     } else {
       insert(add_link.get(), argument_id, std::monostate{}, link.status);
     }
+  });
+  if (argument_count != argument_id) {
+    throw QueryError("Incomplete argument index.");
   }
 }
 
@@ -431,23 +467,220 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
 }
 } // namespace
 
-QueryEngine::QueryEngine(const std::vector<SourceFile> &files) {
+// Small indexes keep the original single-connection in-memory fast path.
+// For large repositories all readers open the same private temporary file.
+struct QueryEngine::Storage {
+  std::string directory;
+  std::string path;
+
+  Storage() {
+    const auto base = std::filesystem::absolute(std::filesystem::temp_directory_path());
+    directory = (base / "sourcequery-XXXXXX").string();
+    if (mkdtemp(directory.data()) == nullptr) {
+      throw QueryError("Could not create a private temporary index directory.");
+    }
+    path = directory + "/index.sqlite";
+  }
+  ~Storage() {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(directory, ignored);
+  }
+};
+
+namespace {
+bool use_disk(const std::vector<SourceFile> &files) {
+  if (files.size() >= 10'000) {
+    return true;
+  }
+  std::size_t rows = 0;
+  std::size_t text_bytes = 0;
+  for (const auto &file : files) {
+    for (const auto &function : file.functions) {
+      rows += 1 + function.parameters.size() + function.calls.size();
+      for (const auto &call : function.calls) {
+        rows += call.arguments.size();
+        for (const auto &argument : call.arguments) {
+          text_bytes += argument.text.size();
+        }
+      }
+      if (rows >= 100'000 || text_bytes >= 8 * 1024 * 1024) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+} // namespace
+
+void QueryEngine::protect() {
+  execute(db_, "PRAGMA query_only = ON;");
+  sqlite3_limit(db_, SQLITE_LIMIT_SQL_LENGTH, max_sql_bytes);
+  sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, max_value_bytes);
+  check(db_, sqlite3_set_authorizer(db_, authorize, nullptr));
+}
+
+// Keep the exact parsed snapshot for lazy lifecycle construction, even if
+// files on disk change before the first walk. All readers share one graph.
+struct QueryEngine::Lifetime {
+  std::once_flag ready;
+  std::vector<SourceFile> files;
+  std::unique_ptr<const LifecycleIndex> graph;
+
+  Result run(const LifecycleQuery &request) {
+    std::call_once(ready, [&] {
+      graph = std::make_unique<LifecycleIndex>(files);
+      std::vector<SourceFile>().swap(files);
+    });
+    LifecycleResult walk;
+    try {
+      walk = graph->walk(request.source, request.destination, request.depth);
+    } catch (const std::invalid_argument &error) {
+      throw QueryError(error.what());
+    }
+    const std::string verdict = request.destination.path.empty() ? "open"
+                                : walk.reached                  ? "reached"
+                                : walk.limited                  ? "limited"
+                                                                : "not observed";
+    Result result;
+    result.columns = {"id", "parent", "via", "hop", "kind", "symbol", "path", "line",
+                      "column", "function_name", "position", "branches", "status", "destination",
+                      "detail"};
+    // The walker appends a visit at first discovery. Preserve that predecessor
+    // even when another edge later leads back to the source or to a join.
+    struct Row {
+      const LifecycleVisit *node;
+      const LifecycleTransition *edge;
+      std::size_t bytes;
+      bool witness = false;
+    };
+    std::vector<Row> rows;
+    std::vector<std::vector<const LifecycleTransition *>> parents(walk.visits.size());
+    for (const auto &edge : walk.transitions) {
+      parents.at(edge.to).push_back(&edge);
+    }
+    std::size_t total = 0;
+    std::vector<std::size_t> first(walk.visits.size());
+    const auto append = [&](const LifecycleVisit &node, const LifecycleTransition *edge) {
+      const auto &point = node.point;
+      const auto bytes = point.kind.size() + point.symbol.size() + point.path.size() +
+                         point.function.size() + point.branches.size() + point.detail.size() +
+                         node.status.size() + verdict.size() + (edge ? edge->kind.size() : 6) + 48;
+      rows.push_back({&node, edge, bytes});
+      total += bytes;
+    };
+    for (const auto &node : walk.visits) {
+      first.at(node.id) = rows.size();
+      if (node.id == 0) {
+        append(node, nullptr);
+      }
+      for (const auto *edge : parents.at(node.id)) {
+        append(node, edge);
+      }
+    }
+    if (walk.reached && (rows.size() > max_rows || total > max_result_bytes)) {
+      // Keep one complete shortest explanation when a wide branch would
+      // otherwise hide the destination. Keep all IDs and other rows stable.
+      const auto destination = std::find_if(walk.visits.begin(), walk.visits.end(),
+                                            [](const auto &v) { return v.status == "destination"; });
+      if (destination == walk.visits.end()) {
+        throw QueryError("Lifecycle destination is missing from the walk.");
+      }
+      for (auto id = destination->id;;) {
+        auto &row = rows.at(first.at(id));
+        row.witness = true;
+        if (id == 0) {
+          break;
+        }
+        if (row.edge == nullptr || row.edge->from >= id) {
+          throw QueryError("Incomplete lifecycle path.");
+        }
+        id = row.edge->from;
+      }
+      std::stable_partition(rows.begin(), rows.end(), [](const Row &r) { return r.witness; });
+    }
+    std::size_t remaining = max_result_bytes;
+    for (const auto &row : rows) {
+      if (result.rows.size() == max_rows || row.bytes > remaining) {
+        if (row.witness) {
+          throw QueryError("The lifecycle path exceeds the result size limit.");
+        }
+        result.truncated = true;
+        return result;
+      }
+      remaining -= row.bytes;
+      const auto &node = *row.node;
+      const auto &point = node.point;
+      result.rows.push_back({
+          static_cast<std::int64_t>(node.id),
+          row.edge ? Value{static_cast<std::int64_t>(row.edge->from)} : Value{},
+          row.edge ? row.edge->kind : "source", static_cast<std::int64_t>(node.hop), point.kind,
+          point.symbol, point.path, point.line, point.column, point.function, point.position,
+          point.branches, node.status, verdict, point.detail});
+    }
+    result.truncated = walk.limited;
+    return result;
+  }
+};
+
+QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_shared<Lifetime>()) {
+  if (use_disk(files)) {
+    storage_ = std::make_shared<Storage>();
+  }
+  const char *name = storage_ ? storage_->path.c_str() : ":memory:";
   const int open_result =
-      sqlite3_open_v2(":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+      sqlite3_open_v2(name, &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
   try {
     check(db_, open_result);
+    // A failed build always discards the private index. It is never reopened
+    // after an interrupted build and no existing user data is modified.
+    if (storage_) {
+      execute(db_, "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;"
+                   "PRAGMA cache_size = -32768; PRAGMA temp_store = FILE;");
+    }
     execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
     execute(db_, index_schema);
     load_index(db_, files);
+    lifetime_->files = std::move(files);
     execute(db_, indexes);
-    execute(db_, "COMMIT; PRAGMA query_only = ON;");
-    sqlite3_limit(db_, SQLITE_LIMIT_SQL_LENGTH, max_sql_bytes);
-    sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, max_value_bytes);
-    check(db_, sqlite3_set_authorizer(db_, authorize, nullptr));
+    execute(db_, "COMMIT;");
+    protect();
   } catch (...) {
     sqlite3_close(db_);
     throw;
   }
+}
+
+QueryEngine::QueryEngine(ReaderTag, const QueryEngine &source)
+    : lifetime_(source.lifetime_), storage_(source.storage_) {
+  const char *name = storage_ ? storage_->path.c_str() : ":memory:";
+  const int flags = storage_ ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+  const int opened = sqlite3_open_v2(name, &db_, flags, nullptr);
+  try {
+    check(db_, opened);
+    if (!storage_) {
+      auto *copy = sqlite3_backup_init(db_, "main", source.db_, "main");
+      if (copy == nullptr) {
+        fail(db_, sqlite3_errcode(db_));
+      }
+      const int step = sqlite3_backup_step(copy, -1);
+      check(db_, sqlite3_backup_finish(copy));
+      if (step != SQLITE_DONE) {
+        fail(db_, step);
+      }
+    }
+    protect();
+  } catch (...) {
+    sqlite3_close(db_);
+    throw;
+  }
+}
+
+std::unique_ptr<QueryEngine> QueryEngine::reader() const {
+  if (sqlite3_threadsafe() == 0) {
+    throw QueryError("Concurrent queries require a thread-safe SQLite build.");
+  }
+  return std::unique_ptr<QueryEngine>(new QueryEngine(ReaderTag{}, *this));
 }
 
 QueryEngine::~QueryEngine() { sqlite3_close(db_); }
@@ -457,6 +690,9 @@ std::string QueryEngine::schema() { return index_schema; }
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto lookup = reference(sql, parameters)) {
     return std::move(*lookup);
+  }
+  if (auto walk = compile_lifecycle(sql, parameters)) {
+    return lifetime_->run(*walk);
   }
   if (auto navigation = compile_navigation(sql, parameters)) {
     return run_query(db_, navigation->sql, navigation->bindings);

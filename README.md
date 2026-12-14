@@ -34,6 +34,12 @@ that alias into `display(label)`. Run one statement with `-q`, or
 start the shell with a directory as its first argument. Without arguments,
 `build/sourcequery` opens the current directory.
 
+Run several checks against one index with a query pack.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql --jobs 2
+```
+
 Supply `DEPTH` to follow a parameter across resolved calls. This trace
 starts at `greet(name)` in `compose.js`, follows `addSalutation(person)` in
 `salutation.js`, and ends at `frame(text)` in `frame.js`.
@@ -45,6 +51,18 @@ build/sourcequery examples/forwarding \
 
 See the [query guide](docs/querying.md) for navigation commands, named bindings,
 schema joins, and the scope and stop statuses of parameter tracing.
+
+## Follow a returned value
+
+Open the [lifecycle example](docs/lifecycle.md) to follow a parameter into
+a helper, back through a returned alias and across two branches. You can
+start at a parameter, local assignment, call result or argument and select
+a destination by exact file, line and UTF-8 byte column.
+
+```sh
+build/sourcequery examples/lifecycle \
+  -q "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22"
+```
 
 ## Reading a trace
 
@@ -84,8 +102,8 @@ program behavior and whether the path can execute.
 
 ## Development
 
-The [native implementation](native/) uses Tree-sitter for syntax and an
-in-memory SQLite index for queries. Build the tests with `make tests` and
+The [native implementation](native/) uses Tree-sitter for syntax and a
+temporary SQLite index for queries. Build the tests with `make tests` and
 run them with `utils/run_unit.sh` and `utils/run_smoke.sh`. The example tours
 cover [native navigation](examples/greetings/navigation.sql),
 [local tracing](examples/greetings/tour.sql) and

@@ -185,6 +185,16 @@ auto end(TSNode node) -> std::size_t { return ts_node_end_byte(node); }
 auto line(TSNode node) -> int { return static_cast<int>(ts_node_start_point(node).row) + 1; }
 auto column(TSNode node) -> int { return static_cast<int>(ts_node_start_point(node).column) + 1; }
 
+auto result_call(TSNode value) -> std::optional<CallSite> {
+  while (type(value) == "parenthesized_expression") {
+    value = first_named(value);
+  }
+  if (type(value) != "call_expression" || ts_node_has_error(value)) {
+    return std::nullopt;
+  }
+  return CallSite{start(value), end(value)};
+}
+
 auto join(const Names &names, std::size_t limit) -> std::string {
   std::string result;
   for (std::size_t index = 0; index < limit; ++index) {
@@ -578,6 +588,9 @@ private:
 
   auto call(TSNode node, TSNode callee, TSNode list) const -> Call {
     Call result{std::string(text(callee)), line(node), column(node), {}};
+    result.offset = start(node);
+    result.end_offset = end(node);
+    result.branches = lifecycle_syntax::branches(node);
     const auto target = path(callee);
     result.supported = !target.empty();
     if (type(callee) == "selector_expression" && !target.empty()) {
@@ -621,7 +634,7 @@ private:
   }
 
   void assign(Function &function, TSNode target, TSNode value, std::size_t offset,
-              std::size_t scope = 0, bool compound = false) const {
+              std::size_t scope = 0, bool compound = false, TSNode context = {}) const {
     if (ts_node_is_null(target) || ts_node_is_missing(target)) {
       return;
     }
@@ -633,7 +646,10 @@ private:
     if (compound && std::find(references.begin(), references.end(), name) == references.end()) {
       references.insert(references.begin(), name);
     }
-    function.assignments.push_back({std::move(name), std::move(references), offset, scope});
+    function.assignments.push_back({std::move(name), std::move(references), offset, scope,
+                                    line(target), column(target),
+                                    compound ? std::nullopt : result_call(value),
+                                    lifecycle_syntax::branches(prefer(context, target))});
   }
 
   void c_assignments(TSNode node, Function &function) const {
@@ -680,6 +696,7 @@ private:
     const auto kind = type(node);
     auto value = TSNode{};
     auto simple = TSNode{};
+    auto context = TSNode{};
     auto offset = end(node);
     std::size_t scope = 0;
     if (kind == "let_declaration") {
@@ -693,6 +710,7 @@ private:
       }
       offset = start(body);
       scope = end(body);
+      context = body;
     } else if (kind == "match_arm") {
       const auto body = field(node, "value");
       if (ts_node_is_null(body)) {
@@ -713,6 +731,7 @@ private:
         return;
       }
       scope = end(body);
+      context = body;
     } else {
       return;
     }
@@ -721,7 +740,8 @@ private:
     std::unordered_set<std::string_view> names;
     for (const auto binding : bindings) {
       if (names.insert(text(binding)).second) {
-        assign(function, binding, ts_node_eq(binding, simple) ? value : TSNode{}, offset, scope);
+        assign(function, binding, ts_node_eq(binding, simple) ? value : TSNode{}, offset, scope,
+               false, context);
       }
     }
   }
@@ -776,6 +796,72 @@ private:
     }
   }
 
+  auto return_value(TSNode node, TSNode value) const -> ReturnValue {
+    if (type(value) == "expression_list") {
+      const auto values = named_children(value);
+      if (values.size() == 1) {
+        value = values.front();
+      }
+    }
+    const auto expression = prefer(value, node);
+    return {
+        line(node),         column(node),       ts_node_is_null(value) ? end(node) : start(value),
+        identifiers(value), result_call(value), lifecycle_syntax::branches(expression),
+        end(expression)};
+  }
+
+  void explicit_return(TSNode child, TSNode definition, Function &function) const {
+    lifecycle_syntax::returned_expressions(first_named(child), [&](TSNode value) {
+      auto site = return_value(child, value);
+      if (file_->language == "go" && ts_node_is_null(value)) {
+        for (const auto result : named_children(field(definition, "result"))) {
+          for (const auto name : fields(result, "name")) {
+            if (text(name) != "_") {
+              site.identifiers.emplace_back(text(name));
+            }
+          }
+        }
+      }
+      function.returns.push_back(std::move(site));
+    });
+  }
+
+  void rust_tail_returns(TSNode body, Function &function) const {
+    Nodes pending{body};
+    while (!pending.empty()) {
+      const auto value = pending.back();
+      pending.pop_back();
+      const auto kind = type(value);
+      if (kind == "block") {
+        const auto children = named_children(value);
+        if (!children.empty()) {
+          pending.push_back(children.back());
+        }
+      } else if (kind == "expression_statement") {
+        const auto count = ts_node_child_count(value);
+        if (count > 0 && type(ts_node_child(value, count - 1)) != ";") {
+          pending.push_back(first_named(value));
+        }
+      } else if (kind == "if_expression") {
+        if (const auto alternative = field(value, "alternative"); !ts_node_is_null(alternative)) {
+          pending.push_back(first_named(alternative));
+          pending.push_back(field(value, "consequence"));
+        }
+      } else if (kind == "match_expression") {
+        const auto arms = named_children(field(value, "body"));
+        for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) {
+          pending.push_back(field(*arm, "value"));
+        }
+      } else if (!kind.empty() &&
+                 !is_one_of(kind, {"return_expression", "let_declaration", "empty_statement",
+                                   "break_expression", "continue_expression", "loop_expression",
+                                   "while_expression", "for_expression", "macro_invocation"}) &&
+                 kind.find("_item") == std::string_view::npos) {
+        function.returns.push_back(return_value(value, value));
+      }
+    }
+  }
+
   void gather_body(TSNode node, Function &function, const Names &scope) const {
     std::vector<std::pair<std::size_t, Names>> sites;
     walk(
@@ -790,6 +876,9 @@ private:
             }
           }
           assignments(child, function);
+          if (is_one_of(type(child), {"return_statement", "return_expression"})) {
+            explicit_return(child, node, function);
+          }
         },
         [](std::string_view kind) {
           return is_definition(kind) || is_anonymous_function(kind) || kind == "macro_invocation";
@@ -797,6 +886,13 @@ private:
     std::stable_sort(
         function.assignments.begin(), function.assignments.end(),
         [](const Assignment &left, const Assignment &right) { return left.offset < right.offset; });
+    if (file_->language == "rust") {
+      rust_tail_returns(field(node, "body"), function);
+      std::stable_sort(function.returns.begin(), function.returns.end(),
+                       [](const ReturnValue &left, const ReturnValue &right) {
+                         return left.offset < right.offset;
+                       });
+    }
     suppress_shadowed(node, function, sites, scope);
   }
 

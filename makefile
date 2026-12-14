@@ -43,13 +43,14 @@ tests: unit smoke
 unit: $(UNIT_TESTS)
 smoke: $(SMOKE_TEST)
 
-$(BIN): LDLIBS += $(SQLITE_LIBS)
+$(BIN): LDLIBS += $(SQLITE_LIBS) -pthread
 $(BIN): $(SRC_OBJS) $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(BUILD)/tests/unit/args_test: $(OBJ)/tests/unit/args_test.o $(OBJ)/args.o $(GTEST_OBJS)
 $(BUILD)/tests/unit/utils_test: $(OBJ)/tests/unit/utils_test.o $(OBJ)/utils.o $(OBJ)/scf.o $(GTEST_OBJS)
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
+$(OBJ)/native/pack.o: CXXFLAGS += -pthread
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): | $(GRAMMARS_READY)
 $(BUILD)/tests/unit/native_test: $(NATIVE_TEST_OBJS) $(NATIVE_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
 $(BUILD)/tests/unit/native_test: LDLIBS += $(SQLITE_LIBS)
@@ -90,7 +91,7 @@ $(BENCHMARK_OBJ): CPPFLAGS += $(NATIVE_CPPFLAGS)
 $(BENCHMARK_OBJ): | $(GRAMMARS_READY)
 $(BENCHMARK): $(BENCHMARK_OBJ) $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	@mkdir -p $(@D)
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) $(SQLITE_LIBS) -o $@
+	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) -o $@
 
 .PHONY: benchmark
 benchmark: $(BENCHMARK) $(BIN)
