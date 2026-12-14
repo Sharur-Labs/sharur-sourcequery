@@ -39,6 +39,13 @@ build/sourcequery examples/forwarding \
   -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
 ```
 
+Use `LOCATE 'py/greetings.py' LINE 7;` in the greetings shell to see the
+enclosing function, the call on that line and its arguments. After editing
+the file, run `.reload` to update the index while keeping named bindings.
+
+For offline migration guidance on a known API, use
+`build/sourcequery -q "DANGEROUS 'snprintf'"`. This works outside a checkout.
+
 See the [query guide](docs/querying.md) for named bindings, schema joins,
 the scope of parameter tracing and the stop statuses.
 

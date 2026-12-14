@@ -1,4 +1,5 @@
 #include "trace.hpp"
+#include "reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -330,5 +331,31 @@ ORDER BY functions.line, functions.column, functions.end_line, functions.id,
          calls.column, calls.id, arguments.position, arguments.id
 )sql",
                     std::move(bindings), false};
+}
+
+// The one-shot CLI can answer reference questions before opening an index.
+// Use the same parser in the shell so bindings and quoting work identically.
+std::optional<Result> QueryEngine::reference(std::string_view input, const Bindings &parameters) {
+  if (input.size() > max_sql_bytes) {
+    throw QueryError("Query must be at most 100,000 bytes.");
+  }
+  if (input.find('\0') != std::string_view::npos) {
+    throw QueryError("Query contains a null byte.");
+  }
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "DANGEROUS")) {
+    return std::nullopt;
+  }
+  const auto name = read_text(lexer.next(), parameters, "DANGEROUS");
+  auto token = lexer.next();
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end || name.empty() || name.size() > 256 ||
+      name.find_first_not_of(" \t\n\r\f\v") == std::string::npos ||
+      name.find('\0') != std::string::npos) {
+    throw QueryError("DANGEROUS expects one API name of 1 to 256 bytes, e.g. DANGEROUS 'strcpy'.");
+  }
+  return api_reference(name);
 }
 } // namespace sq

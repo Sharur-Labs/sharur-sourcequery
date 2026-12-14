@@ -5,7 +5,7 @@ C++17 compiler and the SQLite development package. Open a local directory
 with `build/sourcequery PATH`. The default directory is `.`. Use
 `build/sourcequery --help` to see the query options.
 
-Each invocation builds an in-memory index from source files. The index uses
+The shell and source queries build an in-memory index from source files. The index uses
 relative paths with forward slashes and supports Python, JavaScript (including
 JSX), TypeScript, TSX, C, C++, Rust and Go. Extension matching is
 case-insensitive. Ambiguous `.h` headers use the C++ parser. Sourcequery skips
@@ -16,6 +16,31 @@ reports and skips unreadable files, files larger than 4 MiB and source or
 paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
+
+## Look up an API by name
+
+Use `DANGEROUS` for an offline reference on a known API. In the shell, enter
+one exact, case-sensitive name as a single-quoted string or a text binding.
+
+```sql
+DANGEROUS 'snprintf';
+DANGEROUS 'dangerouslySetInnerHTML';
+```
+
+The result explains a risk, suggests a migration, lists cases to test and
+links to documentation. For example, a bounded formatting call can still
+truncate output. The React prop `dangerouslySetInnerHTML` has its own entry
+and accepts the alias `dangerousinnerhtml`. The DOM property `innerHTML`
+has different semantics.
+
+A one-shot lookup skips indexing, even if a path was supplied.
+
+```sh
+build/sourcequery --param api=strcpy -q 'DANGEROUS :api'
+```
+
+This is a curated reference. A match says nothing about how a particular
+project uses the API. An unknown name returns a coverage note.
 
 ## Look up definitions and callers
 

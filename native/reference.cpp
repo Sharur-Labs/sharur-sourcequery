@@ -141,8 +141,8 @@ Result api_reference(std::string_view name) {
   if (name == "dangerousinnerhtml") {
     name = "dangerouslySetInnerHTML";
   }
-  const auto entry = std::find_if(entries.begin(), entries.end(),
-                                  [&](const Entry &item) { return item.name == name; });
+  const decltype(entries)::const_iterator entry = std::find_if(
+      entries.begin(), entries.end(), [&](const Entry &item) { return item.name == name; });
   Result result{{"section", "guidance"}, {}};
   const auto add = [&](std::string_view section, std::string_view guidance) {
     if (!guidance.empty()) {

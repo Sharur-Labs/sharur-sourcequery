@@ -31,11 +31,12 @@ Query a local source directory. PATH defaults to the current directory.
   --help                Show this help
   --version             Show the program version
 
+Look up an API offline with -q "DANGEROUS 'strcpy'".
 A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
 Use --help for the shell and --param NAME=VALUE for named bindings.
 )";
 constexpr auto shell_help =
-    R"(End each SELECT, WITH, TRACE PARAMETER or LOCATE statement with a semicolon.
+    R"(End each SELECT, WITH, TRACE PARAMETER, LOCATE or DANGEROUS statement with a semicolon.
 
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.
@@ -46,6 +47,9 @@ Try TRACE PARAMETER 'name' IN 'greet' TO 'display';
 LOCATE value LINE n
 Find functions containing a positive source line and arguments of calls starting there.
 Use an exact index-relative path, for example LOCATE 'py/greetings.py' LINE 7;
+
+DANGEROUS value
+Look up migration guidance for one API by exact name, e.g. DANGEROUS 'strcpy';
 
 .schema             Show the tables and columns
 .reload             Rebuild the index and keep bindings
@@ -663,12 +667,18 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   try {
-    const auto root = std::filesystem::canonical(options.path);
-    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
     if (options.query) {
       if (!detail::valid_utf8(*options.query)) {
         throw QueryError("query must be valid UTF-8");
       }
+      if (const auto answer = QueryEngine::reference(*options.query, options.bindings)) {
+        print_result(output, errors, *answer);
+        return 0;
+      }
+    }
+    const auto root = std::filesystem::canonical(options.path);
+    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
+    if (options.query) {
       print_result(output, errors, engine->query(*options.query, options.bindings));
       return 0;
     }

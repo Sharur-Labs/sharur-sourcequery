@@ -272,4 +272,35 @@ TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadc
   EXPECT_EQ(filtered.output.find("Hop 1"), std::string::npos);
   EXPECT_EQ(filtered.output.find("preview.js"), std::string::npos);
 }
+
+TEST_F(NativeCliTest, ReferenceWorksWithoutOpeningAnIndex) {
+  const auto root = root_;
+  root_ /= "absent";
+  const auto one = invoke({"-q", "/* docs */ DaNgErOuS 'strcpy'; -- note"});
+  root_ = root;
+  ASSERT_EQ(one.status, 0) << one.errors;
+  EXPECT_TRUE(one.errors.empty());
+  EXPECT_NE(one.output.find("strcpy"), std::string::npos);
+  const auto bound = invoke({"--param", "api=strcpy", "-q", "DANGEROUS :api"});
+  ASSERT_EQ(bound.status, 0) << bound.errors;
+  EXPECT_EQ(bound.output, one.output);
+  const auto shell = invoke({}, ".param api=strcpy\nDANGEROUS\n :api;\n.quit\n");
+  ASSERT_EQ(shell.status, 0) << shell.errors;
+  EXPECT_EQ(shell.output, one.output);
+}
+
+TEST_F(NativeCliTest, ReferenceRequiresOneTextNameAndAllowsShellRecovery) {
+  for (const auto *statement :
+       {"DANGEROUS", "DANGEROUS strcpy", "DANGEROUS ''", "DANGEROUS '  '", "DANGEROUS :missing",
+        "DANGEROUS :number", "DANGEROUS 'strcpy' extra", "DANGEROUS 'strcpy'; SELECT 1"}) {
+    const auto result = invoke({"--param", "number=1", "-q", statement});
+    EXPECT_EQ(result.status, 1) << statement;
+    EXPECT_FALSE(result.errors.empty()) << statement;
+    EXPECT_TRUE(result.output.empty()) << statement;
+  }
+  const auto shell = invoke({}, "DANGEROUS; SELECT 'still working';\n");
+  EXPECT_EQ(shell.status, 1);
+  EXPECT_NE(shell.errors.find("DANGEROUS"), std::string::npos);
+  EXPECT_NE(shell.output.find("still working"), std::string::npos);
+}
 } // namespace

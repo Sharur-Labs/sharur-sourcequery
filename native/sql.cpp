@@ -107,7 +107,6 @@ CREATE INDEX flows_by_argument ON _flow_edges(argument_id);
 
 constexpr std::size_t max_rows = 1'000;
 constexpr std::size_t max_result_bytes = std::size_t{8} * 1024 * 1024;
-constexpr int max_sql_bytes = 100'000;
 constexpr int max_value_bytes = 4 * 1024 * 1024;
 constexpr int step_interval = 1'000;
 constexpr int max_step_checks = 10'000;
@@ -345,7 +344,7 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
   const char *tail = nullptr;
   auto statement = prepare(db, sql, &tail);
   if (!statement || sqlite3_column_count(statement.get()) == 0) {
-    throw QueryError("Enter a SELECT query, TRACE command, or LOCATE command.");
+    throw QueryError("Enter a SELECT, WITH, TRACE, LOCATE or DANGEROUS statement.");
   }
   const auto trailing_size = static_cast<std::size_t>(sql.data() + sql.size() - tail);
   if (trailing_size != 0 && prepare(db, std::string_view(tail, trailing_size))) {
@@ -424,11 +423,8 @@ QueryEngine::~QueryEngine() { sqlite3_close(db_); }
 std::string QueryEngine::schema() { return index_schema; }
 
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
-  if (sql.size() > max_sql_bytes) {
-    throw QueryError("Query must be at most 100,000 bytes.");
-  }
-  if (sql.find('\0') != std::string_view::npos) {
-    throw QueryError("Query contains a null byte.");
+  if (auto lookup = reference(sql, parameters)) {
+    return std::move(*lookup);
   }
   if (auto trace = compile_trace(sql, parameters)) {
     return run_query(db_, trace->sql, trace->bindings, trace->cross_trace);
@@ -437,7 +433,7 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return run_query(db_, locate->sql, locate->bindings, locate->cross_trace);
   }
   if (sql.empty()) {
-    throw QueryError("Enter a SELECT query, TRACE command, or LOCATE command.");
+    throw QueryError("Enter a SELECT, WITH, TRACE, LOCATE or DANGEROUS statement.");
   }
   return run_query(db_, sql, parameters, false);
 }
