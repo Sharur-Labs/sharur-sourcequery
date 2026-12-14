@@ -82,3 +82,14 @@ $(GTEST_TARBALL):
 	echo '$(GTEST_SHA256)  $@' | sha256sum --check --quiet -
 
 -include $(SRC_OBJS:.o=.d) $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+
+# Optional post-v0.1 native desktop client. The CLI has no Qt dependency.
+GUI_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard gui/*.cpp))
+QT_MODULES := Qt6Widgets Qt6Concurrent
+.PHONY: gui
+gui: $(BUILD)/sourcequery-gui
+$(GUI_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS) $(shell pkg-config --cflags $(QT_MODULES))
+$(GUI_OBJS): CXXFLAGS += -fPIC
+$(BUILD)/sourcequery-gui: $(GUI_OBJS) $(NATIVE_OBJS) $(GRAMMAR_LIB)
+	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) $(shell pkg-config --libs $(QT_MODULES)) -o $@
+-include $(GUI_OBJS:.o=.d)
