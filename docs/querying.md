@@ -1,8 +1,9 @@
 # Querying a local repository
 
-Install Sourcequery from the checkout with `python -m pip install -e .`,
-using Python 3.10 or later. Open a local directory with `sourcequery PATH`
-or `python -m sourcequery PATH`. The default directory is `.`.
+Build Sourcequery from the checkout with `make` using a C compiler, a
+C++17 compiler and the SQLite development package. Open a local directory
+with `build/sourcequery PATH`. The default directory is `.`. Use
+`build/sourcequery --help` to see the query options.
 
 Each invocation builds an in-memory index from source files. The index uses
 relative paths with forward slashes and supports Python, JavaScript (including
@@ -22,7 +23,7 @@ semicolon or continue it over multiple lines. You can run one statement with
 `-q`/`--query` or feed multiple UTF-8 statements into standard input.
 
 ```sh
-sourcequery examples/greetings < examples/greetings/tour.sql
+build/sourcequery examples/greetings < examples/greetings/tour.sql
 ```
 
 List function definitions by name.
@@ -47,18 +48,22 @@ ORDER BY files.path, calls.line;
 ```
 
 Calls store their callee expression as written, such as `display` or
-`console.log`. Name searches may return several definitions or call sites
-because the index does not resolve imports, types or runtime dispatch.
+`console.log`. Exact name searches may return several definitions or call
+sites. To inspect an argument-to-parameter link, use `argument_links` or
+trace with `DEPTH`.
 
 ## Follow a named parameter into call arguments
 
 ```text
-TRACE PARAMETER value [IN value] [TO value] [LIMIT n]
+TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 ```
 
 Values are single-quoted strings or named bindings such as `:parameter`.
-`IN` filters by exact function name, `TO` filters by exact callee expression
-and `LIMIT` accepts a nonnegative integer. For example,
+`IN` selects an exact origin function name and `FILE` selects an exact
+origin path relative to the index root, such as `src/compose.js`. `TO`
+filters output by exact callee expression and `LIMIT` accepts a
+nonnegative integer. With `DEPTH` omitted, the trace stays within its
+origin function. For example,
 `TRACE PARAMETER 'name' IN 'greet' TO 'display';` shows where a call to
 `display` receives an argument based on `greet`'s `name` parameter. It
 returns the path, function, parameter, aliases, callee, argument position,
@@ -71,7 +76,7 @@ and JSON-quoted strings are decoded as scalar values. Plain text such as
 `greet` binds as a string.
 
 ```sh
-sourcequery examples/greetings --param parameter=name --param caller=greet \
+build/sourcequery examples/greetings --param parameter=name --param caller=greet \
   -q 'TRACE PARAMETER :parameter IN :caller'
 ```
 
@@ -87,6 +92,36 @@ WHERE parameter = :parameter AND function_name = :caller
 ORDER BY path, call_line, argument_position;
 ```
 
+### Follow calls across files
+
+Supply `DEPTH` from 1 to 16 to follow statically resolved calls and
+their argument-to-parameter bindings. The origin's local calls count as
+hop 1. The shell groups each hop into a record with the origin, call site,
+argument, destination when resolved, status and breadcrumbs. A breadcrumb
+shows the call's source location and argument position, such as
+`compose.js:5:12[argument 1]`.
+
+```sh
+build/sourcequery examples/forwarding < examples/forwarding/tour.sql
+```
+
+`compose.js` and `preview.js` both define `greet(name)`. The tour uses
+`FILE 'compose.js'` to select its origin and follows `name` into
+`addSalutation(person)` in `salutation.js`, then into `frame(text)` in
+`frame.js`. In the last statement, `TO 'frame'` shows the second hop.
+Its breadcrumbs still include the call to `addSalutation`.
+
+| Status | Meaning |
+| --- | --- |
+| `resolved` | The destination parameter has tracked forwarding and the trace can continue |
+| `terminal` | The destination parameter has no tracked forwarding |
+| `cycle` | The destination parameter already appears on this path |
+| `depth_limit` | Continuing would exceed the requested depth |
+| `ambiguous` | More than one target matched |
+| `unresolved` | No target could be located |
+| `unsupported` | The resolver could not model this call |
+| `unmapped` | The target was located, but a parameter binding was uncertain |
+
 ### Scope of the index
 
 Sourcequery indexes named function and method definitions and the explicit
@@ -100,11 +135,24 @@ The tracer follows parameter references and recognized local assignments in
 source order within each function. This includes direct arguments and alias
 chains such as `label = name` followed by `display(label)`. Branches and
 loops can lead to extra or missing matches because the tracer works from
-source order. Rust `match` arm pattern and guard bindings are outside the
-modeled local scopes. The tracer does not infer parameter references through
-return values, runtime dispatch, destructuring, member or subscript mutation,
+source order. Recognized Rust `match` arm pattern bindings shadow outer
+names in that arm's guard and body. The tracer does not infer parameter
+references through return values, runtime dispatch, destructuring, member or subscript mutation,
 or the results of calls. Calls nested inside an argument get their own call
-rows. Macro expansion and cross-function propagation are outside the trace.
+rows. Macro expansion is outside the trace.
+
+Cross-file resolution uses syntax from the indexed files. Python follows
+supported imports of local modules, including package-relative imports.
+Python functions defined inside a module-level conditional can appear in
+definition searches. The resolver excludes them as call targets because
+their availability depends on the condition.
+JavaScript and TypeScript follow supported static imports with relative
+paths and named, default or namespace bindings. C and C++ use eligible
+free-function definitions and account for file-local names and ambiguity.
+Rust supports selected module paths and `use` bindings. Go resolves
+same-package functions and supported directory-relative package imports.
+Dynamic calls, arbitrary package resolution, overload selection and type
+inference are outside this model.
 
 ## Schema
 
@@ -115,6 +163,7 @@ rows. Macro expansion and cross-function propagation are outside the trace.
 | `parameters` | `id`, `function_id`, `name`, `position`, `line`, `column` |
 | `calls` | `id`, `function_id`, `callee`, `line`, `column` |
 | `arguments` | `id`, `call_id`, `text`, `position`, `line`, `column`, `offset` |
+| `argument_links` | `argument_id`, `target_parameter_id`, `status` |
 | `flows` | `path`, `language`, `function_name`, `function_line`, `parameter`, `parameter_position`, `callee`, `call_line`, `argument`, `argument_position`, `via`, `file_id`, `function_id`, `parameter_id`, `call_id`, `argument_id` |
 
 IDs apply to a single index. Lines, byte columns and parameter or argument
@@ -124,18 +173,23 @@ direct references and lists recognized aliases separated by ` -> ` for
 indirect references. When several paths exist, the tracer reports a shortest
 one, breaking ties by reference order in the expression.
 
+`argument_links` records call-argument resolution before trace depth and
+cycle checks. Its target ID is set for `resolved` links and joins to
+`parameters.id`.
+
 The engine accepts statements up to 100,000 UTF-8 bytes. During query
 execution it checks two limits, two seconds of elapsed time and roughly
-ten million SQLite virtual machine instructions. When Python exposes
-SQLite's limit API, SQLite values and encoded rows are limited to 4 MiB.
+ten million SQLite virtual machine instructions. SQLite values and encoded
+rows are limited to 4 MiB.
 
 The shell returns up to 1,000 rows and 8 MiB of result values per
 statement. It reports result truncation on standard error, abbreviates
 cells longer than 120 characters with `…` and escapes control characters.
 Add `WHERE`, `ORDER BY` and `LIMIT` to narrow large results.
 
-## Run the Python tests
+## Run the tests
 
 ```sh
-python -m unittest discover -s tests/python
+utils/run_unit.sh
+utils/run_smoke.sh
 ```

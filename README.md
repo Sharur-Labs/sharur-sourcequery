@@ -2,18 +2,19 @@
 
 Sharur Sourcequery indexes a local repository so you can find function
 definitions, inspect call sites and follow named parameters into call
-arguments. The Python CLI supports Python, JavaScript, TypeScript, TSX, C,
+arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
 C++, Rust and Go.
 
-## Python quickstart
+## Quickstart
 
-Install with Python 3.10 or later and open the included example repository.
+Build with a C compiler, a C++17 compiler, GNU make, SQLite development
+headers and libraries, and `curl`, `sha256sum` and `tar` to fetch and
+verify the pinned Tree-sitter sources. On Debian or Ubuntu, the SQLite
+development package is `libsqlite3-dev`.
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e .
-sourcequery examples/greetings
+make
+build/sourcequery examples/greetings
 ```
 
 At the `sourcequery>` prompt, use `.schema` to list the tables and `.help`
@@ -25,12 +26,21 @@ TRACE PARAMETER 'name' IN 'greet';
 ```
 
 The trace shows where `greet(name)` assigns `name` to `label` and passes
-that alias into `display(label)`. To run the same trace from a script, use
-`sourcequery examples/greetings -q "TRACE PARAMETER 'name' IN 'greet'"`.
-Run against your code by passing its directory as the first argument.
+that alias into `display(label)`. Run one statement with `-q`, or
+start the shell with a directory as its first argument. Without arguments,
+`build/sourcequery` opens the current directory.
 
-See the [Python query guide](docs/querying.md) for schema joins, named bindings
-and the scope of parameter tracing.
+Supply `DEPTH` to follow a parameter across resolved calls. This trace
+starts at `greet(name)` in `compose.js`, follows `addSalutation(person)` in
+`salutation.js`, and ends at `frame(text)` in `frame.js`.
+
+```sh
+build/sourcequery examples/forwarding \
+  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
+```
+
+See the [query guide](docs/querying.md) for named bindings, schema joins,
+the scope of parameter tracing and the stop statuses.
 
 ## Taint analysis and security review
 
@@ -39,18 +49,19 @@ untrusted data to places where the program uses it. Sourcequery lets you
 choose a parameter to follow and see which call arguments reference it,
 including through local assignments.
 
-`TRACE` works within a single function in source order. It can miss paths or
-show paths that never run. Check the surrounding control flow, validation and
-callee behavior before drawing a security conclusion. A match alone cannot
-establish a vulnerability.
+`TRACE` follows local assignments in source order and can continue through
+modeled calls when you supply `DEPTH`. It can miss paths or show paths that
+never run. Assessing a potential vulnerability requires checking the wider
+program behavior and whether the path can execute.
 
 ## Development
 
-The [Python package](sourcequery/) uses Tree-sitter for syntax and an
-in-memory SQLite index for queries. After installation, run the tests with
-`python -m unittest discover -s tests/python`. The tests include a
-[guided tour](examples/greetings/tour.sql) of the eight example files.
+The [native implementation](native/) uses Tree-sitter for syntax and an
+in-memory SQLite index for queries. Build the tests with `make tests` and
+run them with `utils/run_unit.sh` and `utils/run_smoke.sh`. The example tours
+cover [local tracing](examples/greetings/tour.sql) and
+[multi-file tracing](examples/forwarding/tour.sql).
 
-The [C++ prototype](docs/cpp-prototype.md) has its own build, tests and
-command-line options. Its executable, `build/sourcequery`, walks directories
-and prints configuration. Use the Python command above for the query shell.
+The [legacy C++ prototype options](docs/cpp-prototype.md) are available
+through the same executable. Put a legacy option such as `--input-dir`
+or `--host` first to use its argument parser. Use `--help` for the query CLI.

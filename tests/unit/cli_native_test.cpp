@@ -1,0 +1,186 @@
+#include "native/cli.hpp"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+namespace fs = std::filesystem;
+
+struct Invocation {
+  int status;
+  std::string output;
+  std::string errors;
+};
+
+class NativeCliTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    const auto *info = ::testing::UnitTest::GetInstance()->current_test_info();
+    root_ =
+        fs::temp_directory_path() / "sourcequery-tests" / info->test_suite_name() / info->name();
+    fs::remove_all(root_);
+    fs::create_directories(root_);
+  }
+
+  void TearDown() override { fs::remove_all(root_); }
+
+  void write(const fs::path &relative, const std::string &source) const {
+    fs::create_directories((root_ / relative).parent_path());
+    std::ofstream(root_ / relative, std::ios::binary) << source;
+  }
+
+  Invocation invoke(std::vector<std::string> arguments, const std::string &script = {}) const {
+    arguments.insert(arguments.begin(), {"sourcequery", root_.string()});
+    std::vector<char *> argv;
+    for (auto &argument : arguments) {
+      argv.push_back(argument.data());
+    }
+    std::istringstream input(script);
+    std::ostringstream output;
+    std::ostringstream errors;
+    const auto status = sq::run(static_cast<int>(argv.size()), argv.data(), input, output, errors);
+    return {status, output.str(), errors.str()};
+  }
+
+  void write_greetings() const {
+    write("compose.js", "import { addSalutation } from './salutation.js';\n"
+                        "function greet(name) {\n"
+                        "  const recipient = name;\n"
+                        "  return addSalutation(recipient);\n"
+                        "}\n");
+    write("salutation.js", "import { frame } from './frame.js';\n"
+                           "export function addSalutation(person) {\n"
+                           "  const message = 'Hello, ' + person;\n"
+                           "  return frame(message);\n"
+                           "}\n");
+    write("frame.js", "export function frame(text) { return '[' + text + ']'; }\n");
+    write("preview.js", "import { frame } from './frame.js';\n"
+                        "function greet(name) { return frame(name); }\n");
+  }
+
+  fs::path root_;
+};
+
+TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
+  const auto help = invoke({"--help"});
+  EXPECT_EQ(help.status, 0);
+  EXPECT_NE(help.output.find("--version"), std::string::npos);
+  EXPECT_NE(help.output.find("-h ADDRESS or -p NUMBER"), std::string::npos);
+
+  const auto version = invoke({"--version"});
+  EXPECT_EQ(version.status, 0);
+  EXPECT_EQ(version.output, "sourcequery 0.1\n");
+  EXPECT_TRUE(version.errors.empty());
+}
+
+TEST_F(NativeCliTest, PipedStatementsAndBindings) {
+  const auto result = invoke({}, ".help\n"
+                                 ".param title=blue;berry\n"
+                                 ".param count=42\n"
+                                 "/* start */ SELECT :title || ';pie' AS title,\n"
+                                 "    :count + 1 AS total /* end */; SELECT 'second' AS label;\n"
+                                 ".params\n"
+                                 ".unset title\n"
+                                 ".quit\n"
+                                 "SELECT 'ignored';\n");
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  EXPECT_NE(result.output.find("[FILE value] [TO value] [DEPTH n]"), std::string::npos);
+  EXPECT_NE(result.output.find("TRACE PARAMETER 'name' IN 'greet' TO 'display';"),
+            std::string::npos);
+  EXPECT_NE(result.output.find("blue;berry;pie  43"), std::string::npos);
+  EXPECT_NE(result.output.find("second"), std::string::npos);
+  EXPECT_NE(result.output.find("title = blue;berry"), std::string::npos);
+  EXPECT_EQ(result.output.find("ignored"), std::string::npos);
+  EXPECT_EQ(result.output.find("sourcequery>"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, DecodesScalarsAndPreservesTextBindings) {
+  const auto result =
+      invoke({"--param", "label=\"caf\\u00e9\\n\"", "--param", "amount=1.25e1", "--param",
+              "enabled=true", "--param", "missing=null", "--param", "code=0042", "-q",
+              "SELECT :label, :amount, :enabled, :missing, :code"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_NE(result.output.find("café\\x0a"), std::string::npos);
+  EXPECT_NE(result.output.find("12.5"), std::string::npos);
+  EXPECT_NE(result.output.find("NULL"), std::string::npos);
+  EXPECT_NE(result.output.find("0042"), std::string::npos);
+  const auto invalid = invoke({"--param", "invalid name=value", "-q", "SELECT 1"});
+  EXPECT_EQ(invalid.status, 2);
+  EXPECT_NE(invalid.errors.find("NAME=VALUE"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, MalformedInputDoesNotStopFollowingQueries) {
+  std::string script = "SELECT\n\"";
+  script += static_cast<char>(0xff);
+  script += "\";\nSELECT missing FROM files;\nSELECT 42 AS answer;\n";
+  const auto result = invoke({}, script);
+  EXPECT_EQ(result.status, 1);
+  EXPECT_NE(result.errors.find("valid UTF-8"), std::string::npos);
+  EXPECT_NE(result.errors.find("missing"), std::string::npos);
+  EXPECT_NE(result.output.find("42"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, ExplainsWhenTheFirstRowExceedsTheResultSizeLimit) {
+  const auto result =
+      invoke({"-q", "SELECT zeroblob(3000000), zeroblob(3000000), zeroblob(3000000)"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_EQ(result.errors, "No rows shown because the first row exceeds the result size limit.\n");
+}
+
+TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSymlinks) {
+  write("first.c", "void show(void) {}\n");
+  write("ui/render.JS", "function render() {}\n");
+  write("target/generated.c", "void generated(void) {}\n");
+  write("node_modules/generated.js", "function generated() {}\n");
+  write("malformed\x1b.c", std::string(1, static_cast<char>(0xff)));
+  write("large.c", "");
+  fs::resize_file(root_ / "large.c", 4 * 1024 * 1024 + 1);
+  fs::create_symlink(root_ / "first.c", root_ / "alias.c");
+  fs::create_directory_symlink(root_ / "ui", root_ / "loop");
+
+  const auto result = invoke({"-q", "SELECT path FROM files ORDER BY path"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_NE(result.output.find("first.c\nui/render.JS\n"), std::string::npos);
+  EXPECT_EQ(result.output.find("generated"), std::string::npos);
+  EXPECT_EQ(result.output.find("alias.c"), std::string::npos);
+  EXPECT_EQ(result.output.find("loop/"), std::string::npos);
+  EXPECT_NE(result.errors.find("large.c: file exceeds 4 MiB"), std::string::npos);
+  EXPECT_NE(result.errors.find("malformed\\x1b.c: source is not UTF-8"), std::string::npos);
+  EXPECT_EQ(result.errors.find('\x1b'), std::string::npos);
+}
+
+TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadcrumbs) {
+  write_greetings();
+  const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE :origin";
+  const auto local = invoke({"--param", "origin=preview.js", "-q", trace});
+  EXPECT_EQ(local.status, 0) << local.errors;
+  EXPECT_NE(local.output.find("preview.js"), std::string::npos);
+  EXPECT_EQ(local.output.find("compose.js"), std::string::npos);
+  EXPECT_EQ(local.output.find("Hop "), std::string::npos);
+
+  const auto shallow = invoke({"--param", "origin=compose.js", "-q", trace + " DEPTH 1"});
+  EXPECT_EQ(shallow.status, 0) << shallow.errors;
+  EXPECT_NE(shallow.output.find("Hop 1  compose.js:4  greet(name)  [depth_limit]"),
+            std::string::npos);
+  EXPECT_NE(shallow.output.find("Target  salutation.js:2  addSalutation(person)"),
+            std::string::npos);
+  EXPECT_EQ(shallow.output.find("Hop 2"), std::string::npos);
+
+  const auto filtered =
+      invoke({"--param", "origin=compose.js", "-q", trace + " TO 'frame' DEPTH 2"});
+  EXPECT_EQ(filtered.status, 0) << filtered.errors;
+  EXPECT_NE(filtered.output.find("Hop 2  salutation.js:4  addSalutation(person)  [terminal]"),
+            std::string::npos);
+  EXPECT_NE(filtered.output.find("Target  frame.js:1  frame(text)"), std::string::npos);
+  EXPECT_NE(filtered.output.find("compose.js:4:10[argument 1] -> salutation.js:4:10[argument 1]"),
+            std::string::npos);
+  EXPECT_EQ(filtered.output.find("Hop 1"), std::string::npos);
+  EXPECT_EQ(filtered.output.find("preview.js"), std::string::npos);
+}
+} // namespace

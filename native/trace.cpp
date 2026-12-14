@@ -1,0 +1,295 @@
+#include "trace.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <limits>
+#include <utility>
+
+namespace sq {
+namespace {
+constexpr std::string_view syntax =
+    "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
+
+enum class Kind : std::uint8_t { end, word, text, binding, integer, punctuation };
+
+struct Token {
+  Kind kind;
+  std::string_view text;
+};
+
+bool word_start(char ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+}
+
+bool digit(char ch) { return ch >= '0' && ch <= '9'; }
+
+bool word_char(char ch) { return word_start(ch) || digit(ch); }
+
+class Lexer {
+public:
+  explicit Lexer(std::string_view input) : input_(input) {}
+
+  Token next() {
+    skip_trivia();
+    if (input_.empty()) {
+      return {Kind::end, {}};
+    }
+    const auto first = input_.front();
+    if (first == '\'') {
+      return quoted();
+    }
+    if (digit(first)) {
+      return consume_while(Kind::integer, 1, digit);
+    }
+    if (word_start(first)) {
+      return consume_while(Kind::word, 1, word_char);
+    }
+    if (first == ':' && input_.size() > 1 && word_start(input_[1])) {
+      return consume_while(Kind::binding, 2, word_char);
+    }
+    return consume(Kind::punctuation, 1);
+  }
+
+private:
+  Token consume(Kind kind, std::size_t size) {
+    Token token{kind, input_.substr(0, size)};
+    input_.remove_prefix(size);
+    return token;
+  }
+
+  Token consume_while(Kind kind, std::size_t size, bool (*accept)(char)) {
+    while (size < input_.size() && accept(input_[size])) {
+      ++size;
+    }
+    return consume(kind, size);
+  }
+
+  Token quoted() {
+    auto quote = input_.find('\'', 1);
+    while (quote != std::string_view::npos) {
+      const auto next = quote + 1;
+      if (next == input_.size() || input_[next] != '\'') {
+        return consume(Kind::text, next);
+      }
+      quote = input_.find('\'', next + 1);
+    }
+    return consume(Kind::punctuation, input_.size());
+  }
+
+  void skip_trivia() {
+    while (!input_.empty()) {
+      if (std::isspace(static_cast<unsigned char>(input_.front())) != 0) {
+        input_.remove_prefix(1);
+      } else if (input_.substr(0, 2) == "--") {
+        const auto end = input_.find_first_of("\r\n", 2);
+        input_.remove_prefix(std::min(end, input_.size()));
+      } else if (input_.substr(0, 2) == "/*") {
+        const auto end = input_.find("*/", 2);
+        if (end == std::string_view::npos) {
+          return;
+        }
+        input_.remove_prefix(end + 2);
+      } else {
+        return;
+      }
+    }
+  }
+
+  std::string_view input_;
+};
+
+bool keyword(Token token, std::string_view expected) {
+  return token.kind == Kind::word &&
+         std::equal(token.text.begin(), token.text.end(), expected.begin(), expected.end(),
+                    [](char actual, char upper) {
+                      return std::toupper(static_cast<unsigned char>(actual)) == upper;
+                    });
+}
+
+std::string read_text(Token token, const Bindings &parameters) {
+  if (token.kind == Kind::text) {
+    const auto text = token.text.substr(1, token.text.size() - 2);
+    std::string value;
+    value.reserve(text.size());
+    for (std::size_t index = 0; index < text.size(); ++index) {
+      value += text[index];
+      if (text[index] == '\'') {
+        ++index;
+      }
+    }
+    return value;
+  }
+  if (token.kind == Kind::binding) {
+    const auto position = parameters.find(std::string(token.text.substr(1)));
+    if (position == parameters.end()) {
+      throw QueryError("No value supplied for " + std::string(token.text) + ".");
+    }
+    if (const auto *text = std::get_if<std::string>(&position->second)) {
+      return *text;
+    }
+    throw QueryError(std::string(token.text) + " must be text in a TRACE command.");
+  }
+  throw QueryError("TRACE expects a single-quoted string or a named value such as :name.");
+}
+
+std::int64_t read_integer(Token token, std::string_view clause, std::int64_t minimum,
+                          std::int64_t maximum) {
+  if (token.kind == Kind::integer) {
+    std::int64_t number = 0;
+    const auto *end = token.text.data() + token.text.size();
+    const auto result = std::from_chars(token.text.data(), end, number);
+    if (result.ec == std::errc{} && result.ptr == end && number >= minimum && number <= maximum) {
+      return number;
+    }
+  }
+  throw QueryError("TRACE " + std::string(clause) + " expects an integer from " +
+                   std::to_string(minimum) + " through " + std::to_string(maximum) + ".");
+}
+
+std::string local_sql(const Bindings &bindings) {
+  std::string sql = R"sql(SELECT path, function_name, parameter, via, callee,
+       argument_position, argument, call_line
+FROM flows WHERE parameter = :parameter)sql";
+  if (bindings.count("function_name") != 0) {
+    sql += " AND function_name = :function_name";
+  }
+  if (bindings.count("path") != 0) {
+    sql += " AND path = :path";
+  }
+  if (bindings.count("callee") != 0) {
+    sql += " AND callee = :callee";
+  }
+  sql += " ORDER BY path, function_line, call_line, call_id, argument_position, "
+         "parameter_position, via";
+  if (bindings.count("limit") != 0) {
+    sql += " LIMIT :limit";
+  }
+  return sql;
+}
+
+std::string cross_sql(const Bindings &bindings) {
+  constexpr std::string_view location =
+      "step.path || ':' || step.call_line || ':' || step_call.column || "
+      "'[argument ' || step.argument_position || ']'";
+
+  std::string sql = R"sql(
+WITH RECURSIVE
+origin AS (
+    SELECT parameter.id, file.path, definition.name AS function_name,
+           definition.line, definition.column, parameter.name AS parameter_name,
+           parameter.position
+    FROM parameters AS parameter
+    JOIN functions AS definition ON definition.id = parameter.function_id
+    JOIN files AS file ON file.id = definition.file_id
+    WHERE parameter.name = :parameter)sql";
+  if (bindings.count("function_name") != 0) {
+    sql += " AND definition.name = :function_name";
+  }
+  if (bindings.count("path") != 0) {
+    sql += " AND file.path = :path";
+  }
+  sql += R"sql(
+),
+walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs) AS (
+    SELECT origin.id, step.parameter_id, step.argument_id, 1,
+           ',' || origin.id || ',', )sql";
+  sql += location;
+  sql += R"sql(
+    FROM origin
+    JOIN flows AS step ON step.parameter_id = origin.id
+    JOIN calls AS step_call ON step_call.id = step.call_id
+    UNION ALL
+    SELECT walk.origin_id, step.parameter_id, step.argument_id, walk.hop + 1,
+           walk.visited || step.parameter_id || ',', walk.breadcrumbs || ' -> ' || )sql";
+  sql += location;
+  sql += R"sql(
+    FROM walk
+    CROSS JOIN argument_links AS link ON link.argument_id = walk.argument_id
+    CROSS JOIN flows AS step ON step.parameter_id = link.target_parameter_id
+    JOIN calls AS step_call ON step_call.id = step.call_id
+    WHERE walk.hop < :depth AND link.status = 'resolved'
+      AND instr(walk.visited, ',' || link.target_parameter_id || ',') = 0
+)
+SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_function,
+       origin.line AS origin_line, origin.parameter_name AS origin_parameter,
+       step.path, step.function_name, step.parameter, step.via, step.callee,
+       step.argument_position, step.argument, step.call_line,
+       target_file.path AS target_path, target_function.name AS target_function,
+       target.name AS target_parameter, target.line AS target_line,
+       CASE
+           WHEN link.status != 'resolved' THEN link.status
+           WHEN instr(walk.visited, ',' || link.target_parameter_id || ',') > 0 THEN 'cycle'
+           WHEN NOT EXISTS (
+               SELECT 1 FROM _flow_edges WHERE parameter_id = target.id
+           ) THEN 'terminal'
+           WHEN walk.hop = :depth THEN 'depth_limit'
+           ELSE 'resolved'
+       END AS status,
+       walk.breadcrumbs
+FROM walk
+CROSS JOIN origin ON origin.id = walk.origin_id
+CROSS JOIN flows AS step ON step.parameter_id = walk.parameter_id AND step.argument_id = walk.argument_id
+JOIN calls AS step_call ON step_call.id = step.call_id
+JOIN argument_links AS link ON link.argument_id = step.argument_id
+LEFT JOIN parameters AS target ON target.id = link.target_parameter_id
+LEFT JOIN functions AS target_function ON target_function.id = target.function_id
+LEFT JOIN files AS target_file ON target_file.id = target_function.file_id)sql";
+  // CROSS JOIN keeps the current walk row ahead of its indexed lookups. A callee filter
+  // affects the output. The recursive walk still follows every earlier hop.
+  if (bindings.count("callee") != 0) {
+    sql += " WHERE step.callee = :callee";
+  }
+  sql += R"sql(
+ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id, walk.hop,
+         step.path, step.call_line, step_call.column, step.argument_position, walk.breadcrumbs,
+         step.argument_id)sql";
+  if (bindings.count("limit") != 0) {
+    sql += " LIMIT :limit";
+  }
+  return sql;
+}
+} // namespace
+
+std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "TRACE")) {
+    return std::nullopt;
+  }
+  if (!keyword(lexer.next(), "PARAMETER")) {
+    throw QueryError("Expected " + std::string(syntax) + ".");
+  }
+
+  Bindings bindings{{"parameter", read_text(lexer.next(), parameters)}};
+  auto token = lexer.next();
+  constexpr std::array<std::pair<std::string_view, const char *>, 3> filters = {
+      {{"IN", "function_name"}, {"FILE", "path"}, {"TO", "callee"}}};
+  for (const auto &[name, column] : filters) {
+    if (keyword(token, name)) {
+      bindings.emplace(column, read_text(lexer.next(), parameters));
+      token = lexer.next();
+    }
+  }
+
+  const bool cross_trace = keyword(token, "DEPTH");
+  if (cross_trace) {
+    bindings.emplace("depth", read_integer(lexer.next(), "DEPTH", 1, 16));
+    token = lexer.next();
+  }
+  if (keyword(token, "LIMIT")) {
+    bindings.emplace(
+        "limit", read_integer(lexer.next(), "LIMIT", 0, std::numeric_limits<std::int64_t>::max()));
+    token = lexer.next();
+  }
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(syntax) + ".");
+  }
+
+  auto sql = cross_trace ? cross_sql(bindings) : local_sql(bindings);
+  return TraceQuery{std::move(sql), std::move(bindings), cross_trace};
+}
+} // namespace sq

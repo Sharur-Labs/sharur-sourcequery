@@ -1,0 +1,736 @@
+#include "flow.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+
+namespace sq {
+namespace {
+using Origins = std::map<int, std::size_t>;
+
+struct Alias {
+  std::string_view name;
+  std::size_t previous;
+  std::size_t length;
+};
+
+struct Binding {
+  std::size_t scope_end;
+  Origins origins;
+};
+
+class Bindings {
+public:
+  explicit Bindings(const std::vector<Parameter> &parameters) {
+    for (const auto &parameter : parameters) {
+      parameters_.emplace(parameter.position, &parameter);
+      bindings_[parameter.name].push_back({0, {{parameter.position, 0}}});
+    }
+  }
+
+  Origins origins(const Names &names, std::size_t offset, std::string_view target = {}) {
+    Origins result;
+    for (const auto &name : names) {
+      const auto binding = bindings_.find(name);
+      if (binding == bindings_.end()) {
+        continue;
+      }
+      auto &stack = binding->second;
+      expire(stack, offset);
+      if (stack.empty()) {
+        continue;
+      }
+      for (const auto &[position, alias] : stack.back().origins) {
+        const std::string_view previous_name =
+            alias == 0 ? parameters_.at(position)->name : aliases_[alias].name;
+        const bool renamed = !target.empty() && target != previous_name;
+        const auto length = aliases_[alias].length + renamed;
+        const auto old = result.find(position);
+        if (old != result.end() && aliases_[old->second].length <= length) {
+          continue;
+        }
+        if (renamed) {
+          aliases_.push_back({target, alias, length});
+        }
+        result[position] = renamed ? aliases_.size() - 1 : alias;
+      }
+    }
+    return result;
+  }
+
+  void assign(const Assignment &assignment, Origins origins) {
+    auto &stack = bindings_[assignment.name];
+    expire(stack, assignment.offset);
+    if (!stack.empty() &&
+        (assignment.scope_end == 0 || assignment.scope_end == stack.back().scope_end)) {
+      stack.back().origins = std::move(origins);
+    } else {
+      stack.push_back({assignment.scope_end, std::move(origins)});
+    }
+  }
+
+  Flow make_flow(int position, const Argument &argument, std::size_t alias) const {
+    Names via;
+    via.reserve(aliases_[alias].length);
+    while (alias != 0) {
+      via.emplace_back(aliases_[alias].name);
+      alias = aliases_[alias].previous;
+    }
+    std::reverse(via.begin(), via.end());
+    return {parameters_.at(position), &argument, std::move(via)};
+  }
+
+private:
+  static void expire(std::vector<Binding> &stack, std::size_t offset) {
+    while (!stack.empty() && stack.back().scope_end != 0 && stack.back().scope_end <= offset) {
+      stack.pop_back();
+    }
+  }
+
+  std::unordered_map<int, const Parameter *> parameters_;
+  std::unordered_map<std::string_view, std::vector<Binding>> bindings_;
+  std::vector<Alias> aliases_{{{}, 0, 0}};
+};
+
+namespace fs = std::filesystem;
+
+bool ecmascript(std::string_view language) {
+  return language == "javascript" || language == "typescript" || language == "tsx";
+}
+
+bool c_family(std::string_view language) { return language == "c" || language == "cpp"; }
+
+std::string_view trim(std::string_view text) {
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+bool identifier(std::string_view text) {
+  if (text.empty() || std::isdigit(static_cast<unsigned char>(text.front()))) {
+    return false;
+  }
+  return std::all_of(text.begin(), text.end(), [](unsigned char character) {
+    return std::isalnum(character) || character == '_' || character == '$' || character >= 0x80;
+  });
+}
+
+Names name_parts(std::string_view name, std::string_view separator) {
+  Names result;
+  name = trim(name);
+  if (separator == "::" && name.substr(0, 2) == "::") {
+    result.emplace_back();
+    name.remove_prefix(2);
+  }
+  auto end = name.find(separator);
+  while (true) {
+    const auto part = trim(name.substr(0, end));
+    if (!identifier(part)) {
+      return {};
+    }
+    result.emplace_back(part);
+    if (end == std::string_view::npos) {
+      return result;
+    }
+    name.remove_prefix(end + separator.size());
+    end = name.find(separator);
+  }
+}
+
+std::string qualified(const Names &prefix, const Names &suffix) {
+  std::string name;
+  for (const auto *parts : {&prefix, &suffix}) {
+    for (const auto &part : *parts) {
+      if (!name.empty()) {
+        name += "::";
+      }
+      name += part;
+    }
+  }
+  return name;
+}
+
+Names path_parts(const fs::path &path) {
+  Names names;
+  for (const auto &part : path) {
+    if (!part.empty() && part != ".") {
+      names.push_back(part.generic_string());
+    }
+  }
+  return names;
+}
+
+std::string directory(const fs::path &path) {
+  const auto parent = path.parent_path();
+  return parent.empty() ? "." : parent.generic_string();
+}
+
+std::string repository_path(const fs::path &path) {
+  auto normalized = path.lexically_normal();
+  if (normalized.filename().empty()) {
+    normalized = normalized.parent_path();
+  }
+  return normalized.empty() ? "." : normalized.generic_string();
+}
+
+bool inside_repository(const fs::path &path) {
+  return path.empty() || (!path.is_absolute() && *path.begin() != "..");
+}
+
+template <class T> struct Candidates {
+  const T *value = nullptr;
+  bool ambiguous = false;
+
+  void add(const T *candidate) {
+    if (value == nullptr) {
+      value = candidate;
+    } else if (value != candidate) {
+      ambiguous = true;
+    }
+  }
+};
+
+template <class Map, class Key> typename Map::mapped_type find(const Map &index, const Key &key) {
+  const auto entry = index.find(key);
+  return entry == index.end() ? typename Map::mapped_type{} : entry->second;
+}
+
+struct Resolution {
+  const Function *function = nullptr;
+  const char *status = "unresolved";
+};
+
+constexpr Resolution ambiguous{nullptr, "ambiguous"};
+constexpr Resolution unsupported{nullptr, "unsupported"};
+
+Resolution resolve_match(Candidates<Function> candidates) {
+  if (candidates.ambiguous) {
+    return ambiguous;
+  }
+  return candidates.value == nullptr ? Resolution{} : Resolution{candidates.value, "resolved"};
+}
+
+struct Location {
+  std::string group;
+  Names prefix;
+};
+
+using RustRoots = std::map<fs::path, std::vector<fs::path>>;
+
+bool rust_crate_root(const fs::path &path) {
+  return path.filename() == "main.rs" || path.filename() == "lib.rs";
+}
+
+Location rust_location(const fs::path &path, const RustRoots &roots) {
+  if (rust_crate_root(path)) {
+    return {repository_path(path), {}};
+  }
+
+  auto root = path.parent_path();
+  std::string crate;
+  for (auto ancestor = root;; ancestor = ancestor.parent_path()) {
+    const auto candidates = roots.find(ancestor);
+    if (candidates != roots.end()) {
+      root = ancestor;
+      // Module paths alone cannot identify ownership when roots share a directory.
+      if (candidates->second.size() == 1) {
+        crate = repository_path(candidates->second.front());
+      }
+      break;
+    }
+    if (ancestor.empty() || ancestor == ancestor.parent_path()) {
+      break;
+    }
+  }
+  auto parts = path_parts(path.lexically_relative(root).parent_path());
+  if (path.filename() != "mod.rs") {
+    parts.push_back(path.stem().generic_string());
+  }
+  return {std::move(crate), std::move(parts)};
+}
+
+class Resolver {
+public:
+  explicit Resolver(const std::vector<SourceFile> &files) {
+    RustRoots rust_roots;
+    for (const auto &file : files) {
+      const fs::path path(repository_path(file.path));
+      if (file.language == "rust" && rust_crate_root(path)) {
+        rust_roots[path.parent_path()].push_back(path);
+      }
+      files_.emplace(path.generic_string(), &file);
+    }
+    for (const auto &file : files) {
+      index(file, rust_roots);
+    }
+  }
+
+  Resolution resolve(const SourceFile &source, const Function &caller, const Call &call) const {
+    if (!call.supported) {
+      return unsupported;
+    }
+    auto callee = trim(call.callee);
+    while (callee.size() >= 2 && callee.front() == '(' && callee.back() == ')') {
+      callee = trim(callee.substr(1, callee.size() - 2));
+    }
+    auto names =
+        name_parts(callee, c_family(source.language) || source.language == "rust" ? "::" : ".");
+    if (names.empty()) {
+      return unsupported;
+    }
+    if (source.language == "python" || ecmascript(source.language)) {
+      return resolve_script(source, names, {});
+    }
+    if (source.language == "rust") {
+      return resolve_rust(source, caller, std::move(names));
+    }
+    if (source.language == "go") {
+      return resolve_go(source, names);
+    }
+    if (c_family(source.language)) {
+      return resolve_c(source, caller, std::move(names));
+    }
+    return unsupported;
+  }
+
+private:
+  using Symbols = std::pair<std::string_view, std::string>;
+  using Shared = std::tuple<std::string, std::string, std::string>;
+  using Visited = std::set<Symbols>;
+
+  void index(const SourceFile &file, const RustRoots &rust_roots) {
+    const fs::path path(repository_path(file.path));
+    Location location;
+    if (file.language == "rust") {
+      location = rust_location(path, rust_roots);
+    } else if (file.language == "go") {
+      location.group = directory(path);
+      if (!file.package.empty()) {
+        location.prefix.push_back(file.package);
+        go_packages_[location.group].insert(file.package);
+      }
+    } else if (file.language == "python" && path.extension() == ".py") {
+      auto module = path_parts(path.stem() == "__init__" ? path.parent_path()
+                                                         : fs::path(path).replace_extension());
+      python_modules_[module].add(&file);
+      if (!module.empty() && module.front() == "src") {
+        module.erase(module.begin());
+        python_src_modules_[module].add(&file);
+      }
+    }
+    locations_.emplace(&file, location);
+    for (const auto &binding : file.imports) {
+      imports_[{file.path, binding.local}].add(&binding);
+    }
+    for (const auto &function : file.functions) {
+      if (!function.eligible) {
+        continue;
+      }
+      auto scope = location.prefix;
+      const auto inner = name_parts(function.scope, "::");
+      scope.insert(scope.end(), inner.begin(), inner.end());
+      auto name = qualified(scope, {function.name});
+      local_[{file.path, name}].add(&function);
+      const bool owned_rust_module = file.language == "rust" && !location.group.empty();
+      if (!function.file_local && (c_family(file.language) || owned_rust_module ||
+                                   (file.language == "go" && !file.package.empty()))) {
+        shared_[{file.language, location.group, std::move(name)}].add(&function);
+      }
+      for (const auto &exported : function.exports) {
+        exports_[{file.path, exported}].add(&function);
+      }
+    }
+  }
+
+  Candidates<Function> lookup(const SourceFile &source, const std::string &directory,
+                              const std::string &name, bool same_file = true) const {
+    const auto shared = find(shared_, Shared{source.language, directory, name});
+    if (same_file) {
+      const auto local = find(local_, Symbols{source.path, name});
+      if (local.value != nullptr) {
+        if (source.language == "cpp" && !local.value->file_local && shared.ambiguous) {
+          return shared;
+        }
+        return local;
+      }
+    }
+    return shared;
+  }
+
+  Resolution resolve_c(const SourceFile &source, const Function &caller, Names names) const {
+    if (names.front().empty()) {
+      names.erase(names.begin());
+      return resolve_match(lookup(source, {}, qualified({}, names)));
+    }
+    auto scope = name_parts(caller.scope, "::");
+    while (true) {
+      const auto matches = lookup(source, {}, qualified(scope, names));
+      if (matches.value != nullptr || scope.empty()) {
+        return resolve_match(matches);
+      }
+      scope.pop_back();
+    }
+  }
+
+  Resolution resolve_rust(const SourceFile &source, const Function &caller, Names names) const {
+    const auto scope = name_parts(caller.scope, "::");
+    const auto &location = locations_.at(&source);
+    auto prefix = location.prefix;
+    prefix.insert(prefix.end(), scope.begin(), scope.end());
+    const auto import =
+        scope.empty() ? find(imports_, Symbols{source.path, names.front()}) : Candidates<Import>{};
+    if (import.ambiguous) {
+      return ambiguous;
+    }
+    const bool unqualified = names.size() == 1 && import.value == nullptr;
+    if (import.value != nullptr) {
+      auto imported = name_parts(import.value->module, "::");
+      if (!import.value->member.empty()) {
+        imported.push_back(import.value->member);
+      }
+      imported.insert(imported.end(), names.begin() + 1, names.end());
+      names = std::move(imported);
+    }
+    if (names.empty() || names.front().empty() || names.front() == "Self") {
+      return unsupported;
+    }
+    if (names.front() == "crate" || names.front() == "self") {
+      if (names.front() == "crate") {
+        prefix.clear();
+      }
+      names.erase(names.begin());
+    } else {
+      while (!names.empty() && names.front() == "super") {
+        if (prefix.empty()) {
+          return {};
+        }
+        prefix.pop_back();
+        names.erase(names.begin());
+      }
+    }
+    if (names.empty()) {
+      return {};
+    }
+    const auto name = qualified(prefix, names);
+    if (unqualified || location.group.empty()) {
+      return resolve_match(find(local_, Symbols{source.path, name}));
+    }
+    return resolve_match(lookup(source, location.group, name));
+  }
+
+  Resolution resolve_go(const SourceFile &source, const Names &names) const {
+    const auto &location = locations_.at(&source);
+    if (names.size() == 1) {
+      const auto name = qualified(location.prefix, names);
+      return resolve_match(lookup(source, location.group, name));
+    }
+    const auto import = find(imports_, Symbols{source.path, names.front()});
+    if (import.ambiguous) {
+      return ambiguous;
+    }
+    if (names.size() != 2 || import.value == nullptr) {
+      return unsupported;
+    }
+    const auto &module = import.value->module;
+    if (module.compare(0, 2, "./") != 0 && module.compare(0, 3, "../") != 0) {
+      return {};
+    }
+    const auto path = repository_path(fs::path(location.group) / module);
+    if (!inside_repository(path) ||
+        !std::isupper(static_cast<unsigned char>(names.back().front()))) {
+      return {};
+    }
+    const auto packages = go_packages_.find(path);
+    if (packages == go_packages_.end()) {
+      return {};
+    }
+    if (packages->second.size() != 1) {
+      return ambiguous;
+    }
+    const auto name = qualified({*packages->second.begin()}, {names.back()});
+    return resolve_match(lookup(source, path, name, false));
+  }
+
+  Candidates<SourceFile> python_module(const SourceFile &source, std::string_view specifier) const {
+    const auto level = specifier.find_first_not_of('.');
+    const auto dots = level == std::string_view::npos ? specifier.size() : level;
+    auto names = name_parts(specifier.substr(dots), ".");
+    if (names.empty() && dots != specifier.size()) {
+      return {};
+    }
+    if (dots != 0) {
+      auto parent = path_parts(fs::path(source.path).parent_path());
+      if (dots > parent.size() + 1) {
+        return {};
+      }
+      parent.resize(parent.size() + 1 - dots);
+      parent.insert(parent.end(), names.begin(), names.end());
+      return find(python_modules_, parent);
+    }
+    auto paths = find(python_modules_, names);
+    const auto alternate = find(python_src_modules_, names);
+    if (alternate.value != nullptr) {
+      paths.add(alternate.value);
+      paths.ambiguous = paths.ambiguous || alternate.ambiguous;
+    }
+    return paths;
+  }
+
+  Candidates<SourceFile> js_module(const SourceFile &source, const std::string &specifier) const {
+    constexpr std::array<std::string_view, 8> extensions{".js", ".jsx", ".mjs", ".cjs",
+                                                         ".ts", ".tsx", ".mts", ".cts"};
+    Candidates<SourceFile> paths;
+    if (specifier.compare(0, 2, "./") != 0 && specifier.compare(0, 3, "../") != 0) {
+      return paths;
+    }
+    const fs::path base = repository_path(fs::path(source.path).parent_path() / specifier);
+    if (!inside_repository(base)) {
+      return paths;
+    }
+    const auto extension = base.extension().generic_string();
+    const auto add_path = [&](const fs::path &path) {
+      const auto target = find(files_, repository_path(path));
+      if (target != nullptr && ecmascript(target->language)) {
+        paths.add(target);
+      }
+    };
+    if (std::find(extensions.begin(), extensions.end(), extension) != extensions.end()) {
+      add_path(base);
+      if (paths.value == nullptr && (source.language == "typescript" || source.language == "tsx")) {
+        const auto stem = fs::path(base).replace_extension().generic_string();
+        if (extension == ".js") {
+          add_path(stem + ".ts");
+          add_path(stem + ".tsx");
+        } else if (extension == ".jsx") {
+          add_path(stem + ".tsx");
+        } else if (extension == ".mjs") {
+          add_path(stem + ".mts");
+        } else if (extension == ".cjs") {
+          add_path(stem + ".cts");
+        }
+      }
+    } else {
+      for (const auto suffix : extensions) {
+        add_path(base.generic_string() + std::string(suffix));
+        add_path(base / ("index" + std::string(suffix)));
+      }
+    }
+    return paths;
+  }
+
+  Resolution from_module(const SourceFile &source, const std::string &specifier, const Names &names,
+                         Visited visited) const {
+    const auto paths = source.language == "python" ? python_module(source, specifier)
+                                                   : js_module(source, specifier);
+    if (paths.ambiguous) {
+      return ambiguous;
+    }
+    if (paths.value == nullptr) {
+      return {};
+    }
+    if (source.language == "python") {
+      return resolve_script(*paths.value, names, std::move(visited));
+    }
+    return names.size() == 1
+               ? resolve_match(find(exports_, Symbols{paths.value->path, names.front()}))
+               : unsupported;
+  }
+
+  Resolution resolve_script(const SourceFile &source, const Names &names, Visited visited) const {
+    const Symbols symbol{source.path, names.front()};
+    if (visited.size() >= 64 || !visited.insert(symbol).second) {
+      return unsupported;
+    }
+    const auto local = find(local_, symbol);
+    const auto import = find(imports_, symbol);
+    if (local.ambiguous || import.ambiguous ||
+        (local.value != nullptr && import.value != nullptr)) {
+      return ambiguous;
+    }
+    if (local.value != nullptr) {
+      return names.size() == 1 ? resolve_match(local) : unsupported;
+    }
+    if (import.value == nullptr) {
+      return names.size() == 1 ? Resolution{} : unsupported;
+    }
+    const auto &binding = *import.value;
+    Names rest(names.begin() + 1, names.end());
+    if (binding.member.empty()) {
+      if (source.language == "python") {
+        const auto module = name_parts(binding.module, ".");
+        if (module.size() > 1 && module.front() == binding.local) {
+          const auto count = module.size() - 1;
+          if (rest.size() <= count || !std::equal(module.begin() + 1, module.end(), rest.begin())) {
+            return unsupported;
+          }
+          rest.erase(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(count));
+        }
+      }
+      return rest.empty() ? unsupported
+                          : from_module(source, binding.module, rest, std::move(visited));
+    }
+    if (source.language == "python" && !rest.empty()) {
+      const auto parents = python_module(source, binding.module);
+      if (parents.ambiguous) {
+        return ambiguous;
+      }
+      const Symbols member{parents.value == nullptr ? std::string_view{} : parents.value->path,
+                           binding.member};
+      if (!parents.value ||
+          (find(local_, member).value == nullptr && find(imports_, member).value == nullptr)) {
+        const bool trailing_dot = !binding.module.empty() && binding.module.back() == '.';
+        const auto module = binding.module + (trailing_dot ? "" : ".") + binding.member;
+        return from_module(source, module, rest, std::move(visited));
+      }
+    }
+    rest.insert(rest.begin(), binding.member);
+    return from_module(source, binding.module, rest, std::move(visited));
+  }
+
+  std::map<std::string, const SourceFile *> files_;
+  std::map<const SourceFile *, Location> locations_;
+  std::map<Names, Candidates<SourceFile>> python_modules_, python_src_modules_;
+  std::map<std::string, std::set<std::string>> go_packages_;
+  std::map<Symbols, Candidates<Function>> local_, exports_;
+  std::map<Symbols, Candidates<Import>> imports_;
+  std::map<Shared, Candidates<Function>> shared_;
+};
+
+class Signature {
+public:
+  Signature(const Function &target, bool python) : python_(python) {
+    for (const auto &parameter : target.parameters) {
+      if (parameter.kind == "positional" || parameter.kind == "positional_only") {
+        positional_.emplace(parameter.position, &parameter);
+      }
+      if (python && (parameter.kind == "positional" || parameter.kind == "keyword_only")) {
+        keywords_.emplace(parameter.name, &parameter);
+      }
+    }
+  }
+
+  std::vector<const Parameter *> bind(const Call &call) const {
+    std::vector<const Parameter *> parameters;
+    parameters.reserve(call.arguments.size());
+    std::unordered_map<const Parameter *, int> supplied;
+    bool expanded = false;
+    int position = 0;
+    for (const auto &argument : call.arguments) {
+      const Parameter *parameter = nullptr;
+      if (python_ && argument.kind == "keyword") {
+        parameter = find(keywords_, argument.keyword);
+      } else if (argument.kind == "variadic_positional") {
+        expanded = true;
+      } else if (argument.kind == "positional" && !expanded) {
+        parameter = find(positional_, python_ ? ++position : argument.position);
+      }
+      if (parameter != nullptr && python_) {
+        ++supplied[parameter];
+      }
+      parameters.push_back(parameter);
+    }
+    if (python_) {
+      for (auto &parameter : parameters) {
+        if (parameter != nullptr && supplied[parameter] > 1) {
+          parameter = nullptr;
+        }
+      }
+    }
+    return parameters;
+  }
+
+private:
+  bool python_;
+  std::unordered_map<int, const Parameter *> positional_;
+  std::unordered_map<std::string_view, const Parameter *> keywords_;
+};
+} // namespace
+
+std::vector<Flow> flows(const Function &function) {
+  if (function.parameters.empty() || function.calls.empty()) {
+    return {};
+  }
+  std::vector<const Assignment *> assignments;
+  for (const auto &assignment : function.assignments) {
+    assignments.push_back(&assignment);
+  }
+  std::stable_sort(assignments.begin(), assignments.end(), [](const auto *left, const auto *right) {
+    return left->offset < right->offset;
+  });
+  std::vector<const Argument *> arguments;
+  for (const auto &call : function.calls) {
+    for (const auto &argument : call.arguments) {
+      arguments.push_back(&argument);
+    }
+  }
+  std::stable_sort(arguments.begin(), arguments.end(), [](const auto *left, const auto *right) {
+    return left->offset < right->offset;
+  });
+
+  Bindings bindings(function.parameters);
+  std::vector<Flow> result;
+  auto next = assignments.begin();
+  for (const auto *argument : arguments) {
+    while (next != assignments.end() && (*next)->offset <= argument->offset) {
+      // A parallel assignment reads every right-hand side before writing its targets.
+      const auto offset = (*next)->offset;
+      std::vector<std::pair<const Assignment *, Origins>> updates;
+      do {
+        const auto *assignment = *next++;
+        auto origins = bindings.origins(assignment->identifiers, offset, assignment->name);
+        updates.emplace_back(assignment, std::move(origins));
+      } while (next != assignments.end() && (*next)->offset == offset);
+      for (auto &[assignment, origins] : updates) {
+        bindings.assign(*assignment, std::move(origins));
+      }
+    }
+    for (const auto &[position, alias] :
+         bindings.origins(argument->identifiers, argument->offset)) {
+      result.push_back(bindings.make_flow(position, *argument, alias));
+    }
+  }
+  return result;
+}
+
+std::vector<Link> links(const std::vector<SourceFile> &files) {
+  const Resolver resolver(files);
+  std::unordered_map<const Function *, Signature> signatures;
+  std::vector<Link> result;
+  for (const auto &file : files) {
+    for (const auto &caller : file.functions) {
+      for (const auto &call : caller.calls) {
+        if (call.arguments.empty()) {
+          continue;
+        }
+        const auto resolution = resolver.resolve(file, caller, call);
+        if (resolution.function == nullptr) {
+          for (const auto &argument : call.arguments) {
+            result.push_back({&argument, nullptr, resolution.status});
+          }
+          continue;
+        }
+        const auto signature = signatures.try_emplace(resolution.function, *resolution.function,
+                                                      file.language == "python");
+        const auto parameters = signature.first->second.bind(call);
+        for (std::size_t index = 0; index < call.arguments.size(); ++index) {
+          const auto *parameter = parameters[index];
+          result.push_back(
+              {&call.arguments[index], parameter, parameter ? "resolved" : "unmapped"});
+        }
+      }
+    }
+  }
+  return result;
+}
+} // namespace sq
