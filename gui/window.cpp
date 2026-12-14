@@ -411,6 +411,10 @@ public:
   }
 
   void showFile(const QString &path, QByteArray source, const QString &language) {
+    if (source.isEmpty()) {
+      showMessage(QStringLiteral("The indexed file is empty."));
+      return;
+    }
     sourcePath_ = path;
     source_ = std::move(source);
     lineOffsets_.clear();
