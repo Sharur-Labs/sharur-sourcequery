@@ -634,6 +634,25 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
     require(nativeRecord.isObject() && nativeRecord == guiRecord, "CLI and desktop pack records differ");
   }
 
+  const auto selection = editor.document()->find(QStringLiteral("SELECT id FROM files WHERE 0;"));
+  require(!selection.isNull(), "Could not select the loaded script statement");
+  editor.setTextCursor(selection);
+  run.click();
+  request = history.topLevelItem(0);
+  finish(request, 1);
+  control<QPushButton>(window, "copyQueryStatus").click();
+  const auto selectedStatus = QApplication::clipboard()->text().toUtf8().trimmed().split('\n');
+  const auto selectedRecord = QJsonDocument::fromJson(selectedStatus.last()).object();
+  require(selectedRecord.value(QStringLiteral("source")).toString() == packfile &&
+          selectedRecord.value(QStringLiteral("line")).toInt() == 6,
+          "Selected statements lost the source script line number");
+  control<QSpinBox>(window, "queryJobs").setValue(1);
+  control<QCheckBox>(window, "queryContinueOnError").setChecked(false);
+  request = submit(QStringLiteral("-- id: query-2\nSELECT 1;\nSELECT 2;"));
+  finish(request, 1);
+  require(notices.toPlainText().contains(QStringLiteral("duplicate query ID")),
+          "Serial fail-fast skipped whole-pack identifier validation");
+  control<QCheckBox>(window, "queryContinueOnError").setChecked(true);
   gate.holdNext = true;
   auto *old = submit(QStringLiteral("SELECT count(*) FROM files;"));
   waitFor([&] { return gate.held.load(); }, "First request did not retain a held reader");
@@ -680,7 +699,51 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
                     .arg(size.width()).arg(size.height()))), "Could not capture query workspace");
     }
   }
-  std::cout << "Desktop query parity passed for typed values, navigation, trace tree/table, strict pack records and retained generations.\n";
+  QTemporaryDir lifecycle;
+  require(lifecycle.isValid(), "Could not create lifecycle fixture");
+  const QDir lifecycleRoot(lifecycle.path());
+  write(lifecycleRoot, "app.js", "import { caption } from './layout.js';\nimport { show } from './board.js';\n\n"
+      "export function publish(title, compact) {\n  let label = caption(title);\n"
+      "  if (compact) {\n    label = '…';\n  } else {\n    show(label);\n  }\n  show(label);\n}\n");
+  write(lifecycleRoot, "layout.js", "export function caption(text) {\n  let rendered = text;\n  return rendered;\n}\n");
+  write(lifecycleRoot, "board.js", "export function show(item) {\n  return item;\n}\n");
+  window.openWorkspace(lifecycle.path());
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 4")); },
+          "Lifecycle fixture did not index");
+  QTimer::singleShot(0, &window, [&] {
+    control<QComboBox>(window, "builderCommand").setCurrentText(QStringLiteral("Lifecycle"));
+    control<QLineEdit>(window, "builderFile").setText(QStringLiteral("app.js"));
+    control<QSpinBox>(window, "builderLine").setValue(4);
+    control<QSpinBox>(window, "builderColumn").setValue(25);
+    control<QLineEdit>(window, "builderTarget").setText(QStringLiteral("board.js"));
+    control<QSpinBox>(window, "builderTargetColumn").setValue(22);
+    control<QSpinBox>(window, "builderDepth").setValue(32);
+    if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) dialog->accept();
+  });
+  control<QPushButton>(window, "queryBuilder").click();
+  require(editor.toPlainText() == QStringLiteral("LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 "
+                                                 "TO 'board.js' LINE 1 COLUMN 22 DEPTH 32;"),
+          "Lifecycle builder altered a coordinate");
+  run.click();
+  request = history.topLevelItem(0);
+  finish(request, 1);
+  native.start(binary, {lifecycle.path(), QStringLiteral("-q"), editor.toPlainText()});
+  require(native.waitForFinished(5000) && native.exitCode() == 0, "CLI lifecycle command failed");
+  const auto lifecycleRows = native.readAllStandardOutput().trimmed().split('\n');
+  require(model->rowCount() > 0 && model->rowCount() == lifecycleRows.size() - 2,
+          "Desktop and CLI lifecycle result counts differ");
+  int destinationRow = -1;
+  for (int row = 0; row < model->rowCount(); ++row) {
+    for (int column = 0; column < model->columnCount(); ++column) {
+      if (model->headerData(column, Qt::Horizontal).toString() == QStringLiteral("path") &&
+          model->index(row, column).data().toString() == QStringLiteral("board.js")) destinationRow = row;
+    }
+  }
+  require(destinationRow >= 0, "Lifecycle did not display selected destination evidence");
+  table.setCurrentIndex(model->index(destinationRow, 0));
+  require(sourceLocation.text().startsWith(QStringLiteral("board.js:1:22")),
+          "Lifecycle destination did not link to its exact source coordinate");
+  std::cout << "Desktop query parity passed for typed values, navigation, trace tree/table, strict pack records, retained generations and lifecycle coordinates.\n";
 }
 
 } // namespace

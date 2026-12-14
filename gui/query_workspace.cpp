@@ -32,6 +32,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTableView>
+#include <QTextBlock>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -39,6 +40,7 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -474,19 +476,27 @@ void QueryWorkspace::buildQuery() {
   dialog.setWindowTitle(QStringLiteral("Build a query"));
   auto *form = new QFormLayout(&dialog);
   auto *command = new QComboBox;
+  command->setObjectName(QStringLiteral("builderCommand"));
   command->addItems({QStringLiteral("Overview"), QStringLiteral("Definitions"), QStringLiteral("Calls to"),
                      QStringLiteral("Calls from"), QStringLiteral("Locate"), QStringLiteral("Parameter trace"),
                      QStringLiteral("Lifecycle"), QStringLiteral("Offline API reference")});
   form->addRow(QStringLiteral("Command"), command);
   auto *name = new QLineEdit;
   auto *file = new QLineEdit;
+  file->setObjectName(QStringLiteral("builderFile"));
   auto *line = makeStepper();
+  line->setObjectName(QStringLiteral("builderLine"));
   auto *column = makeStepper();
+  column->setObjectName(QStringLiteral("builderColumn"));
   auto *target = new QLineEdit;
+  target->setObjectName(QStringLiteral("builderTarget"));
   auto *targetLine = makeStepper();
+  targetLine->setObjectName(QStringLiteral("builderTargetLine"));
   auto *targetColumn = makeStepper();
+  targetColumn->setObjectName(QStringLiteral("builderTargetColumn"));
   auto *targetSymbol = new QLineEdit;
   auto *depth = makeStepper();
+  depth->setObjectName(QStringLiteral("builderDepth"));
   for (auto *coordinate : {line, column, targetLine, targetColumn}) coordinate->setRange(1, 2'000'000'000);
   depth->setRange(1, 64);
   depth->setValue(3);
@@ -726,7 +736,14 @@ void QueryWorkspace::runEditor() {
     window()->close();
     return;
   }
-  launch(script, scriptName_.isEmpty() ? QStringLiteral("Editor") : scriptName_, jobs_->value());
+  QString source = scriptName_.isEmpty() ? QStringLiteral("Editor") : scriptName_;
+  if (selection && !scriptName_.isEmpty()) {
+    const auto firstLine = editor_->document()->findBlock(editor_->textCursor().selectionStart()).blockNumber();
+    script.prepend(QString(firstLine, u'\n'));
+  } else if (selection) {
+    source = QStringLiteral("Editor selection");
+  }
+  launch(script, source, jobs_->value());
 }
 
 void QueryWorkspace::launch(QString script, QString title, int jobs) {
@@ -773,6 +790,12 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
     try {
       const auto queries = parse_query_pack(script.toStdString(), title.toStdString());
       if (queries.empty()) throw QueryError("Enter at least one statement.");
+      // Validate all identifiers before serial fail-fast or offline execution can return early.
+      std::set<std::string> identifiers;
+      for (std::size_t index = 0; index < queries.size(); ++index) {
+        const auto queryId = pack_query_id(queries[index], index);
+        if (!identifiers.insert(queryId).second) throw QueryError("duplicate query ID: " + queryId);
+      }
       std::size_t retainedBytes = 0;
       const PackReceiver receive = [&](std::size_t index, const PackQuery &query, PackOutcome outcome) {
         Statement statement;
