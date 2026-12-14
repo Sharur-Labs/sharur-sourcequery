@@ -57,11 +57,6 @@ bool starts_with(const std::string &s, const std::string &prefix) {
   return s.compare(0, prefix.size(), prefix) == 0;
 }
 
-bool ends_with(const std::string &s, const std::string &suffix) {
-  return s.size() >= suffix.size() &&
-         s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
 class SmokeTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -105,9 +100,8 @@ TEST_F(SmokeTest, ScfModeRunsWithEveryOptionSet) {
 TEST_F(SmokeTest, ScfModeRunsWithOnlyAnInputDir) {
   const RunResult r = run({"-d", src_.string()});
   EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_TRUE(starts_with(r.output, "Reading dir: " + src_.string() + " and outputting to: "))
-      << r.output;
-  EXPECT_TRUE(ends_with(r.output, " with recursion depth: 0\n")) << r.output;
+  EXPECT_EQ(r.output, "Reading dir: " + src_.string() +
+                          " and outputting to: (unset) with recursion depth: 0\n");
 }
 
 TEST_F(SmokeTest, UnknownArgumentIsRejected) {

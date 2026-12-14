@@ -14,7 +14,8 @@ int main(int argc, char *argv[]) {
                 << " at port: " << srv->port << "\n";
     } else if (auto *scf = std::get_if<ScfMode>(&cmd)) {
       std::cout << "Reading dir: " << scf->dir
-                << " and outputting to: " << scf->output_path
+                << " and outputting to: "
+                << (scf->output_path.empty() ? "(unset)" : scf->output_path)
                 << " with recursion depth: " << scf->recurse_depth << "\n";
 
       const std::vector<std::string> dirs = walk_dir(scf->dir);

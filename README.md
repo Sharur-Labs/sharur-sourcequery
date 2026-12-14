@@ -33,12 +33,15 @@ The example record from `scf.hpp`:
 `scf.hpp` declares two functions for producing this output:
 
 - `o_create_scf(dirs)` is intended to build the `Scf` records for the files found in the input directory.
-- `format_scf(record)` turns one record into the text written to the `.scf` file.
+- `format_scf(record)` returns the text representation of a record.
 
-`write_output_file` (in `utils.cpp`) appends each formatted record to the output
-file, so an `.scf` file is a sequence of records like the one above.
+Given a record and a path, `write_output_file` in `utils.cpp` can append the
+formatted record to a file.
 
-## Usage
+## C++ prototype usage
+
+These commands print the selected configuration. SCF mode also walks the
+directory. Neither mode currently writes records or opens a network socket.
 
 ```sh
 build/sourcequery                                # server mode on 127.0.0.1:8000
@@ -46,8 +49,7 @@ build/sourcequery --host 0.0.0.0 --port 9000     # server mode on a chosen addre
 build/sourcequery -d src/ -o project.scf -r 3    # SCF mode
 ```
 
-The program runs in one of two modes. Giving `-d` or `-o` selects SCF mode;
-otherwise it runs in server mode.
+Giving `-d` or `-o` selects SCF mode. Otherwise the CLI selects server mode.
 
 ### Server mode
 
@@ -63,8 +65,8 @@ otherwise it runs in server mode.
 | Option | Default | Description |
 |---|---|---|
 | `-d`, `--input-dir <dir>` | `.` | Source directory to analyse |
-| `-o`, `--output-path <path>` | not set yet; intended to be `current_working_dir.scf` | File the SCF records are written to |
-| `-r`, `--recurse-depth <n>` | `0` | How many levels of calls to follow from `main`; `0` means no limit |
+| `-o`, `--output-path <path>` | `(unset)` | Proposed output file |
+| `-r`, `--recurse-depth <n>` | `0` | Planned call depth from `main` (0 means unlimited) |
 
 Host and port options can't be combined with SCF mode options. Unknown
 arguments, and options given without a value, are rejected. Errors are printed
