@@ -3,6 +3,7 @@
 #include "model.hpp"
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <variant>
@@ -41,10 +42,14 @@ public:
   QueryEngine &operator=(const QueryEngine &) = delete;
   QueryEngine(QueryEngine &&) = delete;
   QueryEngine &operator=(QueryEngine &&) = delete;
+  // Resolve an offline reference query, or return nullopt for index-backed queries.
+  [[nodiscard]] static std::optional<Result> reference(std::string_view input,
+                                                       const Bindings &parameters = {});
   Result query(std::string_view sql, const Bindings &parameters = {});
   [[nodiscard]] static std::string schema();
 
 private:
+  static constexpr int max_sql_bytes = 100'000;
   sqlite3 *db_ = nullptr;
 };
 } // namespace sq

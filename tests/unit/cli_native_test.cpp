@@ -2,10 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -15,6 +18,32 @@ struct Invocation {
   int status;
   std::string output;
   std::string errors;
+};
+
+class InputWithEdit : public std::streambuf {
+public:
+  InputWithEdit(std::string before, std::function<void()> edit, std::string after)
+      : segments_{std::move(before), std::move(after)}, edit_(std::move(edit)) {}
+
+private:
+  int_type underflow() override {
+    if (next_ == segments_.size()) {
+      return traits_type::eof();
+    }
+    if (next_ == 1) {
+      edit_();
+    }
+    auto &segment = segments_[next_++];
+    if (segment.empty()) {
+      return traits_type::eof();
+    }
+    setg(segment.data(), segment.data(), segment.data() + segment.size());
+    return traits_type::to_int_type(segment.front());
+  }
+
+  std::array<std::string, 2> segments_;
+  std::function<void()> edit_;
+  std::size_t next_ = 0;
 };
 
 class NativeCliTest : public ::testing::Test {
@@ -35,12 +64,16 @@ protected:
   }
 
   Invocation invoke(std::vector<std::string> arguments, const std::string &script = {}) const {
+    std::istringstream input(script);
+    return invoke(std::move(arguments), input);
+  }
+
+  Invocation invoke(std::vector<std::string> arguments, std::istream &input) const {
     arguments.insert(arguments.begin(), {"sourcequery", root_.string()});
     std::vector<char *> argv;
     for (auto &argument : arguments) {
       argv.push_back(argument.data());
     }
-    std::istringstream input(script);
     std::ostringstream output;
     std::ostringstream errors;
     const auto status = sq::run(static_cast<int>(argv.size()), argv.data(), input, output, errors);
@@ -94,6 +127,8 @@ TEST_F(NativeCliTest, PipedStatementsAndBindings) {
   EXPECT_NE(result.output.find("[FILE value] [TO value] [DEPTH n]"), std::string::npos);
   EXPECT_NE(result.output.find("TRACE PARAMETER 'name' IN 'greet' TO 'display';"),
             std::string::npos);
+  EXPECT_NE(result.output.find("LOCATE value LINE n"), std::string::npos);
+  EXPECT_NE(result.output.find(".reload"), std::string::npos);
   EXPECT_NE(result.output.find(".format tree|classic"), std::string::npos);
   EXPECT_NE(result.output.find("blue;berry;pie  43"), std::string::npos);
   EXPECT_NE(result.output.find("second"), std::string::npos);
@@ -133,6 +168,60 @@ TEST_F(NativeCliTest, ExplainsWhenTheFirstRowExceedsTheResultSizeLimit) {
       invoke({"-q", "SELECT zeroblob(3000000), zeroblob(3000000), zeroblob(3000000)"});
   EXPECT_EQ(result.status, 0) << result.errors;
   EXPECT_EQ(result.errors, "No rows shown because the first row exceeds the result size limit.\n");
+}
+
+TEST_F(NativeCliTest, ReloadRescansTheRootAndPreservesBindings) {
+  write("card.js", "function browse(label) { prepare(label); }\n");
+  const std::string query = "TRACE PARAMETER :item IN 'browse' FILE :path;\n";
+  InputWithEdit script(
+      ".param item=label\n.param path=card.js\n" + query,
+      [&] { write("card.js", "function browse(label) { publish(label); }\n"); },
+      ".reload\n" + query + ".quit\n");
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  const auto first_callee = result.output.find("prepare");
+  const auto reload = result.output.find("Index reloaded.");
+  const auto second_callee = result.output.find("publish");
+  ASSERT_NE(first_callee, std::string::npos);
+  ASSERT_NE(reload, std::string::npos);
+  ASSERT_NE(second_callee, std::string::npos);
+  EXPECT_LT(first_callee, reload);
+  EXPECT_LT(reload, second_callee);
+}
+
+TEST_F(NativeCliTest, FailedReloadKeepsThePreviousIndexAvailable) {
+  write("card.js", "function browse(label) { prepare(label); }\n");
+  const std::string query = "SELECT name FROM functions WHERE name = :caller;\n";
+  InputWithEdit script(
+      ".param caller=browse\n" + query,
+      [&] {
+        fs::remove(root_ / "card.js");
+        fs::remove(root_);
+      },
+      ".reload\n" + query + ".quit\n");
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  EXPECT_EQ(result.status, 1);
+  EXPECT_NE(result.errors.find("could not reload index"), std::string::npos);
+  EXPECT_EQ(result.output.find("Index reloaded."), std::string::npos);
+  const auto before = result.output.find("\nbrowse\n");
+  ASSERT_NE(before, std::string::npos);
+  EXPECT_NE(result.output.find("\nbrowse\n", before + 1), std::string::npos);
+}
+
+TEST_F(NativeCliTest, LocateUsesTheBoundPathAndShowsArgumentsInTheShell) {
+  write("card.js", "function browse(label) {\n  prepare(label);\n}\n");
+  const auto result = invoke({}, ".param path=card.js\nLOCATE :path LINE 2;\n");
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_NE(result.output.find("argument_position"), std::string::npos);
+  EXPECT_NE(result.output.find("card.js"), std::string::npos);
+  EXPECT_NE(result.output.find("browse"), std::string::npos);
+  EXPECT_NE(result.output.find("prepare"), std::string::npos);
+  EXPECT_NE(result.output.find("label\n"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSymlinks) {
@@ -186,6 +275,37 @@ TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadc
             std::string::npos);
   EXPECT_EQ(filtered.output.find("Hop 1"), std::string::npos);
   EXPECT_EQ(filtered.output.find("preview.js"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, ReferenceWorksWithoutOpeningAnIndex) {
+  const auto root = root_;
+  root_ /= "absent";
+  const auto one = invoke({"-q", "/* docs */ DaNgErOuS 'strcpy'; -- note"});
+  root_ = root;
+  ASSERT_EQ(one.status, 0) << one.errors;
+  EXPECT_TRUE(one.errors.empty());
+  EXPECT_NE(one.output.find("strcpy"), std::string::npos);
+  const auto bound = invoke({"--param", "api=strcpy", "-q", "DANGEROUS :api"});
+  ASSERT_EQ(bound.status, 0) << bound.errors;
+  EXPECT_EQ(bound.output, one.output);
+  const auto shell = invoke({}, ".param api=strcpy\nDANGEROUS\n :api;\n.quit\n");
+  ASSERT_EQ(shell.status, 0) << shell.errors;
+  EXPECT_EQ(shell.output, one.output);
+}
+
+TEST_F(NativeCliTest, ReferenceRequiresOneTextNameAndAllowsShellRecovery) {
+  for (const auto *statement :
+       {"DANGEROUS", "DANGEROUS strcpy", "DANGEROUS ''", "DANGEROUS '  '", "DANGEROUS :missing",
+        "DANGEROUS :number", "DANGEROUS 'strcpy' extra", "DANGEROUS 'strcpy'; SELECT 1"}) {
+    const auto result = invoke({"--param", "number=1", "-q", statement});
+    EXPECT_EQ(result.status, 1) << statement;
+    EXPECT_FALSE(result.errors.empty()) << statement;
+    EXPECT_TRUE(result.output.empty()) << statement;
+  }
+  const auto shell = invoke({}, "DANGEROUS; SELECT 'still working';\n");
+  EXPECT_EQ(shell.status, 1);
+  EXPECT_NE(shell.errors.find("DANGEROUS"), std::string::npos);
+  EXPECT_NE(shell.output.find("still working"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, LocalAndMultiHopTracesDefaultToTrees) {

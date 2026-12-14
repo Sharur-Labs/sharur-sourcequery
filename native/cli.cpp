@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -38,6 +39,7 @@ Query a local source directory. PATH defaults to the current directory.
 
 A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
 Use --help for the shell and --param NAME=VALUE for named bindings.
+Look up an API offline with -q "DANGEROUS 'strcpy'".
 )";
 constexpr auto shell_help = R"(End each SELECT, WITH, or TRACE PARAMETER statement with a semicolon.
 
@@ -50,7 +52,16 @@ With examples/greetings open, run
 With examples/forwarding open, run
   TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
 
+Additional commands
+LOCATE value LINE n
+Find functions containing a positive source line and arguments of calls starting there.
+Use an exact index-relative path, for example LOCATE 'py/greetings.py' LINE 7;
+
+DANGEROUS value
+Look up migration guidance for one API by exact name, e.g. DANGEROUS 'strcpy';
+
 .schema               Show the tables and columns
+.reload               Rebuild the index and keep bindings
 .format tree|classic  Set TRACE output (default: tree)
 .param NAME=VALUE     Bind a value to :NAME
 .params               List current bindings
@@ -553,8 +564,9 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
   return false;
 }
 
-int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istream &input,
-          std::ostream &output, std::ostream &errors, bool interactive) {
+int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
+          Bindings &bindings, TraceFormat format, std::istream &input, std::ostream &output,
+          std::ostream &errors, bool interactive) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -563,7 +575,7 @@ int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istr
   const auto execute = [&](std::string_view sql) {
     if (!empty_sql(sql)) {
       try {
-        print_result(output, errors, engine.query(sql, bindings), format);
+        print_result(output, errors, engine->query(sql, bindings), format);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -598,6 +610,17 @@ int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istr
     }
     const auto trimmed = trim(line);
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
+      if (trimmed == ".reload") {
+        try {
+          auto replacement = std::make_unique<QueryEngine>(discover(root, errors));
+          engine.swap(replacement);
+        } catch (const std::exception &error) {
+          fail("could not reload index: " + std::string(error.what()));
+          continue;
+        }
+        output << "Index reloaded.\n";
+        continue;
+      }
       try {
         if (handle_command(bindings, format, trimmed, output)) {
           break;
@@ -684,15 +707,23 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   try {
-    QueryEngine engine(discover(options.path, errors));
     if (options.query) {
       if (!detail::valid_utf8(*options.query)) {
         throw QueryError("query must be valid UTF-8");
       }
-      print_result(output, errors, engine.query(*options.query, options.bindings), options.format);
+      if (const auto answer = QueryEngine::reference(*options.query, options.bindings)) {
+        print_result(output, errors, *answer, options.format);
+        return 0;
+      }
+    }
+    const auto root = std::filesystem::canonical(options.path);
+    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
+    if (options.query) {
+      print_result(output, errors, engine->query(*options.query, options.bindings), options.format);
       return 0;
     }
-    return shell(engine, options.bindings, options.format, input, output, errors, interactive);
+    return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
+                 interactive);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;

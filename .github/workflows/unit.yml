@@ -32,3 +32,6 @@ jobs:
       - name: Run native_test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: build/tests/unit/native_test
+
+      - name: Check navigation and REPL workflows
+        run: make -j"$(nproc)" benchmark

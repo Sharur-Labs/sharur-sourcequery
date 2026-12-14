@@ -60,6 +60,13 @@ Use `.format classic` for the earlier display or `.format tree` to switch
 back. The one-shot CLI accepts `--format classic` and `--format tree`.
 SQL queries always return tables.
 
+Use `LOCATE 'py/greetings.py' LINE 7;` in the greetings shell to see the
+enclosing function, the call on that line and its arguments. After editing
+the file, run `.reload` to update the index while keeping named bindings.
+
+For offline migration guidance on a known API, use
+`build/sourcequery -q "DANGEROUS 'snprintf'"`. This works outside a checkout.
+
 ## Taint analysis and security review
 
 Taint analysis helps developers find potential vulnerabilities by following
@@ -83,3 +90,6 @@ cover [local tracing](examples/greetings/tour.sql) and
 The [legacy C++ prototype options](docs/cpp-prototype.md) are available
 through the same executable. Put a legacy option such as `--input-dir`
 or `--host` first to use its argument parser. Use `--help` for the query CLI.
+
+Run `make benchmark` to check the [navigation and reload comparisons](benchmarks/README.md).
+The refresh fixture uses Bash and `stdbuf`.

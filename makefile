@@ -82,3 +82,20 @@ $(GTEST_TARBALL):
 	echo '$(GTEST_SHA256)  $@' | sha256sum --check --quiet -
 
 -include $(SRC_OBJS:.o=.d) $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+
+# Compare navigation workflows on deterministic synthetic fixtures.
+BENCHMARK := $(BUILD)/benchmarks/parameter_navigation
+BENCHMARK_OBJ := $(OBJ)/benchmarks/parameter_navigation.o
+$(BENCHMARK_OBJ): CPPFLAGS += $(NATIVE_CPPFLAGS)
+$(BENCHMARK_OBJ): | $(GRAMMARS_READY)
+$(BENCHMARK): $(BENCHMARK_OBJ) $(NATIVE_OBJS) $(GRAMMAR_LIB)
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) $(SQLITE_LIBS) -o $@
+
+.PHONY: benchmark
+benchmark: $(BENCHMARK) $(BIN)
+	$(BENCHMARK)
+	bash benchmarks/repl_refresh.sh $(BIN) baseline
+	bash benchmarks/repl_refresh.sh $(BIN) reload
+
+-include $(BENCHMARK_OBJ:.o=.d)
