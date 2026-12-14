@@ -63,8 +63,9 @@ aliases as written. Use `argument_links` or `TRACE` with `DEPTH` to inspect
 supported argument-to-parameter links.
 
 `FILE` selects the exact index-relative path holding the definition or call
-site. Rows are ordered by path, line and byte column. `LIMIT` takes a
-nonnegative integer and bounds the number of rows returned.
+site. Paths must contain at least one character and be free of null bytes.
+Rows are ordered by path, line and byte column. `LIMIT` takes a nonnegative
+integer and bounds the number of rows returned.
 
 Use SQL to customize the result. For example, this query projects the
 location and name of each `greet` definition.

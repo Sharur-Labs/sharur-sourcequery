@@ -88,4 +88,16 @@ TEST(NativeNavigation, RejectsMalformedStatementsAndKeepsQuotedDataLiteral) {
   const Rows expected{{Number{1}}};
   EXPECT_EQ(engine.query("SELECT 1").rows, expected);
 }
+
+TEST(NativeNavigation, RejectsEmptyAndNullByteFilePaths) {
+  QueryEngine engine({sq::parse_file("app.js", "function greet() { draw(); }", "javascript")});
+  for (const std::string query : {"DEFINITIONS 'greet'", "CALLS TO 'draw'", "CALLS FROM 'greet'"}) {
+    SCOPED_TRACE(query);
+    EXPECT_THROW(engine.query(query + " FILE ''"), QueryError);
+    EXPECT_THROW(engine.query(query + " FILE :path", {{"path", std::string("app.js\0extra", 12)}}),
+                 QueryError);
+    EXPECT_TRUE(engine.query(query + " FILE 'missing.js'").rows.empty());
+    EXPECT_EQ(engine.query(query + " FILE 'app.js'").rows.size(), 1U);
+  }
+}
 } // namespace

@@ -312,7 +312,11 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
   Bindings bindings{{"name", read_text(lexer.next(), parameters, command)}};
   auto token = lexer.next();
   if (keyword(token, "FILE")) {
-    bindings.emplace("path", read_text(lexer.next(), parameters, command));
+    auto path = read_text(lexer.next(), parameters, command);
+    if (path.empty() || path.find('\0') != std::string::npos) {
+      throw QueryError(std::string(command) + " requires a nonempty path without null bytes.");
+    }
+    bindings.emplace("path", std::move(path));
     token = lexer.next();
   }
   if (keyword(token, "LIMIT")) {
