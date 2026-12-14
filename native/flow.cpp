@@ -222,15 +222,31 @@ Resolution resolve_match(Candidates<Function> candidates) {
 }
 
 struct Location {
-  std::string directory;
+  std::string group;
   Names prefix;
 };
 
-Location rust_location(const fs::path &path, const std::set<fs::path> &roots) {
+using RustRoots = std::map<fs::path, std::vector<fs::path>>;
+
+bool rust_crate_root(const fs::path &path) {
+  return path.filename() == "main.rs" || path.filename() == "lib.rs";
+}
+
+Location rust_location(const fs::path &path, const RustRoots &roots) {
+  if (rust_crate_root(path)) {
+    return {repository_path(path), {}};
+  }
+
   auto root = path.parent_path();
+  std::string crate;
   for (auto ancestor = root;; ancestor = ancestor.parent_path()) {
-    if (roots.count(ancestor) != 0 || ancestor.filename() == "src") {
+    const auto candidates = roots.find(ancestor);
+    if (candidates != roots.end()) {
       root = ancestor;
+      // Module paths alone cannot identify ownership when roots share a directory.
+      if (candidates->second.size() == 1) {
+        crate = repository_path(candidates->second.front());
+      }
       break;
     }
     if (ancestor.empty() || ancestor == ancestor.parent_path()) {
@@ -238,23 +254,22 @@ Location rust_location(const fs::path &path, const std::set<fs::path> &roots) {
     }
   }
   auto parts = path_parts(path.lexically_relative(root).parent_path());
-  if (path.filename() != "main.rs" && path.filename() != "lib.rs" && path.filename() != "mod.rs") {
+  if (path.filename() != "mod.rs") {
     parts.push_back(path.stem().generic_string());
   }
-  return {root.empty() ? "." : root.generic_string(), std::move(parts)};
+  return {std::move(crate), std::move(parts)};
 }
 
 class Resolver {
 public:
   explicit Resolver(const std::vector<SourceFile> &files) {
-    std::set<fs::path> rust_roots;
+    RustRoots rust_roots;
     for (const auto &file : files) {
-      const fs::path path(file.path);
-      if (file.language == "rust" &&
-          (path.filename() == "main.rs" || path.filename() == "lib.rs")) {
-        rust_roots.insert(path.parent_path());
+      const fs::path path(repository_path(file.path));
+      if (file.language == "rust" && rust_crate_root(path)) {
+        rust_roots[path.parent_path()].push_back(path);
       }
-      files_.emplace(repository_path(path), &file);
+      files_.emplace(path.generic_string(), &file);
     }
     for (const auto &file : files) {
       index(file, rust_roots);
@@ -294,16 +309,16 @@ private:
   using Shared = std::tuple<std::string, std::string, std::string>;
   using Visited = std::set<Symbols>;
 
-  void index(const SourceFile &file, const std::set<fs::path> &rust_roots) {
-    const fs::path path(file.path);
+  void index(const SourceFile &file, const RustRoots &rust_roots) {
+    const fs::path path(repository_path(file.path));
     Location location;
     if (file.language == "rust") {
       location = rust_location(path, rust_roots);
     } else if (file.language == "go") {
-      location.directory = directory(path);
+      location.group = directory(path);
       if (!file.package.empty()) {
         location.prefix.push_back(file.package);
-        go_packages_[location.directory].insert(file.package);
+        go_packages_[location.group].insert(file.package);
       }
     } else if (file.language == "python" && path.extension() == ".py") {
       auto module = path_parts(path.stem() == "__init__" ? path.parent_path()
@@ -327,9 +342,10 @@ private:
       scope.insert(scope.end(), inner.begin(), inner.end());
       auto name = qualified(scope, {function.name});
       local_[{file.path, name}].add(&function);
-      if (!function.file_local && (c_family(file.language) || file.language == "rust" ||
+      const bool owned_rust_module = file.language == "rust" && !location.group.empty();
+      if (!function.file_local && (c_family(file.language) || owned_rust_module ||
                                    (file.language == "go" && !file.package.empty()))) {
-        shared_[{file.language, location.directory, std::move(name)}].add(&function);
+        shared_[{file.language, location.group, std::move(name)}].add(&function);
       }
       for (const auto &exported : function.exports) {
         exports_[{file.path, exported}].add(&function);
@@ -407,17 +423,17 @@ private:
       return {};
     }
     const auto name = qualified(prefix, names);
-    if (unqualified) {
+    if (unqualified || location.group.empty()) {
       return resolve_match(find(local_, Symbols{source.path, name}));
     }
-    return resolve_match(lookup(source, location.directory, name));
+    return resolve_match(lookup(source, location.group, name));
   }
 
   Resolution resolve_go(const SourceFile &source, const Names &names) const {
     const auto &location = locations_.at(&source);
     if (names.size() == 1) {
       const auto name = qualified(location.prefix, names);
-      return resolve_match(lookup(source, location.directory, name));
+      return resolve_match(lookup(source, location.group, name));
     }
     const auto import = find(imports_, Symbols{source.path, names.front()});
     if (import.ambiguous) {
@@ -430,7 +446,7 @@ private:
     if (module.compare(0, 2, "./") != 0 && module.compare(0, 3, "../") != 0) {
       return {};
     }
-    const auto path = repository_path(fs::path(location.directory) / module);
+    const auto path = repository_path(fs::path(location.group) / module);
     if (!inside_repository(path) ||
         !std::isupper(static_cast<unsigned char>(names.back().front()))) {
       return {};

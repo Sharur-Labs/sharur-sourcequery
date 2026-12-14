@@ -149,6 +149,41 @@ fn render(title: &str) { chosen(title); gallery::labels::decorate(title); }
   EXPECT_EQ(result[1].target, &files[2].functions[0].parameters[0]);
 }
 
+TEST(NativeLinks, RustSeparatesBinaryAndLibraryRootsInTheSameDirectory) {
+  const std::vector files{
+      parse("src/main.rs",
+            R"(fn render(title: i32) { crate::display(title); crate::preview(title); }
+fn preview(label: i32) {}
+)"),
+      parse("src/lib.rs", "pub fn display(label: i32) { show(label); }\n"),
+  };
+  const auto result = sq::links(files);
+  ASSERT_EQ(result.size(), 3U);
+  EXPECT_EQ(result[0].target, nullptr);
+  EXPECT_EQ(result[0].status, "unresolved");
+  EXPECT_EQ(result[1].target, &files[0].functions[1].parameters[0]);
+  EXPECT_EQ(result[1].status, "resolved");
+}
+
+TEST(NativeLinks, RustKeepsLocalLinksInModulesWithAmbiguousCrateOwnership) {
+  const std::vector files{
+      parse("src/main.rs", "mod labels;\nfn render(title: i32) { labels::decorate(title); }\n"),
+      parse("src/lib.rs", "mod labels;\npub fn present(title: i32) { labels::decorate(title); }\n"),
+      parse("src/labels.rs",
+            R"(pub fn decorate(label: i32) { self::preview(label); crate::render(label); }
+fn preview(label: i32) {}
+)"),
+  };
+  const auto result = sq::links(files);
+  ASSERT_EQ(result.size(), 4U);
+  for (const auto index : {0, 1, 3}) {
+    EXPECT_EQ(result[index].target, nullptr);
+    EXPECT_EQ(result[index].status, "unresolved");
+  }
+  EXPECT_EQ(result[2].target, &files[2].functions[1].parameters[0]);
+  EXPECT_EQ(result[2].status, "resolved");
+}
+
 TEST(NativeLinks, CFileLocalDefinitionIsPrivateToItsFile) {
   const std::vector files{
       parse("app.c", "void render(const char *title) { decorate(title); preview(title); }\n"),
