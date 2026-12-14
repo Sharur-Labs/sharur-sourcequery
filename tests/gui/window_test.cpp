@@ -743,6 +743,33 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   table.setCurrentIndex(model->index(destinationRow, 0));
   require(sourceLocation.text().startsWith(QStringLiteral("board.js:1:22")),
           "Lifecycle destination did not link to its exact source coordinate");
+  const auto noMatches = QStringLiteral("SELECT path FROM files WHERE 0;");
+  control<QCheckBox>(window, "queryStrict").setChecked(true);
+  const auto verifyStrictEmpty = [&](const QString &directory, bool empty) {
+    request = submit(noMatches);
+    finish(request, 1);
+    require(request->text(1) == (empty ? QStringLiteral("Strict failed") : QStringLiteral("Done")) &&
+            request->child(0)->text(1) == QStringLiteral("ok") && model->rowCount() == 0,
+            "Desktop conflated empty coverage with a zero-row query");
+    control<QPushButton>(window, "copyQueryStatus").click();
+    const auto guiLines = QApplication::clipboard()->text().toUtf8().trimmed().split('\n');
+    native.start(binary, {directory, QStringLiteral("-q"), noMatches,
+                          QStringLiteral("--strict"), QStringLiteral("--status-json")});
+    require(native.waitForFinished(5000) && native.exitCode() == (empty ? 1 : 0),
+            "CLI strict coverage status differs from desktop");
+    const auto cliLines = native.readAllStandardOutput().trimmed().split('\n');
+    require(guiLines.size() == 2 && cliLines.size() == 2, "Strict zero-row coverage records missing");
+    const auto guiCoverage = QJsonDocument::fromJson(guiLines.front());
+    const auto cliCoverage = QJsonDocument::fromJson(cliLines.front());
+    require(guiCoverage == cliCoverage && guiCoverage.object().value(QStringLiteral("complete")).toBool() == !empty,
+            "Desktop strict coverage record differs from native CLI");
+  };
+  verifyStrictEmpty(lifecycle.path(), false);
+  QTemporaryDir emptyProject;
+  require(emptyProject.isValid(), "Could not create empty project");
+  window.openWorkspace(emptyProject.path());
+  waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 5")); }, "Empty root did not create an index");
+  verifyStrictEmpty(emptyProject.path(), true);
   std::cout << "Desktop query parity passed for typed values, navigation, trace tree/table, strict pack records, retained generations and lifecycle coordinates.\n";
 }
 

@@ -441,9 +441,14 @@ void QueryWorkspace::setSnapshot(std::uint64_t generation, PackCoverage coverage
   generation_ = generation;
   coverage_ = coverage;
   snapshot_ = std::move(snapshot);
-  generationLabel_->setText(QStringLiteral("Generation %1 · %2 files").arg(generation_).arg(coverage.indexed_files));
-  generationLabel_->setToolTip(QStringLiteral("%1 files with parse errors, %2 discovery warnings")
-                                   .arg(coverage.parse_error_files).arg(coverage.discovery_warnings));
+  const auto files = coverage.indexed_files == 1 ? QStringLiteral("1 file")
+                       : QStringLiteral("%1 files").arg(coverage.indexed_files);
+  generationLabel_->setText(QStringLiteral("Generation %1 · %2").arg(generation_).arg(files));
+  const auto partial = coverage.parse_error_files == 1 ? QStringLiteral("1 file with parse errors")
+                           : QStringLiteral("%1 files with parse errors").arg(coverage.parse_error_files);
+  const auto warnings = coverage.discovery_warnings == 1 ? QStringLiteral("1 discovery warning")
+                            : QStringLiteral("%1 discovery warnings").arg(coverage.discovery_warnings);
+  generationLabel_->setToolTip(QStringLiteral("%1, %2").arg(partial, warnings));
   if (model_->result()) openSelectedLocation();
 }
 
@@ -891,8 +896,10 @@ void QueryWorkspace::finish(std::uint64_t id, std::vector<Statement> statements,
         : QStringLiteral("%1\n%2:%3").arg(statement.label, statement.source).arg(statement.line));
   }
   const bool strictFailure = request.strict && (truncated || !pack_coverage_complete(request.coverage));
-  request.item->setText(1, strictFailure ? QStringLiteral("Strict failed") :
-      (errors == 0 ? QStringLiteral("Done") : QStringLiteral("%1 error(s)").arg(errors)));
+  auto status = QStringLiteral("Done");
+  if (errors == 1) status = QStringLiteral("1 error");
+  if (errors > 1) status = QStringLiteral("%1 errors").arg(errors);
+  request.item->setText(1, strictFailure ? QStringLiteral("Strict failed") : status);
   request.item->setToolTip(0, QStringLiteral("Request %1 · generation %2\nQueued %3 · ran %4")
                                     .arg(id).arg(request.generation).arg(formatDuration(queueMs), formatDuration(runMs)));
   request.item->setExpanded(true);
@@ -937,8 +944,12 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
   }
   const auto &result = *statement.result;
   const auto rendering = Clock::now();
-  auto status = QStringLiteral("%1 · %2 · %3 rows").arg(meta, statement.caseId).arg(result.rows.size());
-  if (!pack_coverage_complete(request.coverage)) status += QStringLiteral(" · Partial index");
+  const auto rows = result.rows.size() == 1 ? QStringLiteral("1 row")
+                    : QStringLiteral("%1 rows").arg(result.rows.size());
+  auto status = QStringLiteral("%1 · %2 · %3").arg(meta, statement.caseId, rows);
+  if (request.generation > 0 && !pack_coverage_complete(request.coverage)) {
+    status += request.coverage.indexed_files == 0 ? QStringLiteral(" · Empty index") : QStringLiteral(" · Partial index");
+  }
   if (result.truncated) status += QStringLiteral(" · Truncated");
   if (result.trace_limited) status += QStringLiteral(" · Trace limit");
   resultStatus_->setText(status);
