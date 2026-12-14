@@ -42,6 +42,23 @@ build/sourcequery examples/forwarding \
 See the [query guide](docs/querying.md) for named bindings, schema joins,
 the scope of parameter tracing and the stop statuses.
 
+## Reading a trace
+
+The default tree groups each argument under its caller. On the forwarding
+example above, the two indented calls form a path across three files.
+
+```text
+compose.js:3:1 greet(name)
+└─ salutation.js:3 addSalutation(person) ← argument 1: recipient [resolved]
+   at compose.js:5:12  via recipient
+   └─ frame.js:1 frame(text) ← argument 1: message [terminal]
+      at salutation.js:5:12  via message
+```
+
+Use `.format classic` for the earlier display or `.format tree` to switch
+back. The one-shot CLI accepts `--format classic` and `--format tree`.
+SQL queries always return tables.
+
 ## Taint analysis and security review
 
 Taint analysis helps developers find potential vulnerabilities by following

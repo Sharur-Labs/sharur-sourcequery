@@ -51,7 +51,7 @@ public:
         const std::string_view previous_name =
             alias == 0 ? parameters_.at(position)->name : aliases_[alias].name;
         const bool renamed = !target.empty() && target != previous_name;
-        const auto length = aliases_[alias].length + renamed;
+        const auto length = aliases_[alias].length + static_cast<std::size_t>(renamed);
         const auto old = result.find(position);
         if (old != result.end() && aliases_[old->second].length <= length) {
           continue;
@@ -108,21 +108,22 @@ bool ecmascript(std::string_view language) {
 bool c_family(std::string_view language) { return language == "c" || language == "cpp"; }
 
 std::string_view trim(std::string_view text) {
-  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
     text.remove_prefix(1);
   }
-  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
     text.remove_suffix(1);
   }
   return text;
 }
 
 bool identifier(std::string_view text) {
-  if (text.empty() || std::isdigit(static_cast<unsigned char>(text.front()))) {
+  if (text.empty() || std::isdigit(static_cast<unsigned char>(text.front())) != 0) {
     return false;
   }
   return std::all_of(text.begin(), text.end(), [](unsigned char character) {
-    return std::isalnum(character) || character == '_' || character == '$' || character >= 0x80;
+    return std::isalnum(character) != 0 || character == '_' || character == '$' ||
+           character >= 0x80;
   });
 }
 
@@ -191,15 +192,15 @@ bool inside_repository(const fs::path &path) {
 template <class T> struct Candidates {
   const T *value = nullptr;
   bool ambiguous = false;
-
-  void add(const T *candidate) {
-    if (value == nullptr) {
-      value = candidate;
-    } else if (value != candidate) {
-      ambiguous = true;
-    }
-  }
 };
+
+template <class T> void add_candidate(Candidates<T> &matches, const T *candidate) {
+  if (matches.value == nullptr) {
+    matches.value = candidate;
+  } else if (matches.value != candidate) {
+    matches.ambiguous = true;
+  }
+}
 
 template <class Map, class Key> typename Map::mapped_type find(const Map &index, const Key &key) {
   const auto entry = index.find(key);
@@ -276,7 +277,8 @@ public:
     }
   }
 
-  Resolution resolve(const SourceFile &source, const Function &caller, const Call &call) const {
+  [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
+                                   const Call &call) const {
     if (!call.supported) {
       return unsupported;
     }
@@ -323,15 +325,15 @@ private:
     } else if (file.language == "python" && path.extension() == ".py") {
       auto module = path_parts(path.stem() == "__init__" ? path.parent_path()
                                                          : fs::path(path).replace_extension());
-      python_modules_[module].add(&file);
+      add_candidate(python_modules_[module], &file);
       if (!module.empty() && module.front() == "src") {
         module.erase(module.begin());
-        python_src_modules_[module].add(&file);
+        add_candidate(python_src_modules_[module], &file);
       }
     }
     locations_.emplace(&file, location);
     for (const auto &binding : file.imports) {
-      imports_[{file.path, binding.local}].add(&binding);
+      add_candidate(imports_[{file.path, binding.local}], &binding);
     }
     for (const auto &function : file.functions) {
       if (!function.eligible) {
@@ -341,20 +343,20 @@ private:
       const auto inner = name_parts(function.scope, "::");
       scope.insert(scope.end(), inner.begin(), inner.end());
       auto name = qualified(scope, {function.name});
-      local_[{file.path, name}].add(&function);
+      add_candidate(local_[{file.path, name}], &function);
       const bool owned_rust_module = file.language == "rust" && !location.group.empty();
       if (!function.file_local && (c_family(file.language) || owned_rust_module ||
                                    (file.language == "go" && !file.package.empty()))) {
-        shared_[{file.language, location.group, std::move(name)}].add(&function);
+        add_candidate(shared_[{file.language, location.group, std::move(name)}], &function);
       }
       for (const auto &exported : function.exports) {
-        exports_[{file.path, exported}].add(&function);
+        add_candidate(exports_[{file.path, exported}], &function);
       }
     }
   }
 
-  Candidates<Function> lookup(const SourceFile &source, const std::string &directory,
-                              const std::string &name, bool same_file = true) const {
+  [[nodiscard]] Candidates<Function> lookup(const SourceFile &source, const std::string &directory,
+                                            const std::string &name, bool same_file = true) const {
     const auto shared = find(shared_, Shared{source.language, directory, name});
     if (same_file) {
       const auto local = find(local_, Symbols{source.path, name});
@@ -368,7 +370,8 @@ private:
     return shared;
   }
 
-  Resolution resolve_c(const SourceFile &source, const Function &caller, Names names) const {
+  [[nodiscard]] Resolution resolve_c(const SourceFile &source, const Function &caller,
+                                     Names names) const {
     if (names.front().empty()) {
       names.erase(names.begin());
       return resolve_match(lookup(source, {}, qualified({}, names)));
@@ -383,7 +386,8 @@ private:
     }
   }
 
-  Resolution resolve_rust(const SourceFile &source, const Function &caller, Names names) const {
+  [[nodiscard]] Resolution resolve_rust(const SourceFile &source, const Function &caller,
+                                        Names names) const {
     const auto scope = name_parts(caller.scope, "::");
     const auto &location = locations_.at(&source);
     auto prefix = location.prefix;
@@ -429,7 +433,7 @@ private:
     return resolve_match(lookup(source, location.group, name));
   }
 
-  Resolution resolve_go(const SourceFile &source, const Names &names) const {
+  [[nodiscard]] Resolution resolve_go(const SourceFile &source, const Names &names) const {
     const auto &location = locations_.at(&source);
     if (names.size() == 1) {
       const auto name = qualified(location.prefix, names);
@@ -448,7 +452,7 @@ private:
     }
     const auto path = repository_path(fs::path(location.group) / module);
     if (!inside_repository(path) ||
-        !std::isupper(static_cast<unsigned char>(names.back().front()))) {
+        std::isupper(static_cast<unsigned char>(names.back().front())) == 0) {
       return {};
     }
     const auto packages = go_packages_.find(path);
@@ -462,7 +466,8 @@ private:
     return resolve_match(lookup(source, path, name, false));
   }
 
-  Candidates<SourceFile> python_module(const SourceFile &source, std::string_view specifier) const {
+  [[nodiscard]] Candidates<SourceFile> python_module(const SourceFile &source,
+                                                     std::string_view specifier) const {
     const auto level = specifier.find_first_not_of('.');
     const auto dots = level == std::string_view::npos ? specifier.size() : level;
     auto names = name_parts(specifier.substr(dots), ".");
@@ -481,13 +486,14 @@ private:
     auto paths = find(python_modules_, names);
     const auto alternate = find(python_src_modules_, names);
     if (alternate.value != nullptr) {
-      paths.add(alternate.value);
+      add_candidate(paths, alternate.value);
       paths.ambiguous = paths.ambiguous || alternate.ambiguous;
     }
     return paths;
   }
 
-  Candidates<SourceFile> js_module(const SourceFile &source, const std::string &specifier) const {
+  [[nodiscard]] Candidates<SourceFile> js_module(const SourceFile &source,
+                                                 const std::string &specifier) const {
     constexpr std::array<std::string_view, 8> extensions{".js", ".jsx", ".mjs", ".cjs",
                                                          ".ts", ".tsx", ".mts", ".cts"};
     Candidates<SourceFile> paths;
@@ -500,9 +506,9 @@ private:
     }
     const auto extension = base.extension().generic_string();
     const auto add_path = [&](const fs::path &path) {
-      const auto target = find(files_, repository_path(path));
+      const auto *const target = find(files_, repository_path(path));
       if (target != nullptr && ecmascript(target->language)) {
-        paths.add(target);
+        add_candidate(paths, target);
       }
     };
     if (std::find(extensions.begin(), extensions.end(), extension) != extensions.end()) {
@@ -529,8 +535,8 @@ private:
     return paths;
   }
 
-  Resolution from_module(const SourceFile &source, const std::string &specifier, const Names &names,
-                         Visited visited) const {
+  [[nodiscard]] Resolution from_module(const SourceFile &source, const std::string &specifier,
+                                       const Names &names, Visited visited) const {
     const auto paths = source.language == "python" ? python_module(source, specifier)
                                                    : js_module(source, specifier);
     if (paths.ambiguous) {
@@ -547,7 +553,8 @@ private:
                : unsupported;
   }
 
-  Resolution resolve_script(const SourceFile &source, const Names &names, Visited visited) const {
+  [[nodiscard]] Resolution resolve_script(const SourceFile &source, const Names &names,
+                                          Visited visited) const {
     const Symbols symbol{source.path, names.front()};
     if (visited.size() >= 64 || !visited.insert(symbol).second) {
       return unsupported;
@@ -587,7 +594,7 @@ private:
       }
       const Symbols member{parents.value == nullptr ? std::string_view{} : parents.value->path,
                            binding.member};
-      if (!parents.value ||
+      if (parents.value == nullptr ||
           (find(local_, member).value == nullptr && find(imports_, member).value == nullptr)) {
         const bool trailing_dot = !binding.module.empty() && binding.module.back() == '.';
         const auto module = binding.module + (trailing_dot ? "" : ".") + binding.member;
@@ -662,6 +669,7 @@ std::vector<Flow> flows(const Function &function) {
     return {};
   }
   std::vector<const Assignment *> assignments;
+  assignments.reserve(function.assignments.size());
   for (const auto &assignment : function.assignments) {
     assignments.push_back(&assignment);
   }
@@ -686,11 +694,11 @@ std::vector<Flow> flows(const Function &function) {
       // A parallel assignment reads every right-hand side before writing its targets.
       const auto offset = (*next)->offset;
       std::vector<std::pair<const Assignment *, Origins>> updates;
-      do {
+      while (next != assignments.end() && (*next)->offset == offset) {
         const auto *assignment = *next++;
         auto origins = bindings.origins(assignment->identifiers, offset, assignment->name);
         updates.emplace_back(assignment, std::move(origins));
-      } while (next != assignments.end() && (*next)->offset == offset);
+      }
       for (auto &[assignment, origins] : updates) {
         bindings.assign(*assignment, std::move(origins));
       }
@@ -726,7 +734,7 @@ std::vector<Link> links(const std::vector<SourceFile> &files) {
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];
           result.push_back(
-              {&call.arguments[index], parameter, parameter ? "resolved" : "unmapped"});
+              {&call.arguments[index], parameter, parameter != nullptr ? "resolved" : "unmapped"});
         }
       }
     }
