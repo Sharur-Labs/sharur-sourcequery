@@ -30,7 +30,6 @@
 #include <mutex>
 #include <iostream>
 #include <stdexcept>
-#include <thread>
 
 namespace {
 
@@ -336,6 +335,9 @@ void verifyWidgets(const QString &root, const QString &images) {
 struct SlowIndexState {
   std::atomic_bool started{false};
   std::atomic_bool finished{false};
+  std::mutex mutex;
+  std::condition_variable released;
+  bool mayFinish = false;
 };
 
 class StressBackend : public sq::gui::Backend {
@@ -344,8 +346,11 @@ public:
 
   sq::gui::Workspace index(const QString &directory) override {
     if (slow_) {
+      std::unique_lock lock(slow_->mutex);
       slow_->started = true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      if (!slow_->released.wait_for(lock, std::chrono::seconds(5), [this] { return slow_->mayFinish; })) {
+        throw sq::QueryError("Timed out waiting for fixture close");
+      }
       slow_->finished = true;
     }
     const sq::gui::Parameter parameter{QStringLiteral("name"), QStringLiteral("available"),
@@ -406,6 +411,11 @@ void verifyStress(const QString &directory) {
   waitFor([&] { return slow->started.load(); }, "Index worker did not start");
   require(!slow->finished.load(), "Index worker was already idle at close");
   closing->close();
+  {
+    const std::lock_guard lock(slow->mutex);
+    slow->mayFinish = true;
+  }
+  slow->released.notify_all();
   closing.reset();
   QApplication::processEvents();
   require(slow->finished.load(), "Window destruction did not finish the in-progress worker job");
