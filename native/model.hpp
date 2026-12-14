@@ -18,6 +18,7 @@ struct BranchArm {
   std::size_t control_offset, offset, end_offset;
   int line, column;
   std::string label;
+  std::size_t exhaustive_arms = 0;
 };
 
 using BranchPath = std::vector<BranchArm>;
@@ -62,6 +63,7 @@ struct ReturnValue {
   Names identifiers;
   std::optional<CallSite> result_call;
   BranchPath branches;
+  std::size_t end_offset = 0;
 };
 struct Function {
   std::string name;

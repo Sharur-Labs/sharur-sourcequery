@@ -74,6 +74,7 @@ struct Point {
   Id function, symbol, detail, branches;
   int line, column, position;
   Kind kind;
+  bool active = true;
   Id first_edge = none, last_edge = none, stop = 0;
 };
 
@@ -166,6 +167,8 @@ public:
     edges.push_back({target, call});
   }
 
+  void deactivate(Id point) { points[point].active = false; }
+
   void add_receiver(Id function, Id call) {
     const auto index = index_of(receivers.size());
     auto &item = definitions[function];
@@ -197,7 +200,7 @@ public:
             point.position};
   }
 
-  [[nodiscard]] Id find(const LifecycleAnchor &anchor) const {
+  [[nodiscard]] Id find(const LifecycleAnchor &anchor, bool allow_inactive = false) const {
     if (anchor.path.empty() || anchor.line <= 0 || anchor.column <= 0) {
       throw std::invalid_argument("Lifecycle anchors require a path, line, and byte column.");
     }
@@ -206,7 +209,8 @@ public:
                                         [&](Id id, const auto &at) { return coordinate(id) < at; });
     Id result = none;
     for (auto next = begin; next != anchors.end() && coordinate(*next) == target; ++next) {
-      if (!anchor.symbol.empty() && text.get(points[*next].symbol) != anchor.symbol) {
+      if ((!allow_inactive && !points[*next].active) ||
+          (!anchor.symbol.empty() && text.get(points[*next].symbol) != anchor.symbol)) {
         continue;
       }
       if (result != none) {
@@ -255,9 +259,17 @@ public:
   void seed(std::string_view name, Id point) { root_[name] = {{0, point}}; }
 
   void returned() {
-    if (!branches_.empty()) {
+    if (branches_.empty()) {
+      root_returned_ = true;
+    } else {
       branches_.back().active.returned = true;
     }
+  }
+
+  [[nodiscard]] bool reachable() const {
+    return !root_returned_ &&
+           std::none_of(branches_.begin(), branches_.end(),
+                        [](const BranchState &branch) { return branch.active.returned; });
   }
 
   void enter(const BranchPath &path) {
@@ -331,12 +343,12 @@ private:
     branch.alternatives.push_back(std::move(branch.active));
     const auto &first = *branch.alternatives.front().arm;
     std::size_t end = first.end_offset;
-    bool exhaustive = first.label == "do";
+    const bool exhaustive =
+        first.label == "do" || first.exhaustive_arms == branch.alternatives.size();
     bool continues = false;
     std::set<std::string_view> changed;
     for (const auto &arm : branch.alternatives) {
       end = std::max(end, arm.arm->end_offset);
-      exhaustive = exhaustive || (first.label == "if" && arm.arm->label == "else");
       if (arm.returned) {
         continue;
       }
@@ -406,6 +418,7 @@ private:
   Id function_;
   Environment root_;
   std::vector<BranchState> branches_;
+  bool root_returned_ = false;
 };
 
 struct Event {
@@ -415,14 +428,15 @@ struct Event {
   const BranchPath *branches;
   const Assignment *assignment = nullptr;
   std::optional<CallSite> result_call = std::nullopt;
-  bool returned = false;
 };
+
+bool same_arm(const BranchArm &left, const BranchArm &right) {
+  return left.control_offset == right.control_offset && left.offset == right.offset;
+}
 
 bool same_path(const BranchPath &left, const BranchPath &right) {
   return left.size() == right.size() &&
-         std::equal(left.begin(), left.end(), right.begin(), [](const auto &a, const auto &b) {
-           return a.control_offset == b.control_offset && a.offset == b.offset;
-         });
+         std::equal(left.begin(), left.end(), right.begin(), same_arm);
 }
 
 using Spans = std::map<std::pair<std::size_t, std::size_t>, Id>;
@@ -446,16 +460,31 @@ void read_event(Graph &graph, Bindings &bindings, const Spans &spans, const Even
 
 void local_edges(Graph &graph, Bindings &bindings, const Spans &spans, std::vector<Event> &events) {
   std::stable_sort(events.begin(), events.end(), [](const Event &left, const Event &right) {
-    return left.offset < right.offset;
+    // Expression events at the exclusive end complete before the enclosing return exits.
+    return std::make_pair(left.offset, left.point == none) <
+           std::make_pair(right.offset, right.point == none);
   });
   auto event = events.begin();
   while (event != events.end()) {
     bindings.enter(*event->branches);
-    if (event->assignment == nullptr) {
-      read_event(graph, bindings, spans, *event);
-      if (event->returned) {
+    if (event->point == none) {
+      if (bindings.reachable()) {
         bindings.returned();
       }
+      ++event;
+      continue;
+    }
+    if (!bindings.reachable()) {
+      graph.deactivate(event->point);
+      ++event;
+      continue;
+    }
+    if (event->names == nullptr) {
+      ++event;
+      continue;
+    }
+    if (event->assignment == nullptr) {
+      read_event(graph, bindings, spans, *event);
       ++event;
       continue;
     }
@@ -475,6 +504,30 @@ void local_edges(Graph &graph, Bindings &bindings, const Spans &spans, std::vect
 struct ArgumentPoints {
   Id input, call;
 };
+
+struct ReturnExit {
+  std::size_t offset;
+  BranchPath branches;
+};
+
+void add_exit(std::map<std::pair<int, int>, ReturnExit> &exits, const ReturnValue &returned) {
+  auto end = std::max(returned.offset, returned.end_offset);
+  if (returned.result_call) {
+    end = std::max(end, returned.result_call->end_offset);
+  }
+  const auto [position, inserted] =
+      exits.try_emplace({returned.line, returned.column}, ReturnExit{end, returned.branches});
+  if (!inserted) {
+    auto &exit = position->second;
+    exit.offset = std::max(exit.offset, end);
+    // Each returned alternative is evaluated on its own arm. The statement exits
+    // their common enclosing path after the full expression has been evaluated.
+    const auto first_difference =
+        std::mismatch(exit.branches.begin(), exit.branches.end(), returned.branches.begin(),
+                      returned.branches.end(), same_arm);
+    exit.branches.erase(first_difference.first, exit.branches.end());
+  }
+}
 
 class IndexBuilder {
 public:
@@ -519,23 +572,34 @@ private:
       const auto branch = branch_text(call.branches);
       const auto result = graph_->add_point(id, Kind::call_result, call.line, call.column,
                                             call.callee, snippet(call.callee), branch);
+      events.push_back({call.offset, result, nullptr, &call.branches});
       if (call.end_offset > call.offset) {
         spans.emplace(std::make_pair(call.offset, call.end_offset), result);
       }
       for (const auto &argument : call.arguments) {
+        const auto preview = snippet(argument.text);
+        const auto reference = sole_identifier(argument.identifiers);
+        const auto symbol = reference.empty() ? std::string_view(preview) : reference;
         const auto point = graph_->add_point(id, Kind::argument, argument.line, argument.column,
-                                             sole_identifier(argument.identifiers),
-                                             snippet(argument.text), branch, argument.position);
+                                             symbol, preview, branch, argument.position);
         arguments_.emplace(&argument, ArgumentPoints{point, result});
-        events.push_back({argument.offset, point, &argument.identifiers, &call.branches});
+        // Only an exact span models the argument as the complete nested call result.
+        const CallSite span{argument.offset, argument.offset + argument.text.size()};
+        events.push_back(
+            {argument.offset, point, &argument.identifiers, &call.branches, nullptr, span});
       }
     }
+    std::map<std::pair<int, int>, ReturnExit> exits;
     for (const auto &returned : function.returns) {
       const auto point = graph_->add_point(
           id, Kind::returned, returned.line, returned.column, sole_identifier(returned.identifiers),
           references(returned.identifiers), branch_text(returned.branches));
       events.push_back({returned.offset, point, &returned.identifiers, &returned.branches, nullptr,
-                        returned.result_call, true});
+                        returned.result_call});
+      add_exit(exits, returned);
+    }
+    for (const auto &[key, exit] : exits) {
+      events.push_back({exit.offset, none, nullptr, &exit.branches});
     }
     local_edges(*graph_, bindings, spans, events);
   }
@@ -544,6 +608,9 @@ private:
     std::unordered_map<Id, Id> linked_calls;
     for (const auto &link : links(files)) {
       const auto argument = arguments_.at(link.argument);
+      if (!graph_->points[argument.input].active || !graph_->points[argument.call].active) {
+        continue;
+      }
       if (link.target == nullptr) {
         graph_->points[argument.input].stop = graph_->text.intern(link.status);
         continue;
@@ -779,7 +846,7 @@ LifecycleResult LifecycleIndex::walk(const LifecycleAnchor &source,
     throw std::invalid_argument("Lifecycle depth must be between 1 and 64.");
   }
   const auto &graph = impl_->graph();
-  const auto target = empty_anchor(destination) ? none : graph.find(destination);
+  const auto target = empty_anchor(destination) ? none : graph.find(destination, true);
   return Walker(graph, target, depth).walk(graph.find(source));
 }
 } // namespace sq
