@@ -202,7 +202,7 @@ auto is_class(std::string_view kind) -> bool {
 
 class Extractor {
 public:
-  Extractor(SourceFile &file, std::string_view source) : file_(file), source_(source) {}
+  Extractor(SourceFile &file, std::string_view source) : file_(&file), source_(source) {}
 
   void extract(TSNode root) {
     switch_imports(root);
@@ -220,7 +220,7 @@ public:
   }
 
 private:
-  SourceFile &file_;
+  SourceFile *file_;
   std::string_view source_;
   std::unordered_set<std::string> c_values_;
   std::unordered_set<std::string> c_internal_;
@@ -231,7 +231,7 @@ private:
                                  : source_.substr(start(node), end(node) - start(node));
   }
 
-  auto c_family() const -> bool { return file_.language == "c" || file_.language == "cpp"; }
+  auto c_family() const -> bool { return file_->language == "c" || file_->language == "cpp"; }
 
   auto path(TSNode node) const -> Names {
     const auto kind = type(node);
@@ -301,7 +301,7 @@ private:
       }
       const auto alias = field(node, "alias");
       const std::string local = ts_node_is_null(alias) ? full.back() : std::string(text(alias));
-      file_.imports.push_back({local, join(full, full.size() - 1), full.back()});
+      file_->imports.push_back({local, join(full, full.size() - 1), full.back()});
     }
   }
 
@@ -319,16 +319,16 @@ private:
     const auto local = ts_node_is_null(name)
                            ? module.substr(slash == std::string_view::npos ? 0 : slash + 1)
                            : text(name);
-    file_.imports.push_back({std::string(local), std::string(module), {}});
+    file_->imports.push_back({std::string(local), std::string(module), {}});
   }
 
   void switch_imports(TSNode root) {
     for (const auto child : named_children(root)) {
-      if (file_.language == "rust" && type(child) == "use_declaration") {
+      if (file_->language == "rust" && type(child) == "use_declaration") {
         rust_use(field(child, "argument"), {});
-      } else if (file_.language == "go" && type(child) == "package_clause") {
-        file_.package = std::string(text(first_named(child)));
-      } else if (file_.language == "go" && type(child) == "import_declaration") {
+      } else if (file_->language == "go" && type(child) == "package_clause") {
+        file_->package = std::string(text(first_named(child)));
+      } else if (file_->language == "go" && type(child) == "import_declaration") {
         walk(
             {child},
             [&](TSNode item) {
@@ -423,7 +423,7 @@ private:
       }
       return c_bindings(field(node, "declarator"));
     }
-    if (file_.language == "rust") {
+    if (file_->language == "rust") {
       const auto binding = rust_binding(field(node, "pattern"));
       return ts_node_is_null(binding) ? Nodes{} : Nodes{binding};
     }
@@ -441,7 +441,7 @@ private:
       }
       const auto names = parameter_nodes(parameter);
       for (const auto name : names) {
-        if (!ts_node_is_missing(name) && (file_.language != "go" || text(name) != "_")) {
+        if (!ts_node_is_missing(name) && (file_->language != "go" || text(name) != "_")) {
           const bool variadic =
               is_one_of(kind, {"variadic_parameter", "variadic_parameter_declaration"});
           function.parameters.push_back({std::string(text(name)), position, line(name),
@@ -527,7 +527,7 @@ private:
     }
     parameters(formals, function);
     gather_body(node, function, scope);
-    file_.functions.push_back(std::move(function));
+    file_->functions.push_back(std::move(function));
   }
 
   auto identifiers(TSNode node) const -> Names {
@@ -547,7 +547,7 @@ private:
       }
       if (kind == "identifier") {
         const auto name = text(part);
-        if ((file_.language != "go" || name != "_") && seen.insert(name).second) {
+        if ((file_->language != "go" || name != "_") && seen.insert(name).second) {
           result.emplace_back(name);
         }
         continue;
@@ -578,7 +578,7 @@ private:
     result.supported = !target.empty();
     if (type(callee) == "selector_expression" && !target.empty()) {
       result.supported =
-          std::any_of(file_.imports.begin(), file_.imports.end(),
+          std::any_of(file_->imports.begin(), file_->imports.end(),
                       [&](const Import &item) { return item.local == target.front(); });
     }
     int position = 1;
@@ -605,7 +605,7 @@ private:
          parent = ts_node_parent(parent)) {
       const auto kind = type(parent);
       if (is_one_of(kind, {"compound_statement", "block", "for_statement"}) ||
-          (file_.language != "c" &&
+          (file_->language != "c" &&
            is_one_of(kind,
                      {"if_statement", "while_statement", "switch_statement", "for_range_loop",
                       "expression_switch_statement", "type_switch_statement", "expression_case",
@@ -622,7 +622,7 @@ private:
       return;
     }
     auto name = std::string(text(target));
-    if (file_.language == "go" && name == "_") {
+    if (file_->language == "go" && name == "_") {
       return;
     }
     auto references = identifiers(value);
@@ -717,7 +717,8 @@ private:
 
   void go_assignments(TSNode node, Function &function) const {
     const auto kind = type(node);
-    Nodes targets, values;
+    Nodes targets;
+    Nodes values;
     std::size_t scope = 0;
     bool compound = false;
     if (kind == "var_spec") {
@@ -757,7 +758,7 @@ private:
              !op.empty() && op != "=");
     } else if (c_family()) {
       c_assignments(node, function);
-    } else if (file_.language == "rust") {
+    } else if (file_->language == "rust") {
       rust_assignments(node, function);
     } else {
       go_assignments(node, function);
@@ -788,6 +789,23 @@ private:
     suppress_shadowed(node, function, sites, scope);
   }
 
+  auto c_value_shadows(const Names &target, const Names &scope) const -> bool {
+    if (c_values_.empty() || target.empty()) {
+      return false;
+    }
+    if (target.front().empty()) {
+      const Names absolute(target.begin() + 1, target.end());
+      return c_values_.count(join(absolute, absolute.size())) != 0;
+    }
+    const auto tail = join(target, target.size());
+    for (std::size_t size = scope.size(); size > 0; --size) {
+      if (c_values_.count(join(scope, size) + "::" + tail) != 0) {
+        return true;
+      }
+    }
+    return c_values_.count(tail) != 0;
+  }
+
   void suppress_shadowed(TSNode node, Function &function,
                          const std::vector<std::pair<std::size_t, Names>> &sites,
                          const Names &scope) const {
@@ -795,8 +813,8 @@ private:
     for (const auto &parameter : function.parameters) {
       bound[parameter.name] = end(node);
     }
-    if (file_.language == "go") {
-      for (const auto field_name : {"receiver", "result"}) {
+    if (file_->language == "go") {
+      for (const std::string_view field_name : {"receiver", "result"}) {
         for (const auto parameter : named_children(field(node, field_name))) {
           for (const auto name : fields(parameter, "name")) {
             bound[text(name)] = end(node);
@@ -812,31 +830,14 @@ private:
         scope = std::max(scope, assignment->scope_end == 0 ? end(node) : assignment->scope_end);
         ++assignment;
       }
-      if (!target.empty() && (target.size() == 1 || file_.language == "go")) {
+      if (!target.empty() && (target.size() == 1 || file_->language == "go")) {
         const auto found = bound.find(target.front());
         if (found != bound.end() && found->second > offset) {
           function.calls[index].supported = false;
         }
       }
-      if (!c_values_.empty() && !target.empty() && function.calls[index].supported) {
-        if (target.front().empty()) {
-          const Names absolute(target.begin() + 1, target.end());
-          function.calls[index].supported = c_values_.count(join(absolute, absolute.size())) == 0;
-        } else {
-          auto context = scope;
-          const auto tail = join(target, target.size());
-          while (true) {
-            const auto full = context.empty() ? tail : join(context, context.size()) + "::" + tail;
-            if (c_values_.count(full) != 0) {
-              function.calls[index].supported = false;
-              break;
-            }
-            if (context.empty()) {
-              break;
-            }
-            context.pop_back();
-          }
-        }
+      if (function.calls[index].supported && c_value_shadows(target, scope)) {
+        function.calls[index].supported = false;
       }
     }
   }
