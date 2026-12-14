@@ -205,7 +205,25 @@ TEST_F(NativeCliTest, StrictModeReportsIncompleteIndexButKeepsSuccessfulQuerySta
   EXPECT_NE(result.errors.find("incomplete index"), std::string::npos);
 }
 
+TEST_F(NativeCliTest, StrictModeRejectsAnEmptyIndexWhileNonstrictKeepsTheResult) {
+  write("checks.sql", "-- id: coverage-check\nSELECT path FROM files;\n");
+  const auto path = (root_ / "checks.sql").string();
+  const auto nonstrict = invoke({"--status-json", "--pack", path});
+  const auto strict = invoke({"--strict", "--status-json", "--pack", path});
+  EXPECT_EQ(nonstrict.status, 0);
+  EXPECT_EQ(strict.status, 1);
+  EXPECT_EQ(nonstrict.output, strict.output);
+  EXPECT_NE(strict.output.find("\"indexed_files\":0,\"parse_error_files\":0,"
+                               "\"discovery_warnings\":0,\"complete\":false"),
+            std::string::npos);
+  EXPECT_NE(strict.output.find("\"id\":\"coverage-check\",\"index\":1,\"status\":\"ok\""),
+            std::string::npos);
+  EXPECT_NE(strict.output.find("\"rows\":0"), std::string::npos);
+  EXPECT_NE(strict.errors.find("no indexed source files"), std::string::npos);
+}
+
 TEST_F(NativeCliTest, StrictModeRejectsResultTruncationButAllowsExplicitLimits) {
+  write("card.js", "function browse(label) { return label; }\n");
   const std::string large = "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq "
                             "WHERE x<1001) SELECT x FROM seq";
   const auto nonstrict = invoke({"--status-json", "-q", large});
