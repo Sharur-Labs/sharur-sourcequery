@@ -229,7 +229,8 @@ Search shortest(const Graph &graph, Id origin, Id destination, Id excluded = abs
 }
 
 void location(std::string_view path, int line, int column) {
-  std::cout << sq::detail::display_text(path) << ':' << line << ':' << column;
+  std::cout << sq::detail::display_text(path, std::numeric_limits<std::size_t>::max()) << ':'
+            << line << ':' << column;
 }
 
 void definition(const Definition &item) {

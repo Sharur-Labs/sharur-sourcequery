@@ -54,7 +54,15 @@ if grep -Fq "argument 1: 'sample'" <<< "$trace"; then
 fi
 
 long_fixture=$(mktemp -d)
-trap 'rm -f -- "$long_fixture/chain.py"; rmdir -- "$long_fixture"' EXIT
+printf -v long_directory '%0127d' 0
+cleanup() {
+  rm -f -- "$long_fixture/chain.py" "$long_fixture/$long_directory"$'\t'/gallery.py
+  if [[ -d $long_fixture/$long_directory$'\t' ]]; then
+    rmdir -- "$long_fixture/$long_directory"$'\t'
+  fi
+  rmdir -- "$long_fixture"
+}
+trap cleanup EXIT
 for (( hop = 0; hop < 33; ++hop )); do
   printf 'def hop%d(person):\n    return hop%d(person)\n\n' "$hop" "$((hop + 1))"
 done > "$long_fixture/chain.py"
@@ -62,5 +70,19 @@ printf 'def hop33(person):\n    return person\n\ndef outside(person):\n    retur
   >> "$long_fixture/chain.py"
 bounded=$("$routes" "$long_fixture" chain.py:1:1 chain.py:100:1 chain.py:103:1)
 expect "$bounded" $'Shortest modeled route\nSearch limit reached before finding a route.'
+
+printf -v long_argument '%0130d' 0
+long_path=$long_directory$'\t'/gallery.py
+mkdir -- "$long_fixture/$long_directory"$'\t'
+printf 'def page():\n    return draw("%s")\n\ndef draw(text):\n    return text\n\ndef cache():\n    pass\n' \
+  "$long_argument" > "$long_fixture/$long_path"
+full_path=$("$routes" "$long_fixture" "$long_path:1:1" "$long_path:4:1" "$long_path:7:1")
+expect "$full_path" "$long_directory\x09/gallery.py:2:12"
+expect "$full_path" "$long_directory\x09/gallery.py:4:1"
+expect "$full_path" '…'
+if [[ $full_path == *"$long_argument"* ]]; then
+  printf 'A long argument preview was not capped.\n' >&2
+  exit 1
+fi
 
 printf 'Route fixtures verified.\n'
