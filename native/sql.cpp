@@ -1,0 +1,439 @@
+#include "sql.hpp"
+
+#include "flow.hpp"
+#include "trace.hpp"
+
+#include <sqlite3.h>
+
+#include <chrono>
+#include <memory>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+
+namespace sq {
+namespace {
+constexpr const char *index_schema = R"sql(CREATE TABLE files (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    language TEXT NOT NULL,
+    has_errors INTEGER NOT NULL
+);
+
+CREATE TABLE functions (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    name TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    end_line INTEGER NOT NULL
+);
+
+CREATE TABLE parameters (
+    id INTEGER PRIMARY KEY,
+    function_id INTEGER NOT NULL REFERENCES functions(id),
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    UNIQUE (function_id, position)
+);
+
+CREATE TABLE calls (
+    id INTEGER PRIMARY KEY,
+    function_id INTEGER NOT NULL REFERENCES functions(id),
+    callee TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL
+);
+
+CREATE TABLE arguments (
+    id INTEGER PRIMARY KEY,
+    call_id INTEGER NOT NULL REFERENCES calls(id),
+    text TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    UNIQUE (call_id, position)
+);
+
+CREATE TABLE argument_links (
+    argument_id INTEGER PRIMARY KEY REFERENCES arguments(id),
+    target_parameter_id INTEGER REFERENCES parameters(id),
+    status TEXT NOT NULL
+);
+
+CREATE TABLE _flow_edges (
+    parameter_id INTEGER NOT NULL REFERENCES parameters(id),
+    argument_id INTEGER NOT NULL REFERENCES arguments(id),
+    via TEXT NOT NULL
+);
+
+CREATE VIEW flows AS
+SELECT
+    files.path,
+    files.language,
+    functions.name AS function_name,
+    functions.line AS function_line,
+    parameters.name AS parameter,
+    parameters.position AS parameter_position,
+    calls.callee,
+    calls.line AS call_line,
+    arguments.text AS argument,
+    arguments.position AS argument_position,
+    _flow_edges.via,
+    files.id AS file_id,
+    functions.id AS function_id,
+    parameters.id AS parameter_id,
+    calls.id AS call_id,
+    arguments.id AS argument_id
+FROM _flow_edges
+JOIN parameters ON parameters.id = _flow_edges.parameter_id
+JOIN arguments ON arguments.id = _flow_edges.argument_id
+JOIN calls ON calls.id = arguments.call_id
+JOIN functions ON functions.id = calls.function_id
+JOIN files ON files.id = functions.file_id;)sql";
+
+constexpr const char *indexes = R"sql(
+CREATE INDEX functions_by_file ON functions(file_id);
+CREATE INDEX functions_by_name ON functions(name);
+CREATE INDEX parameters_by_name ON parameters(name);
+CREATE INDEX calls_by_function ON calls(function_id);
+CREATE INDEX calls_by_callee ON calls(callee);
+CREATE INDEX argument_links_by_target ON argument_links(target_parameter_id);
+CREATE INDEX flows_by_parameter ON _flow_edges(parameter_id, argument_id);
+CREATE INDEX flows_by_argument ON _flow_edges(argument_id);
+)sql";
+
+constexpr std::size_t max_rows = 1'000;
+constexpr std::size_t max_result_bytes = std::size_t{8} * 1024 * 1024;
+constexpr int max_sql_bytes = 100'000;
+constexpr int max_value_bytes = 4 * 1024 * 1024;
+constexpr int step_interval = 1'000;
+constexpr int max_step_checks = 10'000;
+constexpr auto query_seconds = std::chrono::seconds(2);
+
+using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+
+[[noreturn]] void fail(sqlite3 *db, int code) {
+  if (code == SQLITE_INTERRUPT) {
+    throw QueryError("Query exceeded the SQLite execution budget.");
+  }
+  const std::string message = db != nullptr ? sqlite3_errmsg(db) : sqlite3_errstr(code);
+  if (code == SQLITE_AUTH || message.find("not authorized") != std::string::npos) {
+    throw QueryError("Only read-only queries are allowed.");
+  }
+  throw QueryError(message == "not an error" ? sqlite3_errstr(code) : message);
+}
+
+void check(sqlite3 *db, int code) {
+  if (code != SQLITE_OK) {
+    fail(db, code);
+  }
+}
+
+void execute(sqlite3 *db, const char *sql) {
+  check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
+}
+
+Statement prepare(sqlite3 *db, std::string_view sql, const char **tail = nullptr) {
+  sqlite3_stmt *raw = nullptr;
+  const int code = sqlite3_prepare_v2(db, sql.data(), static_cast<int>(sql.size()), &raw, tail);
+  Statement statement(raw, sqlite3_finalize);
+  check(db, code);
+  return statement;
+}
+
+void bind_value(sqlite3_stmt *statement, int column, int value) {
+  check(sqlite3_db_handle(statement), sqlite3_bind_int(statement, column, value));
+}
+
+void bind_value(sqlite3_stmt *statement, int column, std::int64_t value) {
+  check(sqlite3_db_handle(statement), sqlite3_bind_int64(statement, column, value));
+}
+
+void bind_value(sqlite3_stmt *statement, int column, double value) {
+  check(sqlite3_db_handle(statement), sqlite3_bind_double(statement, column, value));
+}
+
+void bind_value(sqlite3_stmt *statement, int column, std::monostate /*value*/) {
+  check(sqlite3_db_handle(statement), sqlite3_bind_null(statement, column));
+}
+
+void bind_value(sqlite3_stmt *statement, int column, std::string_view value) {
+  const auto *text = value.empty() ? "" : value.data();
+  check(sqlite3_db_handle(statement),
+        sqlite3_bind_text64(statement, column, text, value.size(), SQLITE_TRANSIENT, SQLITE_UTF8));
+}
+
+void bind_value(sqlite3_stmt *statement, int column, const Blob &value) {
+  const int code = value.empty() ? sqlite3_bind_zeroblob(statement, column, 0)
+                                 : sqlite3_bind_blob64(statement, column, value.data(),
+                                                       value.size(), SQLITE_TRANSIENT);
+  check(sqlite3_db_handle(statement), code);
+}
+
+template <typename... Values>
+std::int64_t insert(sqlite3_stmt *statement, const Values &...values) {
+  int column = 1;
+  (bind_value(statement, column++, values), ...);
+  auto *db = sqlite3_db_handle(statement);
+  const int code = sqlite3_step(statement);
+  if (code != SQLITE_DONE) {
+    fail(db, code);
+  }
+  check(db, sqlite3_reset(statement));
+  return sqlite3_last_insert_rowid(db);
+}
+
+std::string alias_path(const Names &names) {
+  std::string path;
+  for (const auto &name : names) {
+    if (!path.empty()) {
+      path += " -> ";
+    }
+    path += name;
+  }
+  return path;
+}
+
+void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
+  const auto add_file =
+      prepare(db, "INSERT INTO files(path, language, has_errors) VALUES (?, ?, ?)");
+  const auto add_function = prepare(
+      db, "INSERT INTO functions(file_id, name, line, column, end_line) VALUES (?, ?, ?, ?, ?)");
+  const auto add_parameter = prepare(
+      db,
+      "INSERT INTO parameters(function_id, name, position, line, column) VALUES (?, ?, ?, ?, ?)");
+  const auto add_call =
+      prepare(db, "INSERT INTO calls(function_id, callee, line, column) VALUES (?, ?, ?, ?)");
+  const auto add_argument = prepare(db, "INSERT INTO arguments(call_id, text, position, line, "
+                                        "column, offset) VALUES (?, ?, ?, ?, ?, ?)");
+  const auto add_flow =
+      prepare(db, "INSERT INTO _flow_edges(parameter_id, argument_id, via) VALUES (?, ?, ?)");
+  const auto add_link = prepare(
+      db, "INSERT INTO argument_links(argument_id, target_parameter_id, status) VALUES (?, ?, ?)");
+  std::unordered_map<const Parameter *, std::int64_t> parameter_ids;
+  std::unordered_map<const Argument *, std::int64_t> argument_ids;
+
+  for (const auto &file : files) {
+    const auto file_id = insert(add_file.get(), file.path, file.language, file.has_errors);
+    for (const auto &function : file.functions) {
+      const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
+                                      function.column, function.end_line);
+      for (const auto &parameter : function.parameters) {
+        const auto id = insert(add_parameter.get(), function_id, parameter.name, parameter.position,
+                               parameter.line, parameter.column);
+        parameter_ids.emplace(&parameter, id);
+      }
+      for (const auto &call : function.calls) {
+        const auto call_id =
+            insert(add_call.get(), function_id, call.callee, call.line, call.column);
+        for (const auto &argument : call.arguments) {
+          const auto id =
+              insert(add_argument.get(), call_id, argument.text, argument.position, argument.line,
+                     argument.column, static_cast<std::int64_t>(argument.offset));
+          argument_ids.emplace(&argument, id);
+        }
+      }
+      for (const auto &flow : flows(function)) {
+        insert(add_flow.get(), parameter_ids.at(flow.parameter), argument_ids.at(flow.argument),
+               alias_path(flow.via));
+      }
+    }
+  }
+
+  for (const auto &link : links(files)) {
+    const auto argument_id = argument_ids.at(link.argument);
+    if (link.target != nullptr) {
+      insert(add_link.get(), argument_id, parameter_ids.at(link.target), link.status);
+    } else {
+      insert(add_link.get(), argument_id, std::monostate{}, link.status);
+    }
+  }
+}
+
+int authorize(void * /*context*/, int action, const char * /*first*/, const char *detail,
+              const char * /*database*/, const char * /*trigger*/) {
+  switch (action) {
+  case SQLITE_SELECT:
+  case SQLITE_READ:
+  case SQLITE_RECURSIVE:
+    return SQLITE_OK;
+  case SQLITE_FUNCTION:
+    return detail != nullptr && sqlite3_stricmp(detail, "load_extension") == 0 ? SQLITE_DENY
+                                                                               : SQLITE_OK;
+  default:
+    return SQLITE_DENY;
+  }
+}
+
+class ProgressBudget {
+public:
+  explicit ProgressBudget(sqlite3 *db) : db_(db) {
+    sqlite3_progress_handler(db_, step_interval, should_stop, this);
+  }
+  ~ProgressBudget() { sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
+  ProgressBudget(const ProgressBudget &) = delete;
+  ProgressBudget &operator=(const ProgressBudget &) = delete;
+  ProgressBudget(ProgressBudget &&) = delete;
+  ProgressBudget &operator=(ProgressBudget &&) = delete;
+
+private:
+  using Clock = std::chrono::steady_clock;
+
+  static int should_stop(void *state) {
+    auto &budget = *static_cast<ProgressBudget *>(state);
+    return static_cast<int>(++budget.checks_ >= max_step_checks ||
+                            Clock::now() >= budget.deadline_);
+  }
+
+  sqlite3 *db_;
+  Clock::time_point deadline_ = Clock::now() + query_seconds;
+  int checks_ = 0;
+};
+
+void bind_parameters(sqlite3_stmt *statement, const Bindings &parameters) {
+  const int count = sqlite3_bind_parameter_count(statement);
+  for (int column = 1; column <= count; ++column) {
+    const char *key = sqlite3_bind_parameter_name(statement, column);
+    if (key == nullptr || (*key != ':' && *key != '$' && *key != '@')) {
+      throw QueryError("Use named parameters such as :name.");
+    }
+    const auto parameter = parameters.find(key + 1);
+    if (parameter == parameters.end()) {
+      throw QueryError("No value supplied for " + std::string(key) + ".");
+    }
+    std::visit([&](const auto &value) { bind_value(statement, column, value); }, parameter->second);
+  }
+}
+
+Value read_value(sqlite3_stmt *statement, int column) {
+  switch (sqlite3_column_type(statement, column)) {
+  case SQLITE_INTEGER:
+    return static_cast<std::int64_t>(sqlite3_column_int64(statement, column));
+  case SQLITE_FLOAT:
+    return sqlite3_column_double(statement, column);
+  case SQLITE_TEXT: {
+    const void *text = sqlite3_column_text(statement, column);
+    if (text == nullptr) {
+      fail(sqlite3_db_handle(statement), SQLITE_NOMEM);
+    }
+    const auto size = static_cast<std::size_t>(sqlite3_column_bytes(statement, column));
+    return std::string(static_cast<const char *>(text), size);
+  }
+  case SQLITE_BLOB: {
+    const auto *blob = static_cast<const unsigned char *>(sqlite3_column_blob(statement, column));
+    const auto size = static_cast<std::size_t>(sqlite3_column_bytes(statement, column));
+    return size == 0 ? Blob{} : Blob(blob, blob + size);
+  }
+  default:
+    return std::monostate{};
+  }
+}
+
+std::size_t value_size(const Value &value) {
+  return std::visit(
+      [](const auto &cell) -> std::size_t {
+        using T = std::decay_t<decltype(cell)>;
+        if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, Blob>) {
+          return cell.size();
+        }
+        return 8;
+      },
+      value);
+}
+
+Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, bool cross_trace) {
+  const ProgressBudget progress(db);
+  const char *tail = nullptr;
+  auto statement = prepare(db, sql, &tail);
+  if (!statement || sqlite3_column_count(statement.get()) == 0) {
+    throw QueryError("Enter a SELECT query or TRACE command.");
+  }
+  const auto trailing_size = static_cast<std::size_t>(sql.data() + sql.size() - tail);
+  if (trailing_size != 0 && prepare(db, std::string_view(tail, trailing_size))) {
+    throw QueryError("You can only execute one statement at a time.");
+  }
+  if (sqlite3_stmt_readonly(statement.get()) == 0) {
+    throw QueryError("Only read-only queries are allowed.");
+  }
+  bind_parameters(statement.get(), parameters);
+
+  const int column_count = sqlite3_column_count(statement.get());
+  Result result;
+  result.cross_trace = cross_trace;
+  for (int column = 0; column < column_count; ++column) {
+    const auto *name = sqlite3_column_name(statement.get(), column);
+    if (name == nullptr) {
+      fail(db, SQLITE_NOMEM);
+    }
+    result.columns.emplace_back(name);
+  }
+
+  std::size_t bytes = 0;
+  for (int code = sqlite3_step(statement.get()); code != SQLITE_DONE;
+       code = sqlite3_step(statement.get())) {
+    if (code != SQLITE_ROW) {
+      fail(db, code);
+    }
+    if (result.rows.size() == max_rows) {
+      result.truncated = true;
+      break;
+    }
+    std::vector<Value> row;
+    row.reserve(static_cast<std::size_t>(column_count));
+    for (int column = 0; column < column_count; ++column) {
+      row.push_back(read_value(statement.get(), column));
+      bytes += value_size(row.back());
+    }
+    if (bytes > max_result_bytes) {
+      result.truncated = true;
+      break;
+    }
+    result.rows.push_back(std::move(row));
+  }
+  return result;
+}
+} // namespace
+
+QueryEngine::QueryEngine(const std::vector<SourceFile> &files) {
+  const int open_result =
+      sqlite3_open_v2(":memory:", &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+  try {
+    check(db_, open_result);
+    execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
+    execute(db_, index_schema);
+    load_index(db_, files);
+    execute(db_, indexes);
+    execute(db_, "COMMIT; PRAGMA query_only = ON;");
+    sqlite3_limit(db_, SQLITE_LIMIT_SQL_LENGTH, max_sql_bytes);
+    sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, max_value_bytes);
+    check(db_, sqlite3_set_authorizer(db_, authorize, nullptr));
+  } catch (...) {
+    sqlite3_close(db_);
+    throw;
+  }
+}
+
+QueryEngine::~QueryEngine() { sqlite3_close(db_); }
+
+std::string QueryEngine::schema() { return index_schema; }
+
+Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
+  if (sql.size() > max_sql_bytes) {
+    throw QueryError("Query must be at most 100,000 bytes.");
+  }
+  if (sql.find('\0') != std::string_view::npos) {
+    throw QueryError("Query contains a null byte.");
+  }
+  if (auto trace = compile_trace(sql, parameters)) {
+    return run_query(db_, trace->sql, trace->bindings, trace->cross_trace);
+  }
+  if (sql.empty()) {
+    throw QueryError("Enter a SELECT query or TRACE command.");
+  }
+  return run_query(db_, sql, parameters, false);
+}
+} // namespace sq
