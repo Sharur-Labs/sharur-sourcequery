@@ -32,11 +32,12 @@ public:
       Rule rule;
       rule.name = read_text("rule name", 128);
       require_keyword(lexer_.next(), "WHEN");
-      Token after{};
-      do {
+      read_condition(rule);
+      auto after = lexer_.next();
+      while (keyword(after, "AND")) {
         read_condition(rule);
         after = lexer_.next();
-      } while (keyword(after, "AND"));
+      }
       require_keyword(after, "EMIT");
       rule.message = read_text("rule message", 1024);
       const auto end = lexer_.next();
@@ -49,7 +50,7 @@ public:
   }
 
 private:
-  [[noreturn]] void fail(std::size_t offset, std::string message) const {
+  [[noreturn]] void fail(std::size_t offset, const std::string &message) const {
     const auto prefix = source_.substr(0, offset);
     const auto line = std::count(prefix.begin(), prefix.end(), '\n') + 1;
     const auto newline = prefix.rfind('\n');
@@ -116,10 +117,10 @@ private:
     const auto token = lexer_.next();
     if (token.kind == Kind::text) {
       const auto name = unquote(token);
-      const auto match = std::find_if(builtins.begin(), builtins.end(),
-                                      [&](const auto &entry) { return entry.first == name; });
-      if (match != builtins.end()) {
-        return match->second;
+      for (const auto &[spelling, builtin] : builtins) {
+        if (spelling == name) {
+          return builtin;
+        }
       }
     }
     fail(token.offset, "expected 'TRACE', 'LIFECYCLE', 'LOCATE', 'CALLS TO', 'CALLS FROM' or "
@@ -188,29 +189,32 @@ private:
   std::string_view source_, path_;
   Lexer lexer_;
 };
-} // namespace
-
-bool RuleNumber::matches(std::size_t actual) const {
-  switch (comparison) {
+bool number_matches(const RuleNumber &test, std::optional<std::size_t> actual) {
+  if (!actual) {
+    return false;
+  }
+  switch (test.comparison) {
   case Comparison::equal:
-    return actual == value;
+    return *actual == test.value;
   case Comparison::at_least:
-    return actual >= value;
+    return *actual >= test.value;
   case Comparison::at_most:
-    return actual <= value;
+    return *actual <= test.value;
   }
   return false;
 }
+} // namespace
 
-bool Rule::matches(const RuleFacts &facts) const {
-  return (!builtin || *builtin == facts.builtin) &&
-         (!hop || (facts.hop && hop->matches(*facts.hop))) &&
-         (!fanout || (facts.fanout && fanout->matches(*facts.fanout))) &&
-         (!status || *status == facts.status) && (!function || *function == facts.function) &&
-         (!callee || *callee == facts.callee) &&
-         (!definition ||
-          (facts.builtin == Builtin::definitions && *definition == facts.function)) &&
-         (!crosses_module || crosses_module == facts.crosses_module);
+bool rule_matches(const Rule &rule, const RuleFacts &facts) {
+  return (!rule.builtin || *rule.builtin == facts.builtin) &&
+         (!rule.hop || number_matches(*rule.hop, facts.hop)) &&
+         (!rule.fanout || number_matches(*rule.fanout, facts.fanout)) &&
+         (!rule.status || *rule.status == facts.status) &&
+         (!rule.function || *rule.function == facts.function) &&
+         (!rule.callee || *rule.callee == facts.callee) &&
+         (!rule.definition ||
+          (facts.builtin == Builtin::definitions && *rule.definition == facts.function)) &&
+         (!rule.crosses_module || rule.crosses_module == facts.crosses_module);
 }
 
 std::vector<Rule> parse_rules(std::string_view source, std::string_view path) {

@@ -445,6 +445,7 @@ TEST_F(NativeCliTest, RepositoryRulesAnnotateNativeCommandsInPacksAndJson) {
         "RULE 'incoming' WHEN BUILTIN = 'CALLS TO' AND FUNCTION = 'greet' EMIT 'Caller';\n"
         "RULE 'outgoing' WHEN BUILTIN = 'CALLS FROM' AND CALLEE = 'render' EMIT 'Target';\n"
         "RULE 'definition' WHEN DEFINITION = 'greet' EMIT 'The entry point';\n"
+        "RULE 'generic' WHEN FUNCTION = 'greet' AND CALLEE = 'render' EMIT 'Jump to source';\n"
         "RULE 'trace' WHEN BUILTIN = 'TRACE' AND STATUS = 'unresolved' EMIT 'End of route';\n");
   write("queries.sql", "LIFECYCLE FROM 'app.js' LINE 1 COLUMN 16 SYMBOL 'label';\n"
                        "LOCATE 'app.js' LINE 1;\n"
@@ -467,6 +468,9 @@ TEST_F(NativeCliTest, RepositoryRulesAnnotateNativeCommandsInPacksAndJson) {
   }
   EXPECT_NE(result.output.find(R"("row":1,"path":"app.js","line":1,"column":1,"rule":"definition")"),
             std::string::npos);
+  const auto sql = result.output.find(R"("id":"query-7")");
+  ASSERT_NE(sql, std::string::npos);
+  EXPECT_EQ(result.output.find(R"("labels")", sql), std::string::npos);
   const auto normal = invoke({"--pack", pack});
   EXPECT_EQ(normal.status, 0) << normal.errors;
   EXPECT_NE(normal.output.find("app.js:1:1 label [definition] The entry point"), std::string::npos);
@@ -478,6 +482,18 @@ TEST_F(NativeCliTest, RuleDiagnosticsAndReloadKeepRepositoryQueriesUsable) {
   write("active.sq", "RULE 'before' WHEN DEFINITION = 'greet' EMIT 'Original';\n");
   write("broken.sq", "RULE 'partial' WHEN DEFINITION = 'greet' EMIT 'Discarded';\n"
                      "RULE 'invalid' WHEN UNKNOWN = 2 EMIT 'Invalid';\n");
+  const auto ordinary = invoke({"-q", "DEFINITIONS 'greet'"});
+  EXPECT_EQ(ordinary.status, 0);
+  EXPECT_NE(ordinary.errors.find("warning: broken.sq:2:21:"), std::string::npos);
+  EXPECT_NE(ordinary.output.find("label [before] Original"), std::string::npos);
+
+  const auto strict = invoke({"--strict", "--status-json", "-q", "DEFINITIONS 'greet'"});
+  EXPECT_EQ(strict.status, 1);
+  EXPECT_NE(strict.errors.find("warning: broken.sq:2:21:"), std::string::npos);
+  EXPECT_NE(strict.output.find(R"("discovery_warnings":1,"complete":false)"), std::string::npos);
+  EXPECT_NE(strict.output.find(R"("status":"ok")"), std::string::npos);
+  EXPECT_NE(strict.output.find(R"("rule":"before")"), std::string::npos);
+  EXPECT_EQ(strict.output.find(R"("rule":"partial")"), std::string::npos);
   const std::string query = "DEFINITIONS :name;\n";
   InputWithEdit script(
       ".param name=greet\n" + query,

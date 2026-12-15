@@ -112,37 +112,36 @@ const char *read_file(const fs::path &root, const std::string &relative, std::st
 }
 
 void load_rules(const fs::path &root, const std::vector<std::string> &paths,
-                RuleDiscovery discovery) {
+                std::vector<Rule> &entries, std::ostream &errors) {
   for (const auto &relative : paths) {
     std::string source;
     if (const auto *reason = read_file(root, relative, source)) {
-      warn(discovery.errors, root, root / relative, reason);
+      warn(errors, root, root / relative, reason);
       continue;
     }
     try {
       auto parsed = parse_rules(source, relative);
-      auto &entries = discovery.rules;
       entries.insert(entries.end(), std::make_move_iterator(parsed.begin()),
                      std::make_move_iterator(parsed.end()));
     } catch (const std::invalid_argument &error) {
-      detail::diagnostic(discovery.errors, "warning", error.what());
+      detail::diagnostic(errors, "warning", error.what());
     }
   }
 }
 } // namespace
 
 std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
-                                 std::optional<RuleDiscovery> rule_discovery) {
+                                 std::vector<Rule> *rules) {
   const auto root = fs::canonical(path);
   if (!fs::is_directory(root)) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
   }
 
   std::vector<std::string> rule_paths;
-  auto paths = list_sources(root, errors, rule_discovery ? &rule_paths : nullptr);
-  if (rule_discovery) {
+  auto paths = list_sources(root, errors, rules != nullptr ? &rule_paths : nullptr);
+  if (rules != nullptr) {
     std::sort(rule_paths.begin(), rule_paths.end(), path_less);
-    load_rules(root, rule_paths, *rule_discovery);
+    load_rules(root, rule_paths, *rules, errors);
   }
   // Only the owner of a path writes its output slot. Defer diagnostics until
   // after the workers join so both the index IDs and warnings stay ordered.

@@ -146,14 +146,17 @@ void visit_row_labels(const Result &result, const Fields &fields, const std::vec
   const auto callee = fields.text(row, "callee");
   const RuleFacts facts{builtin, hop, fanout, fields.text(row, "status"), name, callee, crosses};
   const bool call_location = trace || (locate && !callee.empty());
-  const auto line = fields.number(row, call_location ? "call_line" : locate ? "start_line" : "line");
-  auto column = fields.number(row, call_location ? "call_column" : locate ? "start_column"
-                                                                         : "column");
-  if (trace) {
-    column = metadata(result, row_index).call_column;
+  const auto *line_field = locate ? "start_line" : "line";
+  const auto *column_field = locate ? "start_column" : "column";
+  if (call_location) {
+    line_field = "call_line";
+    column_field = "call_column";
   }
+  const auto line = fields.number(row, line_field);
+  const auto column =
+      trace ? metadata(result, row_index).call_column : fields.number(row, column_field);
   for (const auto &rule : rules) {
-    if (rule.matches(facts)) {
+    if (rule_matches(rule, facts)) {
       visit({row_index, rule.name, rule.message, path, line, column});
     }
   }

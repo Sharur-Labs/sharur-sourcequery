@@ -750,7 +750,7 @@ int query_pack(const std::filesystem::path &root, const Options &options,
   std::vector<Rule> rules;
   {
     std::ostringstream discovery;
-    auto files = discover(root, discovery, RuleDiscovery{rules, errors});
+    auto files = discover(root, discovery, &rules);
     const auto warnings = discovery.str();
     errors << warnings;
     coverage = pack_coverage(
@@ -861,8 +861,8 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
       if (trimmed == ".reload") {
         try {
           std::vector<Rule> replacement_rules;
-          auto replacement = std::make_unique<QueryEngine>(
-              discover(root, errors, RuleDiscovery{replacement_rules, errors}));
+          auto replacement =
+              std::make_unique<QueryEngine>(discover(root, errors, &replacement_rules));
           engine.swap(replacement);
           rules.swap(replacement_rules);
         } catch (const std::exception &error) {
@@ -976,7 +976,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
       return query_pack(root, options, queries, output, errors);
     }
     std::vector<Rule> rules;
-    auto engine = std::make_unique<QueryEngine>(discover(root, errors, RuleDiscovery{rules, errors}));
+    auto engine = std::make_unique<QueryEngine>(discover(root, errors, &rules));
     if (standalone) {
       print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
                    options.format, rules);

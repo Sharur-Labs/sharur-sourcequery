@@ -5,7 +5,6 @@
 
 #include <filesystem>
 #include <iosfwd>
-#include <optional>
 #include <string_view>
 
 namespace sq {
@@ -13,13 +12,8 @@ int run(int argc, char **argv);
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
         bool interactive = false);
 
-struct RuleDiscovery {
-  std::vector<Rule> &rules;
-  std::ostream &errors;
-};
-
 std::vector<SourceFile> discover(const std::filesystem::path &path, std::ostream &errors,
-                                 std::optional<RuleDiscovery> rule_discovery = std::nullopt);
+                                 std::vector<Rule> *rules = nullptr);
 
 namespace detail {
 bool valid_utf8(std::string_view text);
