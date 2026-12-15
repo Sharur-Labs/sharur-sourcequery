@@ -63,8 +63,8 @@ TEST(NativeNavigation, RebindsFileScopedCallsAfterLimitedAndEmptyResults) {
        sq::parse_file("b.js", "function beta() { draw(); }", "javascript")});
 
   const auto lookup = [&](const std::string &path, Number limit) {
-    return engine.query("CALLS TO :callee FILE :path LIMIT :limit",
-                        {{"callee", std::string("draw")}, {"path", path}, {"limit", limit}});
+    return engine.query("CALLS TO :callee FILE :path LIMIT " + std::to_string(limit),
+                        {{"callee", std::string("draw")}, {"path", path}});
   };
   EXPECT_EQ(lookup("a.js", 1).rows.size(), 1U);
   EXPECT_TRUE(lookup("empty.js", 10).rows.empty());
