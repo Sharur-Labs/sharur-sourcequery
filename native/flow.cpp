@@ -96,12 +96,14 @@ public:
   }
 
   void save_aliases(Function &function, std::uint32_t last) const {
-    function.parameter_use_aliases.reserve(last);
+    const auto base = function.parameter_use_aliases.size();
+    function.parameter_use_aliases.reserve(base + last);
     for (std::size_t id = 1; id <= last; ++id) {
       const auto &alias = aliases_[id];
       const auto index = alias.assignment - function.assignments.data();
+      const auto previous = alias.previous == 0 ? 0 : base + alias.previous;
       function.parameter_use_aliases.push_back(
-          {static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(alias.previous)});
+          {static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(previous)});
     }
   }
 
@@ -880,6 +882,9 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
     std::uint32_t prior_arguments;
   };
   std::vector<EnclosingCall> enclosing_calls;
+  // Each walk numbers aliases from one. Preserve earlier IDs when callers
+  // append another batch of reference sites to the same function.
+  const auto alias_base = function.parameter_use_aliases.size();
   std::uint32_t last_alias = 0;
   std::size_t next_call = 0;
   // The parser limits source files to fewer than INT_MAX bytes, and each
@@ -921,11 +926,11 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
     }
     const auto append = [&](int position, std::size_t alias) {
       const auto index = walk.bindings.parameter(position) - function.parameters.data();
-      if (alias > std::numeric_limits<std::uint32_t>::max()) {
+      if (alias > std::numeric_limits<std::uint32_t>::max() - alias_base) {
         throw std::length_error("Too many parameter-use alias paths in one function.");
       }
-      const auto alias_index = static_cast<std::uint32_t>(alias);
-      last_alias = std::max(last_alias, alias_index);
+      const auto alias_index = static_cast<std::uint32_t>(alias == 0 ? 0 : alias_base + alias);
+      last_alias = std::max(last_alias, static_cast<std::uint32_t>(alias));
       function.parameter_uses.push_back({static_cast<std::uint32_t>(index), reference.line,
                                          reference.column, site, alias_index});
     };

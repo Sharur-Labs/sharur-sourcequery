@@ -1,3 +1,4 @@
+#include "flow.hpp"
 #include "parser.hpp"
 #include "sql.hpp"
 
@@ -7,6 +8,22 @@ namespace {
 using Number = std::int64_t;
 using sq::Value;
 using Rows = std::vector<std::vector<Value>>;
+
+TEST(ParameterUses, AppendingReferencesKeepsEarlierAliasPaths) {
+  sq::Function function;
+  function.name = "publish";
+  function.parameters.push_back({"title", 1, 1, 1});
+  function.assignments.push_back({"first", {"title"}, 10});
+  function.assignments.push_back({"second", {"first"}, 20});
+  sq::resolve_parameter_uses(function, {{"first", 15, 2, 1}}, {});
+  sq::resolve_parameter_uses(function, {{"second", 25, 3, 1}, {"title", 26, 3, 9}}, {});
+  sq::QueryEngine engine({{"card.js", "javascript", {function}, false, {}, {}}});
+  const auto result = engine.query("LOCATE 'title'");
+  ASSERT_EQ(result.rows.size(), 3U);
+  EXPECT_EQ(result.rows[0].back(), Value{"first"});
+  EXPECT_EQ(result.rows[1].back(), Value{"first -> second"});
+  EXPECT_EQ(result.rows[2].back(), Value{""});
+}
 
 TEST(ParameterUses, SharesAliasPrefixesAcrossUsesAndPreservesOrderAfterCopy) {
   std::string source = "function publish(title) {\n";
