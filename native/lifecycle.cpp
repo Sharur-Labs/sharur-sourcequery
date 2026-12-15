@@ -115,6 +115,9 @@ std::string branch_text(const BranchPath &path) {
 }
 
 std::string references(const Identifiers &names) {
+  if (names.single()) {
+    return snippet(names.front());
+  }
   std::string detail;
   for (const auto &name : names) {
     if (!detail.empty()) {
@@ -147,8 +150,10 @@ public:
   Id add_point(Id function, Kind kind, int line, int column, std::string_view symbol,
                std::string_view detail = {}, std::string_view branches = {}, int position = 0) {
     const auto id = index_of(points.size());
-    points.push_back({function, text.intern(symbol), text.intern(detail), text.intern(branches),
-                      line, column, position, kind});
+    const auto symbol_id = text.intern(symbol);
+    const auto detail_id = symbol == detail ? symbol_id : text.intern(detail);
+    points.push_back({function, symbol_id, detail_id, text.intern(branches), line, column, position,
+                      kind});
     return id;
   }
 
@@ -454,6 +459,7 @@ struct Event {
   const BranchPath *branches;
   const Assignment *assignment = nullptr;
   std::optional<CallSite> result_call = std::nullopt;
+  Id exit_order = 0;
 };
 
 bool same_arm(const BranchArm &left, const BranchArm &right) {
@@ -495,10 +501,11 @@ void read_event(Graph &graph, Bindings &bindings, const Spans &spans, const Even
 }
 
 void local_edges(Graph &graph, Bindings &bindings, const Spans &spans, std::vector<Event> &events) {
-  std::stable_sort(events.begin(), events.end(), [](const Event &left, const Event &right) {
-    // Expression events at the exclusive end complete before the enclosing return exits.
-    return std::make_pair(left.offset, left.point == none) <
-           std::make_pair(right.offset, right.point == none);
+  std::sort(events.begin(), events.end(), [](const Event &left, const Event &right) {
+    // Point IDs preserve insertion order and precede return exits at the same
+    // offset. Exits keep their original ordering even without a stable sort.
+    return std::tie(left.offset, left.point, left.exit_order) <
+           std::tie(right.offset, right.point, right.exit_order);
   });
   auto event = events.begin();
   while (event != events.end()) {
@@ -546,11 +553,16 @@ struct ReturnExit {
   BranchPath branches;
 };
 
-void add_exit(std::map<std::pair<int, int>, ReturnExit> &exits, const ReturnValue &returned) {
+ByteOffset exit_offset(const ReturnValue &returned) {
   auto end = std::max(returned.offset, returned.end_offset);
   if (returned.result_call) {
     end = std::max(end, returned.result_call->end_offset);
   }
+  return end;
+}
+
+void add_exit(std::map<std::pair<int, int>, ReturnExit> &exits, const ReturnValue &returned) {
+  const auto end = exit_offset(returned);
   const auto [position, inserted] =
       exits.try_emplace({returned.line, returned.column}, ReturnExit{end, returned.branches});
   if (!inserted) {
@@ -570,21 +582,28 @@ public:
   explicit IndexBuilder(Graph &graph) : graph_(&graph) {}
 
   void build(const std::vector<SourceFile> &files) {
-    for (const auto &file : files) {
-      const auto path = graph_->text.intern(file.path);
-      const auto first = graph_->points.size();
-      for (const auto &function : file.functions) {
-        add_function(path, function);
-      }
-      graph_->index_anchors(graph_->text.get(path), first);
-    }
+    build_points(files);
     connect(files);
     graph_->order_anchors();
     graph_->text.freeze();
   }
 
 private:
-  void add_function(Id path, const Function &function) {
+  void build_points(const std::vector<SourceFile> &files) {
+    // Building one function at a time lets the next function reuse sort storage.
+    Spans spans;
+    std::vector<Event> events;
+    for (const auto &file : files) {
+      const auto path = graph_->text.intern(file.path);
+      const auto first = graph_->points.size();
+      for (const auto &function : file.functions) {
+        add_function(path, function, spans, events);
+      }
+      graph_->index_anchors(graph_->text.get(path), first);
+    }
+  }
+
+  void add_function(Id path, const Function &function, Spans &spans, std::vector<Event> &events) {
     const auto id = index_of(graph_->definitions.size());
     graph_->definitions.push_back({path, graph_->text.intern(function.name)});
     definitions_.emplace(&function, id);
@@ -596,10 +615,8 @@ private:
       bindings.seed(parameter.name, point);
     }
 
-    Spans spans;
-    spans.reserve(function.calls.size());
-    std::vector<Event> events;
-    events.reserve(function.assignments.size() + function.calls.size() + function.returns.size());
+    spans.clear();
+    events.clear();
     for (const auto &assignment : function.assignments) {
       const auto point = graph_->add_point(id, Kind::assignment, assignment.line, assignment.column,
                                            assignment.name, references(assignment.identifiers),
@@ -640,10 +657,19 @@ private:
           references(returned.identifiers), branch_text(returned.branches));
       events.push_back({returned.offset, point, &returned.identifiers, &returned.branches, nullptr,
                         returned.result_call});
-      add_exit(exits, returned);
     }
-    for (const auto &[key, exit] : exits) {
-      events.push_back({exit.offset, none, nullptr, &exit.branches});
+    if (function.returns.size() == 1) {
+      const auto &returned = function.returns.front();
+      events.push_back({exit_offset(returned), none, nullptr, &returned.branches});
+    } else {
+      for (const auto &returned : function.returns) {
+        add_exit(exits, returned);
+      }
+      Id exit_order = 0;
+      for (const auto &[key, exit] : exits) {
+        events.push_back({exit.offset, none, nullptr, &exit.branches, nullptr, std::nullopt,
+                          exit_order++});
+      }
     }
     // Point IDs are insertion ordered, so the first call still wins an exact span tie.
     std::sort(spans.begin(), spans.end());
