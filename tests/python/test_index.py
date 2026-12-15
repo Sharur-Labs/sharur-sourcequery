@@ -119,6 +119,19 @@ class IndexTests(unittest.TestCase):
         with self.assertRaisesRegex(QueryError, "closed"):
             index.schema()
 
+    def test_indexes_definition_after_large_string_without_warnings(self):
+        (self.root / "large.js").write_bytes(
+            b'const padding = "' + b"x" * (4 * 1024 * 1024)
+            + b'";\nfunction atEnd(parameter) {}\n'
+        )
+        with Index(self.root) as index:
+            self.assertEqual(index.warnings, ())
+            result = index.query(
+                "SELECT files.path, functions.name, functions.line FROM functions "
+                "JOIN files ON functions.file_id = files.id WHERE functions.name = 'atEnd'"
+            )
+            self.assertEqual(result.rows, (("large.js", "atEnd", 2),))
+
     def test_queries_can_share_one_index_across_threads(self):
         with Index(self.root) as index, ThreadPoolExecutor(max_workers=4) as executor:
             def run(value):

@@ -360,16 +360,16 @@ private:
   int checks_ = 0;
 };
 
-class TraceValueLimit {
+class IndexedValueLimit {
 public:
-  explicit TraceValueLimit(sqlite3 *db)
+  explicit IndexedValueLimit(sqlite3 *db)
       : db_(db),
         previous_(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, std::numeric_limits<int>::max())) {}
-  ~TraceValueLimit() { sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, previous_); }
-  TraceValueLimit(const TraceValueLimit &) = delete;
-  TraceValueLimit &operator=(const TraceValueLimit &) = delete;
-  TraceValueLimit(TraceValueLimit &&) = delete;
-  TraceValueLimit &operator=(TraceValueLimit &&) = delete;
+  ~IndexedValueLimit() { sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, previous_); }
+  IndexedValueLimit(const IndexedValueLimit &) = delete;
+  IndexedValueLimit &operator=(const IndexedValueLimit &) = delete;
+  IndexedValueLimit(IndexedValueLimit &&) = delete;
+  IndexedValueLimit &operator=(IndexedValueLimit &&) = delete;
 
 private:
   sqlite3 *db_;
@@ -460,11 +460,7 @@ Statement prepare_query(sqlite3 *db, std::string_view sql) {
 Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
                  bool trace = false, StatementCache *cache = nullptr) {
   std::optional<ProgressBudget> progress;
-  std::optional<TraceValueLimit> trace_value_limit;
-  if (trace) {
-    // Breadcrumbs describe the complete path and grow with each resolved hop.
-    trace_value_limit.emplace(db);
-  } else {
+  if (!trace) {
     progress.emplace(db);
   }
   Statement temporary(nullptr, sqlite3_finalize);
@@ -768,6 +764,9 @@ Result QueryEngine::navigate(std::string_view sql, const Bindings &parameters, b
   if (!navigation_cache_) {
     navigation_cache_ = std::make_unique<NavigationCache>();
   }
+  // Builtins read indexed source text and TRACE breadcrumbs, both of which
+  // can exceed the per-value limit on user-supplied SQL.
+  const IndexedValueLimit indexed_values(db_);
   return run_query(db_, sql, parameters, trace, &navigation_cache_->statements);
 }
 

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -14,7 +15,7 @@ namespace sq {
 namespace fs = std::filesystem;
 namespace {
 
-constexpr std::size_t max_source_bytes = std::size_t{4} * 1024 * 1024;
+constexpr std::size_t parallel_source_bytes = std::size_t{4} * 1024 * 1024;
 constexpr std::array<std::string_view, 10> skipped_directories = {
     ".git",        ".hg",   ".svn", ".venv",        "venv",
     "__pycache__", "build", "dist", "node_modules", "target"};
@@ -85,22 +86,42 @@ std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors
   return paths;
 }
 
-const char *read_file(const fs::path &root, const std::string &relative, std::string &source) {
+const char *read_file(const fs::path &path, std::string_view relative, std::string &source,
+                      std::size_t limit,
+                      std::unique_lock<std::mutex> *large_source = nullptr) {
   if (!detail::valid_utf8(relative)) {
     return "path is not UTF-8";
   }
-  std::ifstream stream(root / relative, std::ios::binary);
+  std::ifstream stream(path, std::ios::binary);
   if (!stream) {
     return "cannot open file";
   }
   std::array<char, std::size_t{16} * 1024> buffer{};
-  while (stream && source.size() <= max_source_bytes) {
-    const auto capacity = std::min(buffer.size(), max_source_bytes + 1 - source.size());
+  while (stream) {
+    const auto remaining = limit - source.size();
+    const auto capacity = remaining < buffer.size() ? remaining + 1 : buffer.size();
     stream.read(buffer.data(), static_cast<std::streamsize>(capacity));
-    source.append(buffer.data(), static_cast<std::size_t>(stream.gcount()));
-  }
-  if (source.size() > max_source_bytes) {
-    return "file exceeds 4 MiB";
+    const auto count = static_cast<std::size_t>(stream.gcount());
+    if (count > remaining) {
+      return "file exceeds the supported byte limit";
+    }
+    if (source.size() <= parallel_source_bytes &&
+        count > parallel_source_bytes - source.size()) {
+      if (large_source != nullptr) {
+        large_source->lock();
+      }
+      // Avoid repeated reallocations for large files, and reject files beyond
+      // the limit before growing the buffer. Keep checking actual bytes read.
+      std::error_code error;
+      const auto size = fs::file_size(path, error);
+      if (!error && size > limit) {
+        return "file exceeds the supported byte limit";
+      }
+      if (!error && size > source.capacity()) {
+        source.reserve(static_cast<std::size_t>(size));
+      }
+    }
+    source.append(buffer.data(), count);
   }
   if (stream.bad() || !stream.eof()) {
     return "cannot read file";
@@ -115,7 +136,7 @@ void load_rules(const fs::path &root, const std::vector<std::string> &paths,
                 std::vector<Rule> &entries, std::ostream &errors) {
   for (const auto &relative : paths) {
     std::string source;
-    if (const auto *reason = read_file(root, relative, source)) {
+    if (const auto *reason = read_file(root / relative, relative, source, source.max_size())) {
       warn(errors, root, root / relative, reason);
       continue;
     }
@@ -148,15 +169,20 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
   std::vector<SourceFile> files(paths.size());
   std::vector<const char *> warnings(paths.size());
   std::atomic<std::size_t> next{0};
+  std::mutex large_source_mutex;
   const auto parse = [&] {
     for (;;) {
       const auto index = next.fetch_add(1, std::memory_order_relaxed);
       if (index >= paths.size()) {
         return;
       }
+      // Hold the lock through parsing and source destruction for files that
+      // grow past the parallel read size. Small files never acquire it.
+      std::unique_lock<std::mutex> large_source(large_source_mutex, std::defer_lock);
       std::string source;
       auto &relative = paths[index];
-      warnings[index] = read_file(root, relative, source);
+      warnings[index] = read_file(root / relative, relative, source,
+                                  std::min(max_source_bytes, source.max_size()), &large_source);
       if (warnings[index] == nullptr) {
         auto language = language_for(relative);
         files[index] = parse_file(std::move(relative), source, std::move(language));

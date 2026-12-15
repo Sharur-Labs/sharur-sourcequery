@@ -552,6 +552,16 @@ TEST_F(NativeCliTest, RuleDiagnosticsAndReloadKeepRepositoryQueriesUsable) {
   EXPECT_EQ(result.output.find("label [before]", before + 1), std::string::npos);
 }
 
+TEST_F(NativeCliTest, StrictIndexLoadsRulesAtTheEndOfLargeRuleFiles) {
+  write("app.js", "function greet() {}\n");
+  write("large.sq", "/*" + std::string(4 * 1024 * 1024, 'x') + "*/\n"
+                    "RULE 'late' WHEN DEFINITION = 'greet' EMIT 'Rule at end of file';\n");
+  const auto result = invoke({"--strict", "--status-json", "-q", "DEFINITIONS 'greet'"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty()) << result.errors;
+  EXPECT_NE(result.output.find(R"("rule":"late")"), std::string::npos);
+}
+
 TEST_F(NativeCliTest, FailedReloadKeepsThePreviousIndexAvailable) {
   write("card.js", "function browse(label) { prepare(label); }\n");
   const std::string query = "SELECT name FROM functions WHERE name = :caller;\n";
@@ -590,8 +600,6 @@ TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSyml
   write("target/generated.c", "void generated(void) {}\n");
   write("node_modules/generated.js", "function generated() {}\n");
   write("malformed\x1b.c", std::string(1, static_cast<char>(0xff)));
-  write("large.c", "");
-  fs::resize_file(root_ / "large.c", 4 * 1024 * 1024 + 1);
   fs::create_symlink(root_ / "first.c", root_ / "alias.c");
   fs::create_directory_symlink(root_ / "ui", root_ / "loop");
 
@@ -601,9 +609,29 @@ TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSyml
   EXPECT_EQ(result.output.find("generated"), std::string::npos);
   EXPECT_EQ(result.output.find("alias.c"), std::string::npos);
   EXPECT_EQ(result.output.find("loop/"), std::string::npos);
-  EXPECT_NE(result.errors.find("large.c: file exceeds 4 MiB"), std::string::npos);
   EXPECT_NE(result.errors.find("malformed\\x1b.c: source is not UTF-8"), std::string::npos);
   EXPECT_EQ(result.errors.find('\x1b'), std::string::npos);
+}
+
+TEST_F(NativeCliTest, StrictIndexIncludesDefinitionsAtTheEndOfLargeSources) {
+  constexpr std::size_t old_limit = 4 * 1024 * 1024;
+  const std::string tail = "\";\nfunction atThreshold() {}\n";
+  const std::string prefix = "const padding = \"";
+  write("threshold.js",
+        prefix + std::string(old_limit - prefix.size() - tail.size(), 'x') + tail);
+  write("large.js", prefix + std::string(old_limit, 'x') + "\";\nfunction aboveThreshold() {}\n");
+
+  const auto result = invoke(
+      {"--strict", "--status-json", "-q",
+       "SELECT name FROM functions JOIN files ON file_id = files.id "
+       "WHERE line = 2 AND ((path = 'threshold.js' AND name = 'atThreshold') "
+       "OR (path = 'large.js' AND name = 'aboveThreshold'))"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty()) << result.errors;
+  EXPECT_NE(result.output.find(R"("indexed_files":2,"parse_error_files":0,)"
+                               R"("discovery_warnings":0,"complete":true)"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(R"("rows":2)"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, FileSelectsOriginAndTraceShowsReceivingParametersAndBreadcrumbs) {
