@@ -195,6 +195,28 @@ TEST_F(SmokeTest, NoArgumentsReadsQueriesFromStdin) {
   EXPECT_EQ(r.output.find("Sourcequery. Enter .help"), std::string::npos) << r.output;
 }
 
+TEST_F(SmokeTest, TerminalCompletesQueriesAndParametersAgainstTheIndex) {
+  std::ofstream(src_ / "greeting.js") << "function greet(name) { show(name); }\n";
+  PtyShell shell(src_, 100);
+  ASSERT_TRUE(shell.started());
+  ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
+  ASSERT_TRUE(shell.send("OVER\t;\n"));
+  ASSERT_TRUE(shell.expect("function_name")) << shell.transcript();
+  ASSERT_TRUE(shell.expect("(name)")) << shell.transcript();
+  ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
+  ASSERT_TRUE(shell.send("LOC\t ':na\t;\n"));
+  ASSERT_TRUE(shell.expect("argument_position")) << shell.transcript();
+  ASSERT_TRUE(shell.expect("show")) << shell.transcript();
+  ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
+  ASSERT_TRUE(shell.send("TRACE PARAMETER\n"));
+  ASSERT_TRUE(shell.expect("   ...> ")) << shell.transcript();
+  ASSERT_TRUE(shell.send("'na\t IN 'gre\t DEPTH 2;\n"));
+  ASSERT_TRUE(shell.expect("show")) << shell.transcript();
+  ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
+  ASSERT_TRUE(shell.send(".quit\n"));
+  EXPECT_EQ(shell.finish(), 0) << shell.transcript();
+}
+
 TEST_F(SmokeTest, TerminalWrapsEditsAndRecallsHistory) {
   PtyShell shell(src_, 24);
   ASSERT_TRUE(shell.started());

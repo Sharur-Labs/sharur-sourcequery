@@ -25,6 +25,9 @@ jobs:
       - name: Run smoke_test
         run: build/tests/smoke/smoke_test
 
+      - name: Verify the input greeting example
+        run: sh examples/input-greeting/test.sh
+
       - name: Package and exercise the native CLI
         run: |
           # A local untracked source must never enter the release build.

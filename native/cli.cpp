@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "completion.hpp"
 #include "line_editor.hpp"
 #include "pack.hpp"
 #include "sql.hpp"
@@ -45,7 +46,7 @@ Use --help for the shell and --param NAME=VALUE for named bindings.
 Look up an API offline with -q "DANGEROUS 'strcpy'".
 Find uses of an exact formal parameter with -q "LOCATE ':name'".
 )";
-constexpr auto shell_help = R"(End each statement with a semicolon.
+constexpr auto shell_help = R"(End each statement with a semicolon. Use Tab for suggestions and Up for history.
 
 DEFINITIONS value [FILE value] [LIMIT n]
 CALLS TO value [FILE value] [LIMIT n]
@@ -798,7 +799,25 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
   }
   std::string pending;
   std::string line;
-  const LineCompleter complete;
+  const LineCompleter complete = [&](std::string_view current, std::size_t cursor) {
+    LineCompletion line_result;
+    // The parser can see prior lines, but libedit can only replace the editable line.
+    if (cursor > current.size() || pending.size() + current.size() > 100'000) {
+      return line_result;
+    }
+    auto choices = sq::complete(pending + std::string(current), pending.size() + cursor,
+                                engine.get(), bindings);
+    if (choices.replace_begin < pending.size() || choices.replace_end < pending.size()) {
+      return line_result;
+    }
+    line_result.replace_begin = choices.replace_begin - pending.size();
+    line_result.replace_end = choices.replace_end - pending.size();
+    line_result.incomplete = choices.incomplete;
+    for (auto &item : choices.suggestions) {
+      line_result.suggestions.push_back({std::move(item.replacement), std::move(item.display)});
+    }
+    return line_result;
+  };
   for (;;) {
     if (empty_sql(pending)) {
       pending.clear();
@@ -942,7 +961,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.1\n";
+    output << "sourcequery 0.1.1\n";
     return 0;
   }
   try {

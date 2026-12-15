@@ -29,8 +29,14 @@ CALLS FROM 'greet' FILE 'js/greetings.js';
 TRACE PARAMETER 'name' IN 'greet' FILE 'js/greetings.js';
 ```
 
-`OVERVIEW` lists indexed paths with function and parameter names. Use
-`OVERVIEW SUMMARY` for counts by language.
+`OVERVIEW` lists indexed paths with function and parameter names. Press
+Tab in the interactive shell to complete commands, paths and indexed names.
+Use `OVERVIEW SUMMARY` for counts by language. `CALL TO` and `CALL FROM`
+also work as short forms of `CALLS TO` and `CALLS FROM`.
+
+The [input greeting example](examples/input-greeting/) follows a command-line
+argument to a printing call and browser input to a text display helper.
+Its query pack includes a control that should report no observed path.
 
 The trace shows where `greet(name)` assigns `name` to `label` and passes
 that alias into `display(label)`. Run one statement with `-q`, or
