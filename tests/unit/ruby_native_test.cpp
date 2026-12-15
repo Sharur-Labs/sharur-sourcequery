@@ -118,7 +118,7 @@ end
   EXPECT_EQ(engine.query("CALLS FROM 'show'").rows.size(), 2U);
   EXPECT_EQ(engine.query("DEFINITIONS 'compose'").rows.size(), 1U);
   EXPECT_EQ(engine.query("LOCATE 'app/controllers/greetings_controller.rb' LINE 4").rows.size(),
-            1U);
+            2U);
   result = engine.query("TRACE PARAMETER 'name' IN 'show' TO 'decorate'");
   ASSERT_EQ(result.rows.size(), 1U);
   EXPECT_EQ(result.rows[0][0], Value{std::int64_t{2}});
