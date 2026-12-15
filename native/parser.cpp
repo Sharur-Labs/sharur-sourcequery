@@ -125,6 +125,8 @@ SourceFile parse_file(std::string path, std::string_view source, std::string lan
     function.calls.shrink_to_fit();
     function.assignments.shrink_to_fit();
     function.returns.shrink_to_fit();
+    function.parameter_uses.shrink_to_fit();
+    function.parameter_use_aliases.shrink_to_fit();
   }
   file.functions.shrink_to_fit();
   return file;

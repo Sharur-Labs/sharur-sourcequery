@@ -2,6 +2,7 @@
 #include "completion.hpp"
 #include "line_editor.hpp"
 #include "pack.hpp"
+#include "query_lexer.hpp"
 #include "sql.hpp"
 #include "tree.hpp"
 
@@ -20,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 
 namespace sq {
 namespace {
@@ -476,30 +478,82 @@ std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
   return queries;
 }
 
-std::string display_cell(const Value &value, std::size_t text_limit = detail::display_text_limit) {
-  if (const auto *text = std::get_if<std::string>(&value)) {
-    return detail::display_text(*text, text_limit);
-  }
-  if (const auto *integer = std::get_if<std::int64_t>(&value)) {
-    return std::to_string(*integer);
-  }
-  if (const auto *number = std::get_if<double>(&value)) {
-    std::array<char, 64> buffer{};
-    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *number);
-    return {buffer.data(), result.ptr};
-  }
-  if (const auto *blob = std::get_if<Blob>(&value)) {
-    constexpr std::string_view digits = "0123456789abcdef";
-    constexpr std::size_t byte_limit = 58;
-    std::string text = "X'";
-    for (std::size_t i = 0; i < std::min(blob->size(), byte_limit); ++i) {
-      const auto byte = (*blob)[i];
-      text += digits[byte >> 4];
-      text += digits[byte & 0xf];
+class DisplayCell {
+public:
+  DisplayCell(std::string_view text, std::size_t width) : text_(text), width_(width) {}
+  DisplayCell(std::string &&text, std::size_t width) : text_(std::move(text)), width_(width) {}
+
+  [[nodiscard]] std::string_view view() const {
+    if (const auto *borrowed = std::get_if<std::string_view>(&text_)) {
+      return *borrowed;
     }
-    return text + (blob->size() > byte_limit ? "…'" : "'");
+    return std::get<std::string>(text_);
   }
-  return "NULL";
+
+  [[nodiscard]] std::size_t width() const { return width_; }
+
+  [[nodiscard]] std::string into_string() && {
+    if (auto *owned = std::get_if<std::string>(&text_)) {
+      return std::move(*owned);
+    }
+    return std::string(view());
+  }
+
+private:
+  std::variant<std::string_view, std::string> text_;
+  std::size_t width_;
+};
+
+DisplayCell render_text(std::string_view text, std::size_t limit) {
+  if (text.empty()) {
+    return {text, 0};
+  }
+
+  // Plain ASCII can be streamed directly from the result. Bound the scan for
+  // truncated cells, since their remaining bytes cannot affect the rendering.
+  const auto prefix = text.substr(0, limit);
+  const auto *const first_special =
+      std::find_if_not(prefix.begin(), prefix.end(), [](unsigned char ch) {
+        return ch >= 0x20 && ch < 0x7f;
+      });
+  auto width = static_cast<std::size_t>(first_special - prefix.begin());
+  if (width == text.size()) {
+    return {text, width};
+  }
+  if (width == limit) {
+    const auto kept = width == 0 ? 0 : width - 1;
+    return {std::string(text.substr(0, kept)) + "…", kept + 1};
+  }
+
+  std::string escaped;
+  std::size_t copied = 0;
+  for (auto index = width; index < text.size();) {
+    const auto rune = utf8_at(text, index);
+    const auto size = std::max<std::size_t>(1, rune.size);
+    const bool needs_escape = rune.size == 0 || is_terminal_control(rune.code);
+    const auto code = rune.size == 0 ? static_cast<unsigned char>(text[index]) : rune.code;
+    const auto part = needs_escape ? escaped_code(code) : std::string{};
+    const auto part_width = needs_escape ? part.size() : 1;
+    const auto remaining = limit - width;
+    if (part_width > remaining || (index + size < text.size() && part_width == remaining)) {
+      escaped.append(text.substr(copied, index - copied));
+      escaped += "…";
+      return {std::move(escaped), width + 1};
+    }
+    if (needs_escape) {
+      escaped.append(text.substr(copied, index - copied));
+      escaped += part;
+      copied = index + size;
+    }
+    width += part_width;
+    index += size;
+  }
+
+  if (copied == 0) {
+    return {text, width};
+  }
+  escaped.append(text.substr(copied));
+  return {std::move(escaped), width};
 }
 
 std::size_t display_width(std::string_view cell) {
@@ -507,48 +561,97 @@ std::size_t display_width(std::string_view cell) {
       std::count_if(cell.begin(), cell.end(), [](unsigned char c) { return (c & 0xc0) != 0x80; }));
 }
 
+DisplayCell render_cell(const Value &value, std::size_t text_limit) {
+  if (const auto *text = std::get_if<std::string>(&value)) {
+    return render_text(*text, text_limit);
+  }
+  if (const auto *integer = std::get_if<std::int64_t>(&value)) {
+    auto text = std::to_string(*integer);
+    const auto width = text.size();
+    return {std::move(text), width};
+  }
+  if (const auto *number = std::get_if<double>(&value)) {
+    std::array<char, 64> buffer{};
+    const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *number);
+    return {std::string(buffer.data(), result.ptr),
+            static_cast<std::size_t>(result.ptr - buffer.data())};
+  }
+  if (const auto *blob = std::get_if<Blob>(&value)) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    constexpr std::size_t byte_limit = 58;
+    const auto bytes = std::min(blob->size(), byte_limit);
+    const bool truncated = blob->size() > byte_limit;
+    const auto width = 3 + bytes * 2 + static_cast<std::size_t>(truncated);
+    std::string text = "X'";
+    text.reserve(width + (truncated ? 2 : 0)); // The ellipsis occupies three bytes.
+    for (std::size_t i = 0; i < bytes; ++i) {
+      const auto byte = (*blob)[i];
+      text += digits[byte >> 4];
+      text += digits[byte & 0xf];
+    }
+    text += truncated ? "…'" : "'";
+    return {std::move(text), width};
+  }
+  return {std::string_view("NULL"), 4};
+}
+
+std::string display_cell(const Value &value) {
+  return render_cell(value, detail::display_text_limit).into_string();
+}
+
 void print_table(std::ostream &output, const Result &result) {
   if (result.columns.empty()) {
     return;
   }
-  std::vector<Names> display(1);
-  for (const auto &column : result.columns) {
-    display.front().push_back(detail::display_text(column));
+  const auto columns = result.columns.size();
+  std::vector<std::size_t> widths(columns);
+  std::vector<DisplayCell> cells;
+  cells.reserve(columns * (result.rows.size() + 1));
+  const auto add = [&](DisplayCell cell, std::size_t col) {
+    const auto width = std::min(cell.width(), detail::display_text_limit);
+    widths[col] = std::max(widths[col], width);
+    cells.push_back(std::move(cell));
+  };
+
+  for (std::size_t col = 0; col < columns; ++col) {
+    add(render_text(result.columns[col], detail::display_text_limit), col);
   }
   const auto text_limit = result.full_text ? std::numeric_limits<std::size_t>::max()
                                            : detail::display_text_limit;
   for (const auto &row : result.rows) {
-    auto &cells = display.emplace_back();
-    for (const auto &value : row) {
-      cells.push_back(display_cell(value, text_limit));
+    for (std::size_t col = 0; col < row.size(); ++col) {
+      add(render_cell(row[col], text_limit), col);
     }
   }
-  std::vector<std::size_t> widths(result.columns.size());
-  for (const auto &row : display) {
-    for (std::size_t col = 0; col < row.size(); ++col) {
-      const auto width = std::min(display_width(row[col]), detail::display_text_limit);
-      widths[col] = std::max(widths[col], width);
-    }
-  }
-  const auto write_row = [&](const Names &row) {
-    for (std::size_t col = 0; col < row.size(); ++col) {
-      output << row[col];
-      if (col + 1 != row.size()) {
-        // A long value can extend past the column without padding every other row to match it.
-        const auto width = std::min(display_width(row[col]), widths[col]);
-        output << std::string(widths[col] - width + 2, ' ');
+
+  std::string line;
+  std::size_t next = 0;
+  const auto write_row = [&](std::size_t size) {
+    line.clear();
+    for (std::size_t col = 0; col < size; ++col) {
+      const auto &cell = cells[next++];
+      line.append(cell.view());
+      if (col + 1 != size) {
+        // A long value can extend past the column without widening other rows.
+        line.append(widths[col] - std::min(cell.width(), widths[col]) + 2, ' ');
       }
     }
-    output << '\n';
+    line += '\n';
+    output << line;
   };
-  write_row(display.front());
-  Names ruler;
-  for (const auto width : widths) {
-    ruler.emplace_back(width, '-');
+
+  write_row(columns);
+  line.clear();
+  for (std::size_t col = 0; col < columns; ++col) {
+    if (col != 0) {
+      line += "  ";
+    }
+    line.append(widths[col], '-');
   }
-  write_row(ruler);
-  for (std::size_t i = 1; i < display.size(); ++i) {
-    write_row(display[i]);
+  line += '\n';
+  output << line;
+  for (const auto &row : result.rows) {
+    write_row(row.size());
   }
 }
 
@@ -820,6 +923,68 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
   return false;
 }
 
+// Repeating a navigation command against the same immutable index can reuse
+// its rendered answer, including rule labels. Keep only small, complete
+// responses. Larger results stream out in chunks without retaining a copy.
+class ShellReplies : private std::streambuf {
+public:
+  explicit ShellReplies(std::ostream &output) : output_(output) {}
+
+  void clear() {
+    for (auto &entry : entries_) {
+      entry.first.clear();
+      entry.second.clear();
+    }
+  }
+
+  bool replay(std::string_view sql) {
+    for (const auto &[key, text] : entries_) {
+      if (sql == key) {
+        output_ << text;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void render(std::string_view sql, const Result &result, std::ostream &errors,
+              TraceFormat format, const std::vector<Rule> &rules) {
+    if (result.truncated || sql.size() > 2048 ||
+        (result.builtin == Builtin::none &&
+         !query_syntax::keyword(query_syntax::Lexer(sql).next(), "OVERVIEW"))) {
+      print_result(output_, errors, result, format, rules);
+      return;
+    }
+    streamed_ = false;
+    reset_buffer();
+    std::ostream buffer(this);
+    print_result(buffer, errors, result, format, rules);
+    const std::string_view text(pbase(), static_cast<std::size_t>(pptr() - pbase()));
+    output_ << text;
+    if (!streamed_ && buffer && output_) {
+      entries_[next_] = {std::string(sql), std::string(text)};
+      next_ = (next_ + 1) % entries_.size();
+    }
+  }
+
+private:
+  void reset_buffer() { setp(storage_.data(), storage_.data() + storage_.size()); }
+
+  int_type overflow(int_type value) override {
+    streamed_ = true;
+    output_.write(pbase(), pptr() - pbase());
+    reset_buffer();
+    return traits_type::eq_int_type(value, traits_type::eof()) ? traits_type::not_eof(value)
+                                                              : sputc(traits_type::to_char_type(value));
+  }
+
+  std::ostream &output_;
+  std::array<char, 32 * 1024> storage_;
+  std::array<std::pair<std::string, std::string>, 4> entries_;
+  std::size_t next_ = 0;
+  bool streamed_ = false;
+};
+
 int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
           Bindings &bindings, TraceFormat format, std::vector<Rule> rules, std::istream &input,
           std::ostream &output, std::ostream &errors, bool interactive, LineEditor *editor) {
@@ -828,10 +993,11 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
     detail::diagnostic(errors, "error", message);
     failed = true;
   };
+  ShellReplies replies(output);
   const auto execute = [&](std::string_view sql) {
-    if (!empty_sql(sql)) {
+    if (!empty_sql(sql) && !replies.replay(sql)) {
       try {
-        print_result(output, errors, engine->query(sql, bindings), format, rules);
+        replies.render(sql, engine->query(sql, bindings), errors, format, rules);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -900,6 +1066,8 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
       editor->remember(line);
     }
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
+      // Commands can change the format, named bindings, rules or index.
+      replies.clear();
       if (trimmed == ".reload") {
         try {
           std::vector<Rule> replacement_rules;
@@ -965,27 +1133,7 @@ bool safe_terminal_text(std::string_view text) {
 }
 
 std::string display_text(std::string_view text, std::size_t limit) {
-  std::string result;
-  std::size_t width = 0;
-  for (std::size_t i = 0; i < text.size();) {
-    const auto rune = utf8_at(text, i);
-    const auto size = std::max<std::size_t>(1, rune.size);
-    const auto part =
-        rune.size == 0 || is_terminal_control(rune.code)
-            ? escaped_code(rune.size == 0 ? static_cast<unsigned char>(text[i]) : rune.code)
-            : std::string(text.substr(i, size));
-    const auto part_width = display_width(part);
-    const auto remaining = limit - width;
-    if (remaining == 0 || part_width > remaining ||
-        (i + size < text.size() && part_width == remaining)) {
-      result += "…";
-      break;
-    }
-    result += part;
-    width += part_width;
-    i += size;
-  }
-  return result;
+  return render_text(text, limit).into_string();
 }
 
 void diagnostic(std::ostream &errors, std::string_view level, std::string_view message) {

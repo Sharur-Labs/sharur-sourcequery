@@ -44,6 +44,8 @@ enum class BindingKind : std::uint8_t {
   unsupported,
 };
 
+inline constexpr std::size_t lifecycle_preview_bytes = 160;
+
 struct Parameter {
   std::string name;
   int position = 0, line = 0, column = 0;
@@ -58,6 +60,9 @@ struct Argument {
   // A named argument keyword is part of the owned argument text. Store byte offsets so
   // moving the record cannot invalidate the name.
   ByteOffset keyword_offset = 0, keyword_length = 0;
+  // Nonzero when the SQL index kept the full expression and this record keeps
+  // only the prefix needed by lifecycle previews and named-argument binding.
+  ByteOffset original_text_length = 0;
 };
 
 [[nodiscard]] inline std::string_view argument_keyword(const Argument &argument) {
@@ -89,14 +94,11 @@ struct ReturnValue {
   BranchPath branches;
   ByteOffset end_offset = 0;
 };
-struct ArgumentSite {
-  std::size_t call, argument; // indices within the enclosing function
-};
 struct ParameterUse {
-  std::size_t parameter; // index within the enclosing function
+  std::uint32_t parameter; // zero-based index within the enclosing function
   int line, column;
-  std::optional<ArgumentSite> argument;
-  Names via;
+  // One-based indices within the function. Zero means no argument or alias.
+  std::uint32_t argument, alias;
 };
 struct Function {
   std::string name;
@@ -111,6 +113,7 @@ struct Function {
   Names exports;                         // JS/TS exported names including default
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
   std::vector<ParameterUse> parameter_uses = {}; // NOLINT(readability-redundant-member-init)
+  std::vector<Names> parameter_use_aliases = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding
