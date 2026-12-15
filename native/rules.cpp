@@ -17,6 +17,10 @@ using query_syntax::Token;
 using query_syntax::unquote;
 using Comparison = RuleNumber::Comparison;
 
+bool accepts_input(Builtin builtin) {
+  return builtin == Builtin::trace || builtin == Builtin::locate || builtin == Builtin::lifecycle;
+}
+
 class RuleParser {
 public:
   RuleParser(std::string_view source, std::string_view path)
@@ -31,12 +35,21 @@ public:
       require_keyword(start, "RULE");
       Rule rule;
       rule.name = read_text("rule name", 128);
-      require_keyword(lexer_.next(), "WHEN");
-      read_condition(rule);
-      auto after = lexer_.next();
-      while (keyword(after, "AND")) {
-        read_condition(rule);
-        after = lexer_.next();
+      const auto when = lexer_.next();
+      require_keyword(when, "WHEN");
+      auto after = read_step(rule, true);
+      check_fields(rule, rule.builtin, when.offset);
+      while (keyword(after, "THEN")) {
+        if (rule.builtin != Builtin::trace && rule.builtin != Builtin::lifecycle) {
+          fail(after.offset, "THEN requires BUILTIN = 'TRACE' or 'LIFECYCLE' in WHEN");
+        }
+        if (rule.input) {
+          fail(after.offset, "INPUT requires a rule without THEN");
+        }
+        const auto offset = after.offset;
+        auto &step = rule.then.emplace_back();
+        after = read_step(step, false);
+        check_fields(step, rule.builtin, offset);
       }
       require_keyword(after, "EMIT");
       rule.message = read_text("rule message", 1024);
@@ -135,42 +148,71 @@ private:
     fail(token.offset, "expected TRUE or FALSE");
   }
 
-  void read_condition(Rule &rule) {
+  Token read_step(RuleStep &step, bool first) {
+    read_condition(step, first);
+    auto after = lexer_.next();
+    while (keyword(after, "AND")) {
+      read_condition(step, first);
+      after = lexer_.next();
+    }
+    return after;
+  }
+
+  void check_fields(const RuleStep &step, std::optional<Builtin> builtin,
+                    std::size_t offset) const {
+    if (step.kind && builtin && *builtin != Builtin::lifecycle) {
+      fail(offset, "KIND requires the LIFECYCLE builtin");
+    }
+    if (step.input && builtin && !accepts_input(*builtin)) {
+      fail(offset, "INPUT requires the TRACE, LOCATE or LIFECYCLE builtin");
+    }
+  }
+
+  void read_condition(RuleStep &step, bool first) {
     const auto field = lexer_.next();
     const bool hop = keyword(field, "HOP");
     if (hop || keyword(field, "FANOUT")) {
-      auto &predicate = hop ? rule.hop : rule.fanout;
+      auto &predicate = hop ? step.hop : step.fanout;
       require_unused(field, predicate.has_value());
       predicate = read_number(lexer_.next());
       return;
     }
     if (keyword(field, "BUILTIN")) {
-      require_unused(field, rule.builtin.has_value());
+      if (!first) {
+        fail(field.offset, "BUILTIN can appear only in WHEN");
+      }
+      require_unused(field, step.builtin.has_value());
       require_equal();
-      rule.builtin = read_builtin();
+      step.builtin = read_builtin();
       return;
     }
     if (keyword(field, "CROSSES_MODULE")) {
-      require_unused(field, rule.crosses_module.has_value());
+      require_unused(field, step.crosses_module.has_value());
       require_equal();
-      rule.crosses_module = read_boolean();
+      step.crosses_module = read_boolean();
       return;
     }
-    constexpr std::array<std::pair<std::string_view, std::optional<std::string> Rule::*>, 4>
-        text_fields{{{"STATUS", &Rule::status},
-                     {"DEFINITION", &Rule::definition},
-                     {"FUNCTION", &Rule::function},
-                     {"CALLEE", &Rule::callee}}};
+    constexpr std::array<std::pair<std::string_view, std::optional<std::string> RuleStep::*>, 7>
+        text_fields{{{"STATUS", &RuleStep::status},
+                     {"DEFINITION", &RuleStep::definition},
+                     {"FUNCTION", &RuleStep::function},
+                     {"CALLEE", &RuleStep::callee},
+                     {"KIND", &RuleStep::kind},
+                     {"INPUT", &RuleStep::input},
+                     {"PATH", &RuleStep::path}}};
     for (const auto &[name, member] : text_fields) {
       if (keyword(field, name)) {
-        require_unused(field, (rule.*member).has_value());
+        if (member == &RuleStep::input && !first) {
+          fail(field.offset, "INPUT requires a rule without THEN");
+        }
+        require_unused(field, (step.*member).has_value());
         require_equal();
-        rule.*member = read_text(name, 1024);
+        step.*member = read_text(name, 1024);
         return;
       }
     }
-    fail(field.offset,
-         "expected BUILTIN, HOP, FANOUT, STATUS, CROSSES_MODULE, DEFINITION, FUNCTION or CALLEE");
+    fail(field.offset, "expected BUILTIN, HOP, FANOUT, STATUS, CROSSES_MODULE, DEFINITION, "
+                       "FUNCTION, CALLEE, KIND, INPUT or PATH");
   }
 
   void require_equal() {
@@ -182,7 +224,7 @@ private:
 
   void require_unused(Token field, bool used) const {
     if (used) {
-      fail(field.offset, std::string(field.text) + " can appear once per rule");
+      fail(field.offset, std::string(field.text) + " can appear once per rule step");
     }
   }
 
@@ -205,16 +247,20 @@ bool number_matches(const RuleNumber &test, std::optional<std::size_t> actual) {
 }
 } // namespace
 
-bool rule_matches(const Rule &rule, const RuleFacts &facts) {
-  return (!rule.builtin || *rule.builtin == facts.builtin) &&
-         (!rule.hop || number_matches(*rule.hop, facts.hop)) &&
-         (!rule.fanout || number_matches(*rule.fanout, facts.fanout)) &&
-         (!rule.status || *rule.status == facts.status) &&
-         (!rule.function || *rule.function == facts.function) &&
-         (!rule.callee || *rule.callee == facts.callee) &&
-         (!rule.definition ||
-          (facts.builtin == Builtin::definitions && *rule.definition == facts.function)) &&
-         (!rule.crosses_module || rule.crosses_module == facts.crosses_module);
+bool rule_matches(const RuleStep &step, const RuleFacts &facts) {
+  return (!step.builtin || *step.builtin == facts.builtin) &&
+         (!step.hop || number_matches(*step.hop, facts.hop)) &&
+         (!step.fanout || number_matches(*step.fanout, facts.fanout)) &&
+         (!step.status || *step.status == facts.status) &&
+         (!step.function || *step.function == facts.function) &&
+         (!step.callee || *step.callee == facts.callee) &&
+         (!step.definition ||
+          (facts.builtin == Builtin::definitions && *step.definition == facts.function)) &&
+         (!step.crosses_module || step.crosses_module == facts.crosses_module) &&
+         (!step.kind || (facts.builtin == Builtin::lifecycle && *step.kind == facts.kind)) &&
+         (!step.input || (accepts_input(facts.builtin) && !facts.input.empty() &&
+                          (*step.input == "*" || *step.input == facts.input))) &&
+         (!step.path || *step.path == facts.path);
 }
 
 std::vector<Rule> parse_rules(std::string_view source, std::string_view path) {
