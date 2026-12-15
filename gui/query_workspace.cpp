@@ -84,6 +84,11 @@ QFont editorFont() {
   return font;
 }
 
+QString inputText(const QPlainTextEdit &edit) {
+  // Qt's plain-text convenience API folds non-breaking spaces into ordinary spaces.
+  return edit.document()->toRawText().replace(QChar::ParagraphSeparator, u'\n');
+}
+
 QString typeOf(const Value &value) {
   static const QStringList types{QStringLiteral("NULL"), QStringLiteral("INTEGER"),
                                  QStringLiteral("REAL"), QStringLiteral("TEXT"),
@@ -302,8 +307,7 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   editor_->setObjectName(QStringLiteral("queryEditor"));
   editor_->setAccessibleName(QStringLiteral("SQL and Sourcequery command editor"));
   editor_->setFont(editorFont());
-  editor_->setLineWrapMode(QPlainTextEdit::NoWrap);
-  editor_->setPlaceholderText(QStringLiteral("Enter read-only SQL or a Sourcequery command"));
+  editor_->setPlaceholderText(QStringLiteral("Enter a query or press Ctrl+Space for suggestions"));
   editor_->setPlainText(QStringLiteral("OVERVIEW;"));
   editor_->setMinimumHeight(84);
   editorLayout->addWidget(editor_);
@@ -428,6 +432,7 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   auto *run = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), this);
   run->setContext(Qt::WidgetWithChildrenShortcut);
   connect(run, &QShortcut::activated, this, &QueryWorkspace::runEditor);
+  installEditorTools();
   updateControls();
 }
 
@@ -485,8 +490,12 @@ void QueryWorkspace::buildQuery() {
   command->addItems({QStringLiteral("Overview"), QStringLiteral("Definitions"), QStringLiteral("Calls to"),
                      QStringLiteral("Calls from"), QStringLiteral("Locate"), QStringLiteral("Parameter trace"),
                      QStringLiteral("Lifecycle"), QStringLiteral("Offline API reference")});
+  command->addItems({QStringLiteral("Locate parameter"), QStringLiteral("Overview summary")});
+  const auto locateParameter = command->count() - 2;
+  const auto overviewSummary = command->count() - 1;
   form->addRow(QStringLiteral("Command"), command);
   auto *name = new QLineEdit;
+  name->setObjectName(QStringLiteral("builderName"));
   auto *file = new QLineEdit;
   file->setObjectName(QStringLiteral("builderFile"));
   auto *line = makeStepper();
@@ -521,8 +530,8 @@ void QueryWorkspace::buildQuery() {
   connect(actions, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
   connect(actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
   const auto fields = [=, &dialog](int index) {
-    form->setRowVisible(name, index != 0 && index != 4);
-    form->setRowVisible(file, index != 0 && index != 7);
+    form->setRowVisible(name, index != 0 && index != 4 && index != overviewSummary);
+    form->setRowVisible(file, index != 7 && index != locateParameter && index != overviewSummary);
     form->setRowVisible(line, index == 4 || index == 6);
     form->setRowVisible(column, index == 6);
     form->setRowVisible(target, index == 6);
@@ -543,7 +552,12 @@ void QueryWorkspace::buildQuery() {
   QString statement;
   const QStringList prefixes{QStringLiteral("OVERVIEW"), QStringLiteral("DEFINITIONS"),
                               QStringLiteral("CALLS TO"), QStringLiteral("CALLS FROM")};
-  if (index == 0) statement = prefixes.front();
+  if (index == 0) {
+    statement = prefixes.front();
+    if (!file->text().isEmpty()) statement += QStringLiteral(" FILE ") + fromFile;
+  }
+  if (index == locateParameter) statement = QStringLiteral("LOCATE ") + sqlLiteral(name->text());
+  if (index == overviewSummary) statement = QStringLiteral("OVERVIEW SUMMARY");
   if (index >= 1 && index <= 3) {
     statement = QStringLiteral("%1 %2").arg(prefixes.at(index), sqlLiteral(name->text()));
     if (!file->text().isEmpty()) statement += QStringLiteral(" FILE %1").arg(fromFile);
@@ -682,6 +696,8 @@ void QueryWorkspace::showGuide() {
   auto text = usage(versionOption).trimmed() + QStringLiteral(" · index generation %1\n\n").arg(generation_);
   text += QStringLiteral(
       "Ctrl+Enter executes the selection, or every statement in the editor.\n"
+      "Ctrl+Space suggests commands and indexed names. Long lines wrap without changing the query.\n"
+      "Right-click an overview row and choose Explore function to prepare calls, traces or uses.\n"
       "Open script loads a UTF-8 SQL or command file. Separate statements with semicolons.\n"
       "Each request keeps the bindings and index generation it started with.\n"
       "Parallel readers continue after individual statement errors. For stop-on-error, use one reader.\n"
@@ -690,6 +706,7 @@ void QueryWorkspace::showGuide() {
       "SELECT …;  WITH … SELECT …;  OVERVIEW;\n"
       "DEFINITIONS 'greet' FILE 'compose.js';\n"
       "CALLS TO 'frame';  CALLS FROM 'greet';\n"
+      "OVERVIEW SUMMARY;  LOCATE ':name';\n"
       "LOCATE 'compose.js' LINE 5;\n"
       "TRACE PARAMETER :name IN 'greet' FILE 'compose.js' DEPTH 2;\n"
       "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22;\n"
@@ -712,10 +729,10 @@ void QueryWorkspace::updateControls() {
 
 void QueryWorkspace::runEditor() {
   if (!run_->isEnabled()) return;
-  auto script = editor_->textCursor().selectedText();
-  const bool selection = editor_->textCursor().hasSelection();
-  if (selection) script.replace(QChar::ParagraphSeparator, u'\n');
-  else script = editor_->toPlainText();
+  const auto cursor = editor_->textCursor();
+  const bool selection = cursor.hasSelection();
+  auto script = inputText(*editor_);
+  if (selection) script = script.mid(cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart());
   const auto command = script.trimmed();
   if (command == QStringLiteral(".reload")) {
     reload_();

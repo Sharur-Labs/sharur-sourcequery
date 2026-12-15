@@ -1,4 +1,6 @@
 #include "cli.hpp"
+#include "completion.hpp"
+#include "line_editor.hpp"
 #include "pack.hpp"
 #include "sql.hpp"
 #include "tree.hpp"
@@ -19,12 +21,6 @@
 #include <stdexcept>
 #include <utility>
 
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
-
 namespace sq {
 namespace {
 constexpr auto usage =
@@ -44,20 +40,23 @@ Query a local source directory. PATH defaults to the current directory.
   --help                Show this help
   --version             Show the program version
 
-Try -q "OVERVIEW" to summarize the index, or use .help in the shell.
+Try -q "OVERVIEW" to list files and function signatures, or use .help in the shell.
 A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
 Use --help for the shell and --param NAME=VALUE for named bindings.
 Look up an API offline with -q "DANGEROUS 'strcpy'".
+Find uses of an exact formal parameter with -q "LOCATE ':name'".
 )";
-constexpr auto shell_help = R"(End each statement with a semicolon.
+constexpr auto shell_help = R"(End each statement with a semicolon. Use Tab for suggestions and Up for history.
 
 DEFINITIONS value [FILE value] [LIMIT n]
 CALLS TO value [FILE value] [LIMIT n]
 CALLS FROM value [FILE value] [LIMIT n]
-OVERVIEW
-Find exact function names or call expressions, or summarize the index by language.
-FILE selects the exact index-relative path of the definition or call site.
-Try CALLS TO 'display';
+Find exact function names or call expressions. CALL TO and CALL FROM are aliases.
+
+OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]
+OVERVIEW SUMMARY
+List files, function names and parameter names, or show totals by language.
+FILE selects an exact index-relative path. LIMIT and OFFSET paginate the rows.
 
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.
@@ -74,6 +73,10 @@ Use one-based UTF-8 byte positions. Omit TO to inspect all observed branches.
 DEPTH accepts 1–64 steps and defaults to 32.
 
 Additional commands
+LOCATE value
+Find exact parameter uses by source position, including local aliases and call arguments.
+Use LOCATE ':name'; LOCATE 'name'; or a named text binding such as LOCATE :parameter;
+
 LOCATE value LINE n
 Find functions containing a positive source line and arguments of calls starting there.
 Use an exact index-relative path, for example LOCATE 'py/greetings.py' LINE 7;
@@ -454,9 +457,9 @@ std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
   return queries;
 }
 
-std::string display_cell(const Value &value) {
+std::string display_cell(const Value &value, std::size_t text_limit = detail::display_text_limit) {
   if (const auto *text = std::get_if<std::string>(&value)) {
-    return detail::display_text(*text);
+    return detail::display_text(*text, text_limit);
   }
   if (const auto *integer = std::get_if<std::int64_t>(&value)) {
     return std::to_string(*integer);
@@ -493,23 +496,28 @@ void print_table(std::ostream &output, const Result &result) {
   for (const auto &column : result.columns) {
     display.front().push_back(detail::display_text(column));
   }
+  const auto text_limit = result.full_text ? std::numeric_limits<std::size_t>::max()
+                                           : detail::display_text_limit;
   for (const auto &row : result.rows) {
     auto &cells = display.emplace_back();
     for (const auto &value : row) {
-      cells.push_back(display_cell(value));
+      cells.push_back(display_cell(value, text_limit));
     }
   }
   std::vector<std::size_t> widths(result.columns.size());
   for (const auto &row : display) {
     for (std::size_t col = 0; col < row.size(); ++col) {
-      widths[col] = std::max(widths[col], display_width(row[col]));
+      const auto width = std::min(display_width(row[col]), detail::display_text_limit);
+      widths[col] = std::max(widths[col], width);
     }
   }
   const auto write_row = [&](const Names &row) {
     for (std::size_t col = 0; col < row.size(); ++col) {
       output << row[col];
       if (col + 1 != row.size()) {
-        output << std::string(widths[col] - display_width(row[col]) + 2, ' ');
+        // A long value can extend past the column without padding every other row to match it.
+        const auto width = std::min(display_width(row[col]), widths[col]);
+        output << std::string(widths[col] - width + 2, ' ');
       }
     }
     output << '\n';
@@ -771,7 +779,7 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
 
 int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
           Bindings &bindings, TraceFormat format, std::istream &input, std::ostream &output,
-          std::ostream &errors, bool interactive) {
+          std::ostream &errors, bool interactive, LineEditor *editor) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -791,16 +799,47 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
   }
   std::string pending;
   std::string line;
+  const LineCompleter complete = [&](std::string_view current, std::size_t cursor) {
+    LineCompletion line_result;
+    // The parser can see prior lines, but libedit can only replace the editable line.
+    if (cursor > current.size() || pending.size() + current.size() > 100'000) {
+      return line_result;
+    }
+    auto choices = sq::complete(pending + std::string(current), pending.size() + cursor,
+                                engine.get(), bindings);
+    if (choices.replace_begin < pending.size() || choices.replace_end < pending.size()) {
+      return line_result;
+    }
+    line_result.replace_begin = choices.replace_begin - pending.size();
+    line_result.replace_end = choices.replace_end - pending.size();
+    line_result.incomplete = choices.incomplete;
+    for (auto &item : choices.suggestions) {
+      line_result.suggestions.push_back({std::move(item.replacement), std::move(item.display)});
+    }
+    return line_result;
+  };
   for (;;) {
     if (empty_sql(pending)) {
       pending.clear();
     }
-    if (interactive) {
-      output << (pending.empty() ? "sourcequery> " : "   ...> ") << std::flush;
-    }
-    if (!std::getline(input, line)) {
+    const char *prompt = pending.empty() ? "sourcequery> " : "   ...> ";
+    const auto read_line = [&] {
+      if (editor) {
+        output.flush();
+        return editor->read(prompt, line, complete);
+      }
+      if (interactive) {
+        output << prompt << std::flush;
+      }
+      if (std::getline(input, line)) {
+        return LineEditor::Status::line;
+      }
+      return input.bad() ? LineEditor::Status::error : LineEditor::Status::eof;
+    };
+    const auto status = read_line();
+    if (status != LineEditor::Status::line) {
       execute(pending);
-      if (input.bad()) {
+      if (status == LineEditor::Status::error) {
         fail("could not read shell input");
       }
       if (interactive) {
@@ -814,6 +853,9 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
       continue;
     }
     const auto trimmed = trim(line);
+    if (editor && !trimmed.empty()) {
+      editor->remember(line);
+    }
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
       if (trimmed == ".reload") {
         try {
@@ -865,6 +907,17 @@ bool valid_utf8(std::string_view text) {
   return true;
 }
 
+bool safe_terminal_text(std::string_view text) {
+  for (std::size_t i = 0; i < text.size();) {
+    const auto rune = utf8_at(text, i);
+    if (rune.size == 0 || is_terminal_control(rune.code)) {
+      return false;
+    }
+    i += rune.size;
+  }
+  return true;
+}
+
 std::string display_text(std::string_view text, std::size_t limit) {
   std::string result;
   std::size_t width = 0;
@@ -895,7 +948,7 @@ void diagnostic(std::ostream &errors, std::string_view level, std::string_view m
 } // namespace detail
 
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
-        bool interactive) {
+        bool interactive, LineEditor *editor) {
   Options options;
   try {
     options = parse_options(argc, argv);
@@ -908,7 +961,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.1\n";
+    output << "sourcequery 0.1.1\n";
     return 0;
   }
   try {
@@ -936,19 +989,11 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
       return 0;
     }
     return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
-                 interactive);
+                 interactive, editor);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;
   }
 }
 
-int run(int argc, char **argv) {
-#ifdef _WIN32
-  const bool interactive = _isatty(_fileno(stdin)) != 0;
-#else
-  const bool interactive = isatty(STDIN_FILENO) != 0;
-#endif
-  return run(argc, argv, std::cin, std::cout, std::cerr, interactive);
-}
 } // namespace sq

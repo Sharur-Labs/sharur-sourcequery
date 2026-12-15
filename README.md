@@ -9,10 +9,10 @@ C++, Rust and Go.
 
 For the Linux binary, see the [installation guide](docs/install.md).
 
-Build with a C compiler, a C++17 compiler, GNU make, SQLite development
-headers and libraries, and `curl`, `sha256sum` and `tar` to fetch and
-verify the pinned Tree-sitter sources. On Debian or Ubuntu, the SQLite
-development package is `libsqlite3-dev`.
+Build with a C compiler, a C++17 compiler, GNU make, the SQLite and libedit
+development libraries, and `curl`, `sha256sum` and `tar` to fetch and
+verify the pinned Tree-sitter sources. On Debian or Ubuntu, install
+`libsqlite3-dev` and `libedit-dev`.
 
 ```sh
 make
@@ -24,10 +24,19 @@ to list shell commands. End queries with a semicolon and use `.quit` to exit.
 
 ```sql
 OVERVIEW;
-DEFINITIONS 'greet';
 CALLS TO 'display';
-TRACE PARAMETER 'name' IN 'greet';
+CALLS FROM 'greet' FILE 'js/greetings.js';
+TRACE PARAMETER 'name' IN 'greet' FILE 'js/greetings.js';
 ```
+
+`OVERVIEW` lists indexed paths with function and parameter names. Press
+Tab in the interactive shell to complete commands, paths and indexed names.
+Use `OVERVIEW SUMMARY` for counts by language. `CALL TO` and `CALL FROM`
+also work as short forms of `CALLS TO` and `CALLS FROM`.
+
+The [input greeting example](examples/input-greeting/) follows a command-line
+argument to a printing call and browser input to a text display helper.
+Its query pack includes a control that should report no observed path.
 
 The trace shows where `greet(name)` assigns `name` to `label` and passes
 that alias into `display(label)`. Run one statement with `-q`, or
@@ -81,7 +90,9 @@ Use `.format classic` for the earlier display or `.format tree` to switch
 back. The one-shot CLI accepts `--format classic` and `--format tree`.
 SQL queries always return tables.
 
-Use `LOCATE 'py/greetings.py' LINE 7;` in the greetings shell to see the
+Use `LOCATE ':name';` in the greetings shell to see each indexed use of the
+parameter `name`, including which call argument uses it and any local aliases.
+Use `LOCATE 'py/greetings.py' LINE 7;` to see the
 enclosing function, the call on that line and its arguments. After editing
 the file, run `.reload` to update the index while keeping named bindings.
 

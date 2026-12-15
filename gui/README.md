@@ -4,7 +4,7 @@ This optional Qt 6 Widgets application uses the same Tree-sitter parsers,
 read-only SQLite index and query engine as the command line. Its **Trace
 explorer** follows a selected parameter into call arguments, and **Query
 workspace** runs native SQL and Sourcequery commands. The desktop is a
-post-v0.1 preview. The default `make`, CLI tests and CLI package require no Qt.
+preview for [v0.3](roadmap.md), with a separate binary and release. The default `make`, CLI tests and CLI package require no Qt.
 
 ## Run the exhibition example
 
@@ -26,6 +26,21 @@ tree. **Ctrl+C** copies the selected node's details when the tree has focus.
 Use **Ctrl+O** to choose another folder or reindex the current one.
 
 ## Query workspace
+
+Run `OVERVIEW;` to find functions and their parameters. Select a result,
+right-click and choose **Explore function**. Pick a call direction or
+parameter to draft a query. Inspect the draft and press **Ctrl+Enter** to
+run it. **Build query** also offers **Locate parameter** (enter `:name`)
+and **Overview summary** for the language totals.
+
+Press **Ctrl+Space** for suggestions based on the current query and index.
+A unique match replaces the token. Select from the menu when several
+match. Long lines wrap without inserting newlines.
+
+For a worked example, open the `examples/input-greeting` directory as the
+workspace and use **Open script** to load its `tour.sql`. Run all three
+queries to compare the command-line and browser inputs with the control.
+See the [example guide](../examples/input-greeting/README.md).
 
 Press **Ctrl+K** to move to the query editor. Enter a statement or open a
 UTF-8 `.sql` file, then press **Ctrl+Enter**. The editor runs selected text

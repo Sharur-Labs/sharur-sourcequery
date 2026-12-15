@@ -16,11 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install terminal editing headers
+        run: sudo apt-get update && sudo apt-get install -y libedit-dev
+
       - name: Build the binary and the smoke tests
         run: make -j"$(nproc)" smoke
 
       - name: Run smoke_test
         run: build/tests/smoke/smoke_test
+
+      - name: Verify the input greeting example
+        run: sh examples/input-greeting/test.sh
 
       - name: Package and exercise the native CLI
         run: |

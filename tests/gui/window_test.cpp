@@ -12,6 +12,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -519,6 +520,68 @@ private:
   std::unique_ptr<sq::gui::Backend> native_;
 };
 
+void verifyEditorNavigation() {
+  QTemporaryDir folder;
+  require(folder.isValid(), "Could not create navigation fixture");
+  write(QDir(folder.path()), "demo's.js", "function greet(name) { show(name); }\n");
+  sq::gui::Window window(sq::gui::makeBackend());
+  window.show();
+  window.activateWindow();
+  control<QTabWidget>(window, "workspaceTabs").setCurrentWidget(&control<QWidget>(window, "queryWorkspace"));
+  auto &editor = control<QPlainTextEdit>(window, "queryEditor");
+  auto &table = control<QTableView>(window, "queryResults");
+  auto &history = control<QTreeWidget>(window, "queryHistory");
+  auto &reload = control<QPushButton>(window, "reloadWorkspace");
+  window.openWorkspace(folder.path());
+  waitFor([&] { return reload.isEnabled(); }, "Navigation fixture did not open");
+  const auto run = [&] {
+    control<QPushButton>(window, "runQuery").click();
+    auto *request = history.topLevelItem(0);
+    waitFor([&] { return request && request->childCount() == 1; }, "Navigation query did not finish");
+  };
+  require(editor.lineWrapMode() == QPlainTextEdit::WidgetWidth, "Editor should wrap to the viewport");
+  editor.setFocus();
+  waitFor([&] { return editor.hasFocus(); }, "Query editor did not receive focus");
+  editor.setPlainText(QStringLiteral("OVER"));
+  editor.moveCursor(QTextCursor::End);
+  QTest::keyClick(&editor, Qt::Key_Space, Qt::ControlModifier);
+  waitFor([&] { return editor.toPlainText() == QStringLiteral("OVERVIEW"); }, "Missing completion");
+  editor.insertPlainText(QStringLiteral(";"));
+  run();
+  require(table.model()->rowCount() == 1, "Overview should show the fixture function");
+  table.setCurrentIndex(table.model()->index(0, 0));
+  auto &menu = control<QMenu>(window, "exploreFunction");
+  QMetaObject::invokeMethod(&menu, "aboutToShow");
+  const auto choose = [&](const QString &label) {
+    for (auto *action : menu.actions()) {
+      if (action->text() == label) { action->trigger(); return; }
+    }
+    throw std::runtime_error("Missing function action");
+  };
+  choose(QStringLiteral("Trace name"));
+  require(editor.toPlainText() == QStringLiteral("TRACE PARAMETER 'name' IN 'greet' FILE 'demo''s.js' DEPTH 3;"),
+          "Parameter action lost the exact function and file");
+  choose(QStringLiteral("Locate uses of name"));
+  run();
+  require(table.model()->rowCount() == 1 && table.model()->index(0, 5).data().toString() == QStringLiteral("show"),
+          "Parameter navigation did not return the receiving call");
+  require(control<QLabel>(window, "querySourceLocation").text().startsWith(QStringLiteral("demo's.js:1:")),
+          "Parameter use did not preview the source");
+  const auto build = [&](const QString &command) {
+    QTimer::singleShot(0, &window, [&] {
+      control<QComboBox>(window, "builderCommand").setCurrentText(command);
+      control<QLineEdit>(window, "builderName").setText(QStringLiteral(":name"));
+      qobject_cast<QDialog *>(QApplication::activeModalWidget())->accept();
+    });
+    control<QPushButton>(window, "queryBuilder").click();
+  };
+  build(QStringLiteral("Locate parameter"));
+  require(editor.toPlainText() == QStringLiteral("LOCATE ':name';"), "Incorrect parameter draft");
+  build(QStringLiteral("Overview summary"));
+  require(editor.toPlainText() == QStringLiteral("OVERVIEW SUMMARY;"), "Incorrect summary draft");
+  std::cout << "Qt editor completion, function actions, parameter source navigation and builders passed.\n";
+}
+
 void verifyQueryWorkspace(const QString &binary, const QString &root, const QString &images) {
   ReaderGate gate;
   sq::gui::Window window(std::make_unique<HoldingBackend>(gate));
@@ -795,6 +858,7 @@ int main(int argc, char **argv) {
     buildFixture(QDir(fixture.path()));
     verifyClassic(args.at(1), fixture.path());
     sq::gui::applyAppearance();
+    verifyEditorNavigation();
     verifyUnicodePositions();
     verifyWidgets(fixture.path(), images);
     verifyStress(fixture.path());
