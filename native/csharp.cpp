@@ -21,6 +21,7 @@ ByteOffset start(TSNode node) { return ts_node_start_byte(node); }
 ByteOffset end(TSNode node) { return ts_node_end_byte(node); }
 
 bool present(TSNode node) { return !ts_node_is_null(node) && !ts_node_is_missing(node); }
+uint32_t named_count(TSNode node) { return present(node) ? ts_node_named_child_count(node) : 0; }
 
 bool declaration(TSNode node) {
   return among(node, {"method_declaration", "constructor_declaration", "local_function_statement"});
@@ -34,7 +35,7 @@ bool type_declaration(TSNode node) {
 bool extra(TSNode node) { return ts_node_is_extra(node) || !present(node); }
 
 TSNode expression_child(TSNode node, TSNode excluded = {}) {
-  for (uint32_t index = 0; index < ts_node_named_child_count(node); ++index) {
+  for (uint32_t index = 0; index < named_count(node); ++index) {
     const auto value = ts_node_named_child(node, index);
     if (!extra(value) && !ts_node_eq(value, excluded)) {
       return value;
@@ -140,7 +141,7 @@ private:
 
   [[nodiscard]] Values members(TSNode body) const {
     Values result;
-    for (uint32_t index = 0; index < ts_node_named_child_count(body); ++index) {
+    for (uint32_t index = 0; index < named_count(body); ++index) {
       const auto member = ts_node_named_child(body, index);
       if (among(member, {"property_declaration", "event_declaration"})) {
         result.emplace(name(child(member, "name")));
@@ -213,7 +214,8 @@ private:
     Names names;
     std::set<std::string_view> seen;
     syntax::walk(value, [&](TSNode node, const Nodes &ancestors) {
-      if (among(node, {"lambda_expression", "anonymous_method_expression", "declaration_expression",
+      if (callable_value(node) ||
+          among(node, {"lambda_expression", "anonymous_method_expression", "declaration_expression",
                        "generic_name", "type_argument_list"})) {
         return false;
       }
@@ -261,7 +263,7 @@ private:
 
     const auto list = child(node, "arguments");
     int position = 0;
-    for (uint32_t index = 0; index < ts_node_named_child_count(list); ++index) {
+    for (uint32_t index = 0; index < named_count(list); ++index) {
       const auto arg = ts_node_named_child(list, index);
       if (kind(arg) != "argument") {
         continue;
@@ -333,12 +335,11 @@ private:
 
   void add_return(Function &function, TSNode root, const Nodes &ancestors) const {
     lifecycle_syntax::returned_expressions(expression_child(root), [&](TSNode value) {
-      if (present(value)) {
-        function.returns.push_back({line(value), column(value), start(value), identifiers(value),
-                                    result_call(value),
-                                    lifecycle_syntax::branches_below(root, value, ancestors),
-                                    end(value)});
-      }
+      const auto expression = present(value) ? value : root;
+      function.returns.push_back({line(root), column(root), start(expression), identifiers(value),
+                                  result_call(value),
+                                  lifecycle_syntax::branches_below(root, expression, ancestors),
+                                  end(expression)});
     });
   }
 

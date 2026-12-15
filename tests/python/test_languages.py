@@ -8,6 +8,24 @@ from sourcequery import Index
 
 
 class LanguageTests(unittest.TestCase):
+    def test_csharp_record_and_initializer_without_argument_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Card.cs").write_text(
+                """public record Event(string Name);
+                class Card {
+                    public string Name;
+                    public Card Make(string title) { return new Card { Name = title }; }
+                }""",
+                encoding="utf-8",
+            )
+            with Index(root) as index:
+                self.assertEqual(index.warnings, ())
+                self.assertEqual(index.query("SELECT has_errors FROM files").rows, ((0,),))
+                calls = index.query("CALLS FROM 'Make'")
+                self.assertEqual(len(calls.rows), 1)
+                self.assertEqual(calls.rows[0][calls.columns.index("callee")], "new Card")
+
     def test_same_named_methods_stay_in_their_own_language(self):
         typed = """class Card {
             void show(int title) { display(title); }

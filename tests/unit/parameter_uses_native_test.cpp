@@ -52,6 +52,47 @@ TEST(ParameterUses, SharesAliasPrefixesAcrossUsesAndPreservesOrderAfterCopy) {
   EXPECT_EQ(result.rows[202].back(), Value{path});
 }
 
+TEST(ParameterUses, LocatesJavascriptReadsInsideDestructuringAssignments) {
+  auto file = sq::parse_file("entry.js", R"js(function show(name, items) {
+  let alias = name;
+  ({[name]: alias, other: [name.member = fallback(name), state[name], name]} = items);
+  render(alias, name);
+})js",
+                             "javascript");
+  ASSERT_FALSE(file.has_errors);
+  sq::QueryEngine engine({std::move(file)});
+  const Value null = std::monostate{};
+  const Rows expected{
+      {"entry.js", Number{2}, Number{15}, "show", "name", null, null, ""},
+      {"entry.js", Number{3}, Number{6}, "show", "name", null, null, ""},
+      {"entry.js", Number{3}, Number{28}, "show", "name", null, null, ""},
+      {"entry.js", Number{3}, Number{51}, "show", "name", "fallback", Number{1}, ""},
+      {"entry.js", Number{3}, Number{64}, "show", "name", null, null, ""},
+      {"entry.js", Number{4}, Number{17}, "show", "name", "render", Number{2}, ""},
+  };
+  EXPECT_EQ(engine.query("LOCATE 'name'").rows, expected);
+}
+
+TEST(ParameterUses, LocatesPythonReadsInsideUnpackingAssignments) {
+  auto file = sq::parse_file("entry.py", R"py(def show(name, items):
+    alias = name
+    (alias.field, name[name], *alias), name = items
+    render(alias, name)
+)py",
+                             "python");
+  ASSERT_FALSE(file.has_errors);
+  sq::QueryEngine engine({std::move(file)});
+  const Value null = std::monostate{};
+  const Rows expected{
+      {"entry.py", Number{2}, Number{13}, "show", "name", null, null, ""},
+      {"entry.py", Number{3}, Number{6}, "show", "name", null, null, "alias"},
+      {"entry.py", Number{3}, Number{19}, "show", "name", null, null, ""},
+      {"entry.py", Number{3}, Number{24}, "show", "name", null, null, ""},
+      {"entry.py", Number{4}, Number{19}, "show", "name", "render", Number{2}, ""},
+  };
+  EXPECT_EQ(engine.query("LOCATE 'name'").rows, expected);
+}
+
 TEST(ParameterUses, LocatesCppMethodReceiversInNestedCallExpressions) {
   auto file = sq::parse_file("value.hpp", R"cpp(static Value build(const string &data) {
     return make(convert(data.c_str()), data.size());
