@@ -18,6 +18,10 @@ TEST(IdentifierStorage, PreservesEmptyLongAndMultibyteNamesAcrossCopies) {
   const sq::Identifiers one{u8"café"};
   EXPECT_TRUE(one.single());
   EXPECT_EQ(one.front(), u8"café");
+  const std::string word(127, 'w');
+  sq::Identifiers repeated{word};
+  repeated.append(repeated.front());
+  EXPECT_EQ(repeated, (sq::Names{word, word}));
   sq::Names expected{"", "label", std::string(127, 'x'), std::string(128, 'y'),
                      std::string(16384, 'z'), std::string("a\0b", 3), u8"café", "label"};
   sq::Identifiers names(expected);

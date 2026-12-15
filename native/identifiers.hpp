@@ -36,8 +36,17 @@ public:
     }
     char bytes[detail::max_varint_bytes];
     const auto end = detail::encode_varint(bytes, static_cast<std::uint32_t>(name.size()));
-    data_.append(bytes, end);
-    data_.append(name);
+    // A borrowed name can point into this list. If the prefix could force a
+    // reallocation, finish the record before modifying the backing string.
+    const auto prefix = static_cast<std::size_t>(end - bytes);
+    if (name.size() + prefix > data_.capacity() - data_.size()) {
+      std::string record(bytes, end);
+      record.append(name);
+      data_.append(record);
+    } else {
+      data_.append(bytes, end);
+      data_.append(name);
+    }
   }
 
   class Iterator {
