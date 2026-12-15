@@ -288,11 +288,13 @@ selection and type inference are outside this model.
 | Table | Important columns |
 | --- | --- |
 | `files` | `id`, `path`, `language`, `has_errors` |
+| `language_totals` | `language`, `files`, `definitions`, `call_sites`, `files_with_parse_errors` |
 | `functions` | `id`, `file_id`, `name`, `line`, `column`, `end_line` |
 | `parameters` | `id`, `function_id`, `name`, `position`, `line`, `column` |
 | `calls` | `id`, `function_id`, `callee`, `line`, `column` |
 | `arguments` | `id`, `call_id`, `text`, `position`, `line`, `column`, `offset` |
 | `argument_links` | `argument_id`, `target_parameter_id`, `status` |
+| `parameter_uses` | `parameter_id`, `argument_id`, `line`, `column`, `via` |
 | `flows` | `path`, `language`, `function_name`, `function_line`, `parameter`, `parameter_position`, `callee`, `call_line`, `argument`, `argument_position`, `via`, `file_id`, `function_id`, `parameter_id`, `call_id`, `argument_id` |
 
 IDs apply to a single index. Lines, byte columns and parameter or argument
