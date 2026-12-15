@@ -1,0 +1,45 @@
+name: Browser playground
+
+on:
+  pull_request:
+    paths:
+      - 'playground/**'
+      - 'native/**'
+      - 'examples/**'
+      - 'utils/*grammar*'
+      - 'makefile'
+      - '.github/workflows/playground.yml'
+  push:
+    branches: [main, sharur-sq/v02-integration]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the native engine for the browser
+        run: |
+          git clone --depth 1 --branch 3.1.69 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 3.1.69
+          "$RUNNER_TEMP/emsdk/emsdk" activate 3.1.69
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          playground/build.sh
+      - name: Run every preset offline in Chromium
+        run: |
+          python3 -m pip install playwright==1.55.0
+          python3 -m playwright install --with-deps chromium
+          python3 playground/test.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sourcequery-playground
+          path: |
+            build/playground/site/index.html
+            build/playground/component/
+          if-no-files-found: error

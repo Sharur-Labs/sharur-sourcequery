@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="description" content="Run Sourcequery in your browser. Edit a sample project and trace a parameter across files.">
+<title>Playground · Sourcequery</title>
+<style>/* CSS */</style>
+</head>
+<body>
+<header><div class="wrap">
+  <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#9a5f0e"/><path d="M10 10v7a4 4 0 0 0 4 4h6m-10-4v6m0-7h10q5 0 5-5" stroke="white" fill="none" stroke-width="2"/><g fill="white"><circle cx="10" cy="10" r="3"/><circle cx="10" cy="25" r="3"/><circle cx="25" cy="10" r="3"/><circle cx="23" cy="21" r="3"/></g></svg>
+    Sourcequery <small>v0.2</small>
+  </div>
+  <small>Browser playground</small>
+</div></header>
+<main class="wrap">
+  <div class="hero">
+    <div><h1>Playground</h1><p>Edit the source, run a query and follow the calls across files.</p></div>
+    <svg viewBox="0 0 380 100" aria-hidden="true" class="graph">
+      <defs>
+        <pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1" fill="#c5c9d0"/></pattern>
+        <linearGradient id="fade"><stop stop-color="white" stop-opacity="0"/><stop offset=".45" stop-color="white"/><stop offset=".85" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></linearGradient>
+        <mask id="grid"><rect width="380" height="100" fill="url(#fade)"/></mask>
+      </defs>
+      <rect width="380" height="100" fill="url(#dots)" mask="url(#grid)"/>
+      <g fill="none" stroke-width="2.4" stroke-linecap="round">
+        <path stroke="#b8bdc5" d="M44 54h65c36 0 27-33 61-33h40m-84 33h196m-146 0c28 0 24 26 54 26h101"/>
+        <path stroke="#c9811f" d="M80 54h100c37 0 27-33 64-33h73"/>
+        <g fill="#fafaff" stroke="#797f87"><circle cx="105" cy="54" r="5"/><circle cx="186" cy="21" r="5"/><circle cx="272" cy="80" r="5"/><circle cx="305" cy="54" r="5"/></g>
+        <g fill="#9a5f0e" stroke="#f2ddbd" stroke-width="5"><circle cx="180" cy="54" r="9"/><circle cx="256" cy="21" r="9"/></g>
+        <circle cx="317" cy="21" r="5" fill="#111419" stroke="#dcdfe4" stroke-width="4"/>
+      </g>
+    </svg>
+  </div>
+  <!-- component -->
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></symbol>
+  <symbol id="rotate" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2.1 8"/></symbol>
+  <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/></symbol>
+  <symbol id="stack" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8z" fill="currentColor"/></symbol>
+  <symbol id="bulb" viewBox="0 0 24 24"><path d="M9 17v-1c0-2-4-3-4-7a7 7 0 0 1 14 0c0 4-4 5-4 7v1zM10 21h4"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12m0-12L6 18"/></symbol>
+</svg>
+  <section class="bench" aria-label="Sourcequery workspace">
+    <div class="toolbar">
+      <div class="choice project"><svg><use href="#stack"/></svg><span id="project-name"></span><svg><use href="#down"/></svg>
+        <select id="project" aria-label="Example project"></select></div>
+      <div class="tools"><button id="guide"><svg><use href="#book"/></svg>Query guide</button><button id="reset" title="Restore the original files and query"><svg><use href="#rotate"/></svg>Reset<span> example</span></button></div>
+    </div>
+    <div class="panes">
+      <div class="source-pane">
+        <nav id="tabs" aria-label="Source files"></nav>
+        <div class="editor" id="source-editor">
+          <pre aria-hidden="true" class="numbers"></pre><pre aria-hidden="true" class="paint"></pre>
+          <textarea id="source" wrap="off" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Source file"></textarea>
+        </div>
+        <div class="path"><span id="file-path"></span><span id="position"></span></div>
+      </div>
+      <div class="right-pane">
+        <div class="bar"><h2><svg><use href="#terminal"/></svg>Query</h2>
+          <div class="choice presets">Try a query<svg><use href="#down"/></svg>
+            <select id="preset" aria-label="Try a query"></select></div>
+        </div>
+        <div class="editor" id="query-editor">
+          <pre aria-hidden="true" class="numbers"></pre><pre aria-hidden="true" class="paint"></pre>
+          <textarea id="query" wrap="off" aria-label="Query" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+        </div>
+        <div class="runbar">
+          <span id="shortcut">Ctrl + Enter</span>
+          <button id="run" disabled><svg><use href="#play"/></svg><span>Run query</span></button>
+        </div>
+        <div class="bar outputbar"><h2>Results</h2><span id="timing" role="status"></span>
+          <button id="copy-output" title="Copy results" aria-label="Copy results" disabled><svg><use href="#copy"/></svg></button>
+        </div>
+        <pre id="output" aria-label="Query results" tabindex="0" aria-live="polite">Starting the local engine…</pre>
+      </div>
+    </div>
+  </section>
+  <div class="hint"><svg><use href="#bulb"/></svg><span id="hint"></span></div>
+  <footer><span><i></i>Runs locally in your browser</span><button id="licenses">Open-source licenses</button></footer>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form method="dialog"><button aria-label="Close"><svg><use href="#close"/></svg></button></form>
+  <h2 id="dialog-title"></h2>
+  <div id="help">
+    <p>Choose a sample or paste your own code into a file. Run one statement at a time. Select a file location in a trace to jump to that line.</p>
+    <h3>Try these on the current example</h3>
+    <div id="guide-examples"></div>
+    <p><strong>TRACE</strong> follows a parameter into call arguments. Add <code>FILE</code> to pick a starting file or <code>TO</code> to show only calls to a named destination.</p>
+    <p><strong>LIFECYCLE</strong> follows a value from a source location, including assignments and returns. Try the Return values example.</p>
+    <p><strong>LOCATE</strong> shows the function and calls at a line. <strong>CALLS TO</strong>, <strong>CALLS FROM</strong> and <strong>DEFINITIONS</strong> match exact names.</p>
+    <p>Read-only SQL can query <code>files</code>, <code>functions</code>, <code>parameters</code>, <code>calls</code>, <code>arguments</code>, <code>argument_links</code> and <code>flows</code>.</p>
+    <p>Edit the <code>.sq</code> file in Agenda labels to annotate matching results. Source is parsed locally and never executed. Refreshing the page clears your edits.</p>
+  </div>
+  <pre id="notices"></pre>
+</dialog>
+<!-- end component -->
+</main>
+<script id="bundle" type="application/octet-stream">WORKER_BUNDLE</script>
+<script>const data = /* DATA */;
+ /* JS */</script>
+</body>
+</html>
