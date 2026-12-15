@@ -7,16 +7,12 @@ C++, Rust and Go.
 
 ## Quickstart
 
-For the Linux binary, see the [installation guide](docs/install.md).
-
-Build with a C compiler, a C++17 compiler, GNU make, SQLite development
-headers and libraries, and `curl`, `sha256sum` and `tar` to fetch and
-verify the pinned Tree-sitter sources. On Debian or Ubuntu, the SQLite
-development package is `libsqlite3-dev`.
+Install the Linux release or build and install from source using the
+[installation guide](docs/install.md). Then run `sq` from any directory.
+Run the examples below from the unpacked release or a source checkout.
 
 ```sh
-make
-build/sourcequery examples/greetings
+sq examples/greetings
 ```
 
 At the `sourcequery>` prompt, use `.schema` to list the tables and `.help`
@@ -32,12 +28,12 @@ TRACE PARAMETER 'name' IN 'greet';
 The trace shows where `greet(name)` assigns `name` to `label` and passes
 that alias into `display(label)`. Run one statement with `-q`, or
 start the shell with a directory as its first argument. Without arguments,
-`build/sourcequery` opens the current directory.
+`sq` opens the current directory.
 
 Run several checks against one index with a query pack.
 
 ```sh
-build/sourcequery examples/greetings --pack examples/greetings/ci.sql --jobs 2
+sq examples/greetings --pack examples/greetings/ci.sql --jobs 2
 ```
 
 Supply `DEPTH` to follow a parameter across resolved calls. This trace
@@ -45,7 +41,7 @@ starts at `greet(name)` in `compose.js`, follows `addSalutation(person)` in
 `salutation.js`, and ends at `frame(text)` in `frame.js`.
 
 ```sh
-build/sourcequery examples/forwarding \
+sq examples/forwarding \
   -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
 ```
 
@@ -60,7 +56,7 @@ start at a parameter, local assignment, call result or argument and select
 a destination by exact file, line and UTF-8 byte column.
 
 ```sh
-build/sourcequery examples/lifecycle \
+sq examples/lifecycle \
   -q "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22"
 ```
 
@@ -86,7 +82,7 @@ enclosing function, the call on that line and its arguments. After editing
 the file, run `.reload` to update the index while keeping named bindings.
 
 For offline migration guidance on a known API, use
-`build/sourcequery -q "DANGEROUS 'snprintf'"`. This works outside a checkout.
+`sq -q "DANGEROUS 'snprintf'"`. This works outside a checkout.
 
 ## Taint analysis and security review
 
@@ -103,7 +99,8 @@ program behavior and whether the path can execute.
 ## Development
 
 The [native implementation](native/) uses Tree-sitter for syntax and a
-temporary SQLite index for queries. Build the tests with `make tests` and
+temporary SQLite index for queries. Run `make` to produce `build/sourcequery`
+in the checkout. Build the tests with `make tests` and
 run them with `utils/run_unit.sh` and `utils/run_smoke.sh`. The example tours
 cover [native navigation](examples/greetings/navigation.sql),
 [local tracing](examples/greetings/tour.sql) and
