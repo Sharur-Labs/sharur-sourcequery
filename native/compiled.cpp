@@ -180,8 +180,8 @@ auto plain_target(TSNode node) -> TSNode {
   return type(node) == "identifier" && !ts_node_is_missing(node) ? node : TSNode{};
 }
 
-auto start(TSNode node) -> std::size_t { return ts_node_start_byte(node); }
-auto end(TSNode node) -> std::size_t { return ts_node_end_byte(node); }
+auto start(TSNode node) -> ByteOffset { return ts_node_start_byte(node); }
+auto end(TSNode node) -> ByteOffset { return ts_node_end_byte(node); }
 auto line(TSNode node) -> int { return static_cast<int>(ts_node_start_point(node).row) + 1; }
 auto column(TSNode node) -> int { return static_cast<int>(ts_node_start_point(node).column) + 1; }
 
@@ -618,7 +618,7 @@ private:
     return result;
   }
 
-  auto lexical_scope(TSNode node) const -> std::size_t {
+  auto lexical_scope(TSNode node) const -> ByteOffset {
     for (auto parent = ts_node_parent(node); !ts_node_is_null(parent);
          parent = ts_node_parent(parent)) {
       const auto kind = type(parent);
@@ -634,8 +634,8 @@ private:
     return 0;
   }
 
-  void assign(Function &function, TSNode target, TSNode value, std::size_t offset,
-              std::size_t scope = 0, bool compound = false, TSNode context = {}) const {
+  void assign(Function &function, TSNode target, TSNode value, ByteOffset offset,
+              ByteOffset scope = 0, bool compound = false, TSNode context = {}) const {
     if (ts_node_is_null(target) || ts_node_is_missing(target)) {
       return;
     }
@@ -699,7 +699,7 @@ private:
     auto simple = TSNode{};
     auto context = TSNode{};
     auto offset = end(node);
-    std::size_t scope = 0;
+    ByteOffset scope = 0;
     if (kind == "let_declaration") {
       simple = rust_binding(pattern);
       value = field(node, "value");
@@ -751,7 +751,7 @@ private:
     const auto kind = type(node);
     Nodes targets;
     Nodes values;
-    std::size_t scope = 0;
+    ByteOffset scope = 0;
     bool compound = false;
     if (kind == "var_spec") {
       targets = fields(node, "name");
@@ -864,7 +864,7 @@ private:
   }
 
   void gather_body(TSNode node, Function &function, const Names &scope) const {
-    std::vector<std::pair<std::size_t, Names>> sites;
+    std::vector<std::pair<ByteOffset, Names>> sites;
     walk(
         roots(node),
         [&](TSNode child) {
@@ -915,9 +915,9 @@ private:
   }
 
   void suppress_shadowed(TSNode node, Function &function,
-                         const std::vector<std::pair<std::size_t, Names>> &sites,
+                         const std::vector<std::pair<ByteOffset, Names>> &sites,
                          const Names &scope) const {
-    std::unordered_map<std::string_view, std::size_t> bound;
+    std::unordered_map<std::string_view, ByteOffset> bound;
     for (const auto &parameter : function.parameters) {
       bound[parameter.name] = end(node);
     }

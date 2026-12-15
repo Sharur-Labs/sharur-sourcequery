@@ -92,14 +92,15 @@ SourceFile parse_file(std::string path, std::string_view source, std::string lan
   thread_local const Parser parser(ts_parser_new(), ts_parser_delete);
   if (!parser || !ts_parser_set_language(parser.get(), grammar.load()))
     throw std::runtime_error("Cannot load Tree-sitter grammar for " + language);
-  const Tree tree(ts_parser_parse_string(parser.get(), nullptr, source.empty() ? "" : source.data(),
-                                         static_cast<std::uint32_t>(source.size())),
-                  ts_tree_delete);
+  Tree tree(ts_parser_parse_string(parser.get(), nullptr, source.empty() ? "" : source.data(),
+                                  static_cast<std::uint32_t>(source.size())),
+            ts_tree_delete);
   if (!tree)
     throw std::runtime_error("Tree-sitter could not parse " + path);
   const TSNode root = ts_tree_root_node(tree.get());
   SourceFile file{std::move(path), std::move(language), {}, ts_node_has_error(root), {}, {}};
   grammar.extract(file, root, source);
+  tree.reset();
   // The records are complete and may stay alive through the entire index build
   // and until the first lifecycle query. Release extraction's spare capacity
   // while touching just one file's records at a time.

@@ -11,16 +11,18 @@ namespace sq {
 // Source lines, UTF-8 byte columns and positions are one-based.
 // Offsets are zero-based byte indices, and end offsets are exclusive.
 using Names = std::vector<std::string>;
+// Tree-sitter reports byte positions as unsigned 32-bit offsets.
+using ByteOffset = std::uint32_t;
 
 struct CallSite {
-  std::size_t offset, end_offset;
+  ByteOffset offset, end_offset;
 };
 
 struct BranchArm {
-  std::size_t control_offset, offset, end_offset;
+  ByteOffset control_offset, offset, end_offset;
   int line, column;
+  std::uint32_t exhaustive_arms = 0;
   std::string_view label; // Static spelling chosen by the syntax extractor.
-  std::size_t exhaustive_arms = 0;
 };
 
 using BranchPath = std::vector<BranchArm>;
@@ -45,12 +47,12 @@ struct Parameter {
 struct Argument {
   std::string text;
   int position = 0, line = 0, column = 0;
-  std::size_t offset = 0;
+  ByteOffset offset = 0;
   Names identifiers;
   BindingKind kind = BindingKind::positional;
   // A Python keyword is part of the owned argument text. Store byte offsets so
   // moving the record cannot invalidate the name.
-  std::uint32_t keyword_offset = 0, keyword_length = 0;
+  ByteOffset keyword_offset = 0, keyword_length = 0;
 
   [[nodiscard]] std::string_view keyword() const {
     return std::string_view(text).substr(keyword_offset, keyword_length);
@@ -61,25 +63,25 @@ struct Call {
   int line = 0, column = 0;
   std::vector<Argument> arguments;
   bool supported = true; // false for dynamic calls or locally shadowed callees
-  std::size_t offset = 0, end_offset = 0;
+  ByteOffset offset = 0, end_offset = 0;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Assignment {
   std::string name;
   Names identifiers;
-  std::size_t offset = 0,
-              scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
+  ByteOffset offset = 0,
+             scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
   int line = 0, column = 0;
   std::optional<CallSite> result_call = std::nullopt;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
 };
 struct ReturnValue {
   int line, column;
-  std::size_t offset;
+  ByteOffset offset;
   Names identifiers;
   std::optional<CallSite> result_call;
   BranchPath branches;
-  std::size_t end_offset = 0;
+  ByteOffset end_offset = 0;
 };
 struct Function {
   std::string name;

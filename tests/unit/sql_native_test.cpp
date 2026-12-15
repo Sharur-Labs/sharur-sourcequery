@@ -211,7 +211,7 @@ TEST(NativeSql, TraceLimitZeroSkipsAnExpensiveUnmatchedWalk) {
             {"f" + std::to_string(level + 1),
              line,
              5,
-             {{"x", 1, line, 8, static_cast<std::size_t>(line * 10), {"x"}}}});
+             {{"x", 1, line, 8, static_cast<sq::ByteOffset>(line * 10), {"x"}}}});
       }
     }
     functions.push_back({"f" + std::to_string(level),

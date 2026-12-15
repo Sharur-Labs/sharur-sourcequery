@@ -490,7 +490,7 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   }
   auto owner = node;
   TSNode value{};
-  std::size_t scope_end = 0;
+  ByteOffset scope_end = 0;
   if (type(node) == "variable_declarator") {
     value = field(node, "value");
     const auto declaration = ts_node_parent(node);
@@ -539,7 +539,7 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
 void implicit_bindings(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax) {
   TSNode target{};
   TSNode start{};
-  std::size_t scope_end = 0;
+  ByteOffset scope_end = 0;
   if (type(node) == "for_in_statement" || (syntax.python() && type(node) == "for_statement")) {
     target = field(node, "left");
     start = field(node, "right");
