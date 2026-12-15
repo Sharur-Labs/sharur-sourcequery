@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <fstream>
+#include <future>
 #include <stdexcept>
+#include <thread>
 
 namespace sq {
 namespace fs = std::filesystem;
@@ -76,6 +79,36 @@ std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors
   return paths;
 }
 
+// Only the owner of a path writes its output slot. Defer diagnostics until
+// after the workers join so both the index IDs and the warnings stay ordered.
+const char *read_source(const fs::path &root, std::string &relative, SourceFile &file) {
+  if (!detail::valid_utf8(relative)) {
+    return "path is not UTF-8";
+  }
+  std::ifstream stream(root / relative, std::ios::binary);
+  if (!stream) {
+    return "cannot open file";
+  }
+  std::string source;
+  std::array<char, std::size_t{16} * 1024> buffer{};
+  while (stream && source.size() <= max_source_bytes) {
+    const auto capacity = std::min(buffer.size(), max_source_bytes + 1 - source.size());
+    stream.read(buffer.data(), static_cast<std::streamsize>(capacity));
+    source.append(buffer.data(), static_cast<std::size_t>(stream.gcount()));
+  }
+  if (source.size() > max_source_bytes) {
+    return "file exceeds 4 MiB";
+  }
+  if (stream.bad() || !stream.eof()) {
+    return "cannot read file";
+  }
+  if (!detail::valid_utf8(source)) {
+    return "source is not UTF-8";
+  }
+  auto language = language_for(relative);
+  file = parse_file(std::move(relative), source, std::move(language));
+  return nullptr;
+}
 } // namespace
 
 std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
@@ -84,39 +117,47 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
   }
 
-  std::vector<SourceFile> files;
-  std::array<char, std::size_t{16} * 1024> buffer{};
   auto paths = list_sources(root, errors);
-  files.reserve(paths.size());
-  for (auto &relative : paths) {
-    const auto source_path = root / relative;
-    if (!detail::valid_utf8(relative)) {
-      warn(errors, root, source_path, "path is not UTF-8");
-      continue;
+  std::vector<SourceFile> files(paths.size());
+  std::vector<const char *> warnings(paths.size());
+  std::atomic<std::size_t> next{0};
+  const auto parse = [&] {
+    for (;;) {
+      const auto index = next.fetch_add(1, std::memory_order_relaxed);
+      if (index >= paths.size()) {
+        return;
+      }
+      warnings[index] = read_source(root, paths[index], files[index]);
     }
-    std::ifstream stream(source_path, std::ios::binary);
-    if (!stream) {
-      warn(errors, root, source_path, "cannot open file");
-      continue;
-    }
-    std::string source;
-    while (stream && source.size() <= max_source_bytes) {
-      const auto capacity = std::min(buffer.size(), max_source_bytes + 1 - source.size());
-      stream.read(buffer.data(), static_cast<std::streamsize>(capacity));
-      source.append(buffer.data(), static_cast<std::size_t>(stream.gcount()));
-    }
+  };
 
-    if (source.size() > max_source_bytes) {
-      warn(errors, root, source_path, "file exceeds 4 MiB");
-    } else if (stream.bad() || !stream.eof()) {
-      warn(errors, root, source_path, "cannot read file");
-    } else if (!detail::valid_utf8(source)) {
-      warn(errors, root, source_path, "source is not UTF-8");
-    } else {
-      auto language = language_for(relative);
-      files.push_back(parse_file(std::move(relative), source, std::move(language)));
+  // Each parser owns its current tree. Keep the number of simultaneous
+  // large trees bounded and avoid starting threads for small checkouts.
+  const auto workers = std::min<std::size_t>({4, std::thread::hardware_concurrency(),
+                                               paths.size() / 32});
+  std::vector<std::future<void>> tasks;
+  for (std::size_t i = 1; i < workers; ++i) {
+    try {
+      tasks.push_back(std::async(std::launch::async, parse));
+    } catch (const std::system_error &error) {
+      if (error.code() != std::errc::resource_unavailable_try_again) {
+        throw;
+      }
+      break; // The calling thread can always drain the remaining paths.
     }
   }
+  parse();
+  for (auto &task : tasks) {
+    task.get();
+  }
+  for (std::size_t i = 0; i < warnings.size(); ++i) {
+    if (warnings[i] != nullptr) {
+      warn(errors, root, root / paths[i], warnings[i]);
+    }
+  }
+  files.erase(std::remove_if(files.begin(), files.end(),
+                             [](const auto &file) { return file.path.empty(); }),
+              files.end());
   return files;
 }
 } // namespace sq
