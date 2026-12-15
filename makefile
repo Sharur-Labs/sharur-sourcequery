@@ -100,3 +100,5 @@ benchmark: $(BENCHMARK) $(BIN)
 	bash benchmarks/repl_refresh.sh $(BIN) reload
 
 -include $(BENCHMARK_OBJ:.o=.d)
+
+include utils/python.mk
