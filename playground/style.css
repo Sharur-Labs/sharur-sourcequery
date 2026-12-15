@@ -1,0 +1,136 @@
+* {box-sizing:border-box}
+:root,:host {--ochre:#9a5f0e; --muted:#4a5260; --ink:#111419; --line:#373e46; --mono:"IBM Plex Mono","SFMono-Regular",Consolas,"Liberation Mono",monospace; font:15px/1.5 "IBM Plex Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; color:var(--ink)}
+body {margin:0; min-height:100vh; background:#f4f5f7}
+.wrap {width:min(92%,1280px);margin:auto}
+header {background:white;border-bottom:1px solid #e5e6ee}
+header .wrap, .brand, button, .choice, .toolbar, .hero, .bar, .bar h2, .runbar, footer, .hint, .path, nav {display:flex;align-items:center}
+header .wrap,.hero,.toolbar,.path,footer {justify-content:space-between}
+header .wrap {height:72px}
+.brand {font-size:21px;font-weight:700;letter-spacing:-.85px;gap:10px}
+.brand svg {width:34px;height:34px}
+small {font-size:12px;letter-spacing:0;font-weight:600;background:#f6e7d1;color:#874f08;border-radius:6px;padding:1px 7px}
+button,.choice {font:inherit;font-size:14px;font-weight:500;color:inherit;gap:8px;cursor:pointer;padding:7px 10px;background:transparent;border:0;border-radius:2px}
+button svg,.choice svg,.bar svg,.hint svg {width:17px;height:17px;stroke:currentColor;fill:none;stroke-linejoin:round;stroke-linecap:round;stroke-width:1.8;flex:none}
+button:hover,.choice:hover {background:#f6e7d1;color:#794805}
+button:disabled {cursor:default;opacity:.58}
+button:focus-visible,.choice:focus-within,pre:focus-visible {outline:2px solid #efac52;outline-offset:1px}
+.symbols {width:0;height:0;position:absolute}
+.hero {padding:32px 0 27px;position:relative}
+h1 {font-family:"Bricolage Grotesque Variable",sans-serif;font-size:clamp(34px,3.3vw,48px);letter-spacing:-1.9px;line-height:1.15;margin:0 0 7px}
+p {color:var(--muted);margin:0}
+.hero p {font-size:16px}
+.graph {width:32%;max-width:370px;position:absolute;right:0}
+.bench {background:#171b21;color:#f4f5f7;overflow:hidden}
+.tools {display:flex;align-items:center;gap:10px;color:#d6dae0}
+.toolbar {height:66px;padding:0 16px 0 20px;background:#22282f;border-bottom:1px solid #424953}
+.choice {position:relative;min-width:0}
+.project {padding:8px 11px;background:#2a3038;border:1px solid #515965;gap:10px}
+.project svg:first-child {color:#f0b968}
+.choice svg:last-of-type {width:14px}
+#project-name {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+select {position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer;font:inherit}
+select option {background:white;color:var(--ink)}
+.bench button:hover,.bench .choice:hover {color:white;background:#363d46}
+#reset {color:#d6dae0;flex:none;gap:0}
+#reset svg {margin-right:7px;width:15px}
+#reset span {white-space:pre}
+.panes {display:grid;grid-template-columns:47% 53%;height:clamp(464px,56vh,700px)}
+.source-pane,.right-pane {min-width:0;min-height:0;display:flex;flex-direction:column}
+.source-pane {border-right:1px solid #414850}
+.right-pane {background:#111419}
+nav,.bar {min-height:48px;background:#1e232a;border-bottom:1px solid var(--line)}
+nav {overflow-x:auto;scrollbar-width:thin;scrollbar-color:#515965 transparent;flex:none}
+#tabs button {font:13px var(--mono);white-space:nowrap;border-radius:0;color:#b6bdc7;align-self:stretch;padding:0 15px;position:relative}
+#tabs button[aria-pressed=true] {color:#fff;background:#2a3038;box-shadow:inset 0 -2px #c9811f}
+#tabs button[data-edited=true]::after {content:"";width:5px;height:5px;border-radius:50%;background:#f3b665}
+.ext {color:#202338;background:#ffdc75;border-radius:3px;font:bold 10px/16px Arial;text-align:center;padding:0 2px;min-width:16px;text-transform:uppercase}
+.ext:not(.js) {background:#a9d3ff}
+.ext.sq,.ext.cs {background:#c3acff}
+.ext.rb,.ext.java {background:#ffaea5}
+.editor {position:relative;min-height:0;overflow:hidden;flex:1}
+.editor:focus-within {box-shadow:inset 0 0 0 1px #e7b57e88}
+.editor pre,.editor textarea {font:14px/1.75 var(--mono);font-variant-ligatures:none;tab-size:2;white-space:pre;margin:0;position:absolute;inset:0;overflow:hidden;resize:none;border:none;outline:none;border-radius:0;letter-spacing:0;padding:20px 19px 20px 51px;background:transparent}
+.editor pre {pointer-events:none}
+.editor textarea {width:100%;height:100%;display:block;overflow:auto;color:transparent;caret-color:white;-webkit-text-fill-color:transparent}
+textarea::selection {background:#b99a7759}
+.editor .numbers {width:39px;padding:20px 3px 20px 0;color:#858e9c;text-align:right;user-select:none}
+.paint .kw {color:#edb669}
+.paint .str {color:#c7d8e5}
+.paint .fn {color:#9dccdf}
+.paint .comment {color:#929ab8}
+.paint .num {color:#ffc889}
+.path {font:12px var(--mono);padding:11px 16px;color:#a3aab5;border-top:1px solid var(--line);gap:8px}
+#file-path {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#position {flex:none}
+.bar {padding:0 14px 0 20px;justify-content:space-between}
+.bar h2 {gap:8px;font-size:14px;margin:0;font-weight:600}
+.bar h2 svg {color:#f0b968}
+.presets {color:#f0c58c;font-size:13px}
+#query-editor {flex:0 0 108px;background:#171b21}
+.runbar {justify-content:flex-end;gap:14px;padding:2px 19px 16px;background:#171b21}
+#shortcut {color:#a3aab5;font-size:12px}
+#run {color:#111419;background:#cf8b2e;padding:9px 17px;font-weight:600}
+#run:hover {color:#111419;background:#edaa50}
+#run svg {width:15px}
+.outputbar {border-top:1px solid var(--line);gap:14px}
+#timing {font-size:12px;color:#82dcba;margin-right:auto}
+#timing.warn {color:#ffc48c}
+#copy-output {color:#bdc2da;padding:6px}
+#output {flex:1;min-height:0;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;color:#e1e5e9;padding:18px 21px;font:13px/1.8 var(--mono)}
+#output .location {display:inline;padding:0;border-radius:0;font:inherit;color:#f1c88e;text-decoration:underline;text-underline-offset:3px;text-decoration-color:#bd976c}
+#output .location:hover {color:white;text-decoration-color:currentColor}
+#output .ok {color:#74dfb8}
+#output .branch {color:#efb563}
+#output .error {color:#ffac9f}
+.hint {margin:22px 0;color:#4a5260;gap:7px;font-size:14px}
+.hint svg {width:19px;height:19px;color:var(--ochre)}
+footer {border-top:1px solid #dedfe9;padding:14px 0 22px;color:var(--muted);font-size:13px;gap:10px}
+footer button {font-size:13px;margin-right:-8px}
+i {background:#299575;display:inline-block;width:7px;height:7px;margin-right:8px;border-radius:50%}
+dialog {width:min(90%,600px);border:0;border-radius:16px;color:inherit;padding:28px;max-height:85vh}
+dialog::backdrop {background:#18193188}
+dialog form {float:right}
+dialog h2 {margin-top:0}
+dialog h3 {font-size:15px}
+dialog p {margin:14px 0}
+#guide-examples button {color:#5439bb;background:#f3f0ff;margin:5px 0;font:13px/1.5 var(--mono);text-align:left;white-space:pre-wrap}
+#notices {white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 var(--mono)}
+@media(max-width:950px){
+  .graph {width:26%}
+  .panes {grid-template-columns:45% 55%}
+  .editor pre,.editor textarea {font-size:13px}
+}
+@media(max-width:760px){
+  .wrap {width:94%}
+  header .wrap {height:58px}
+  .brand {font-size:18px;gap:6px}
+  .brand svg {width:29px;height:29px}
+  .hero {padding:22px 2px}
+  .hero p {font-size:14px}
+  .graph,#shortcut,#reset span {display:none}
+  .tools {gap:0}
+  #guide,#reset {font-size:0!important;padding:7px;gap:0}
+  #reset svg {margin:0!important}
+  .tools {display:flex;align-items:center;gap:10px;color:#d6dae0}
+.toolbar {height:56px;padding:0 6px 0 9px;gap:3px}
+  .project {font-size:13px;gap:6px;padding:7px}
+  #reset {font-size:13px;padding:7px}
+  .panes {display:block;height:auto}
+  .source-pane {border-right:0;border-bottom:1px solid #414660;height:295px}
+  .right-pane {height:465px}
+  .editor pre,.editor textarea {padding:12px 10px 12px 35px}
+  .editor .numbers {width:26px;padding:12px 0}
+  .bar,nav {min-height:42px}
+  #query-editor {flex-basis:100px}
+  #output {font-size:12px;padding:14px}
+  .hint {align-items:flex-start}
+  footer,footer button {font-size:12px}
+}
+@media(forced-colors:active){
+  .editor .paint {visibility:hidden}
+  .editor textarea {color:CanvasText;-webkit-text-fill-color:CanvasText}
+}
+
+:host {display:block;min-width:0}
+:host .panes {height:clamp(450px,53vh,620px)}
+@media(max-width:760px){:host .panes {height:auto}}
