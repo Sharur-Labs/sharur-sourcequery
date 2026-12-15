@@ -149,7 +149,7 @@ RuleFacts row_facts(Builtin builtin, const Row &row, const Fields &fields,
                        : std::nullopt;
   const bool calls = builtin == Builtin::calls_to || builtin == Builtin::calls_from;
   const auto name = fields.text(row, calls ? "caller" : "function_name");
-  const auto kind = fields.text(row, "kind");
+  const auto kind = lifecycle ? fields.text(row, "kind") : std::string_view{};
   std::string_view input;
   if (trace || builtin == Builtin::locate) {
     input = fields.text(row, "parameter");
@@ -221,7 +221,7 @@ class RuleLabels {
 public:
   RuleLabels(const Result &result, const Fields &fields, const std::vector<Rule> &rules)
       : result_(result), fields_(fields), rules_(rules) {
-    if (result_.builtin != Builtin::lifecycle) {
+    if (result_.builtin != Builtin::lifecycle || result_.rows.empty()) {
       return;
     }
     std::vector<LifecycleRuleRow> rows;
@@ -247,7 +247,8 @@ public:
     const auto &row = result_.rows[row_index];
     const auto fanout = nodes == nullptr ? std::nullopt : std::optional(trace_fanout(*nodes, node));
     const auto facts = row_facts(result_.builtin, row, fields_, fanout);
-    const auto &connected = lifecycle_matches_.empty() ? no_matches_ : lifecycle_matches_[row_index];
+    const auto &connected =
+        lifecycle_matches_.empty() ? no_matches_ : lifecycle_matches_[row_index];
     auto match = connected.begin();
     for (std::size_t index = 0; index < rules_.size(); ++index) {
       const auto &rule = rules_[index];
@@ -275,7 +276,8 @@ private:
     const bool locate_line = result_.builtin == Builtin::locate && fields_.contains("start_line");
     const bool call_location = trace || (locate_line && !facts.callee.empty());
     const auto *line_field = call_location ? "call_line" : locate_line ? "start_line" : "line";
-    const auto *column_field = call_location ? "call_column" : locate_line ? "start_column" : "column";
+    const auto *column_field =
+        call_location ? "call_column" : locate_line ? "start_column" : "column";
     const auto line = fields_.number(row, line_field);
     const auto column = trace ? metadata(result_, row_index).call_column
                               : fields_.number(row, column_field);
@@ -292,7 +294,8 @@ private:
 class TreePrinter {
 public:
   TreePrinter(std::ostream &output, const Result &result, const std::vector<Rule> &rules)
-      : output_(&output), result_(&result), show_labels_(!rules.empty() && result.builtin == Builtin::trace),
+      : output_(&output), result_(&result),
+        show_labels_(!rules.empty() && result.builtin == Builtin::trace),
         fields_(result.columns), labels_(result, fields_, rules) {}
 
   void print(const std::vector<Node> &nodes) {

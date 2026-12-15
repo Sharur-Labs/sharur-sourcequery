@@ -77,12 +77,12 @@ declared in the source code. Supply any interface, field or origin
 description in the `EMIT` message.
 
 `INPUT = '*'` matches any non-empty formal parameter name on the row.
-Other fields treat `'*'` as literal text.
+Other text comparisons treat `'*'` as literal text.
 
 ```sql
 RULE 'agenda-card-inputs'
   WHEN INPUT = '*' AND FUNCTION = 'buildCard' AND PATH = 'agenda.js'
-  EMIT 'See the agenda card interface for this parameter';
+  EMIT 'This parameter is part of the agenda card interface';
 ```
 
 The short forms `CALL TO` and `CALL FROM` trigger the same rules as
@@ -115,7 +115,8 @@ the [lifecycle tour](../examples/lifecycle/README.md).
 
 Each matched sequence adds one label to its final row per rule. Rows on
 different branches cannot form a sequence, even if they appear next to
-each other in the output.
+each other in the output. A LIFECYCLE row with `via = 'cycle'` can end
+a sequence. Matching stops at that row.
 
 ## Use labels in CI
 
