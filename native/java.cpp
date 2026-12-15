@@ -114,21 +114,21 @@ using FieldNames = std::unordered_set<std::string_view>;
 
 class Extractor {
 public:
-  Extractor(SourceFile &file, std::string_view source) : file_(file), source_(source) {}
+  Extractor(SourceFile &file, std::string_view source) : file_(&file), source_(source) {}
 
   void extract(TSNode root) {
     named_children(root, [&](TSNode node) {
       if (kind(node) == "package_declaration") {
-        file_.package = dotted_name(node);
+        file_->package = dotted_name(node);
       } else if (kind(node) == "import_declaration" && !token(node, "asterisk")) {
         auto name = dotted_name(node);
         const auto dot = name.rfind('.');
         if (dot != std::string::npos) {
           auto local = name.substr(dot + 1);
           if (token(node, "static")) {
-            file_.imports.push_back({local, name.substr(0, dot), local});
+            file_->imports.push_back({local, name.substr(0, dot), local});
           } else {
-            file_.imports.push_back({std::move(local), std::move(name), {}});
+            file_->imports.push_back({std::move(local), std::move(name), {}});
           }
         }
       }
@@ -142,7 +142,7 @@ public:
   }
 
 private:
-  SourceFile &file_;
+  SourceFile *file_;
   std::string_view source_;
   std::unordered_map<ByteOffset, FieldNames> fields_;
 
@@ -254,9 +254,10 @@ private:
 
   [[nodiscard]] Call call(TSNode node, const Nodes &ancestors, bool owned) const {
     const auto method = kind(node) == "method_invocation";
-    const auto name = child(node, method                                       ? "name"
-                                  : kind(node) == "object_creation_expression" ? "type"
-                                                                               : "constructor");
+    auto name = child(node, "name");
+    if (!method) {
+      name = child(node, kind(node) == "object_creation_expression" ? "type" : "constructor");
+    }
     Call result{std::string(source_.substr(start(node), end(name) - start(node))),
                 line(node),
                 column(node),
@@ -292,6 +293,16 @@ private:
                                     scope_end, line(name), column(name),
                                     compound ? std::nullopt : result_call(value),
                                     lifecycle_syntax::branches(node, ancestors)});
+  }
+
+  void gather_returns(TSNode statement, Function &function, const Nodes &ancestors) const {
+    lifecycle_syntax::returned_expressions(first_named(statement), [&](TSNode value) {
+      const auto expression = ts_node_is_null(value) ? statement : value;
+      function.returns.push_back(
+          {line(statement), column(statement), start(expression), references(value),
+           result_call(value), lifecycle_syntax::branches_below(statement, expression, ancestors),
+           end(expression)});
+    });
   }
 
   void gather(TSNode body, Function &function, const Nodes &owners, bool owned) {
@@ -334,12 +345,7 @@ private:
             ancestors.size() < 2 ? TSNode{} : child(ancestors[ancestors.size() - 2], "body");
         declare(node, child(node, "name"), child(node, "value"), ancestors, end(node), end(block));
       } else if (type == "return_statement") {
-        lifecycle_syntax::returned_expressions(first_named(node), [&](TSNode value) {
-          const auto expression = ts_node_is_null(value) ? node : value;
-          function.returns.push_back(
-              {line(node), column(node), start(expression), references(value), result_call(value),
-               lifecycle_syntax::branches_below(node, expression, ancestors), end(expression)});
-        });
+        gather_returns(node, function, ancestors);
       }
       return true;
     });
@@ -398,7 +404,7 @@ private:
     if (!ts_node_is_null(body)) {
       gather(body, function, owners, owned);
     }
-    file_.functions.push_back(std::move(function));
+    file_->functions.push_back(std::move(function));
   }
 };
 } // namespace
