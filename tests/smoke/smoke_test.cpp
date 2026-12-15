@@ -3,13 +3,23 @@
 // so a crash fails only that test.
 #include <gtest/gtest.h>
 
+#include <poll.h>
+#include <pty.h>
+#include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <regex>
 #include <string>
+#include <string_view>
 
 #ifndef SOURCEQUERY_BIN
 #error "SOURCEQUERY_BIN must be the path of the sourcequery binary (the makefile sets it)"
@@ -57,6 +67,105 @@ bool starts_with(const std::string &s, const std::string &prefix) {
   return s.compare(0, prefix.size(), prefix) == 0;
 }
 
+class PtyShell {
+public:
+  explicit PtyShell(const fs::path &source, unsigned short columns) {
+    const winsize size{24, columns, 0, 0};
+    child_ = forkpty(&master_, nullptr, nullptr, &size);
+    if (child_ == 0) {
+      setenv("TERM", "xterm-256color", 1);
+      setenv("LC_ALL", "C.UTF-8", 1);
+      execl(SOURCEQUERY_BIN, SOURCEQUERY_BIN, source.c_str(), static_cast<char *>(nullptr));
+      _exit(127);
+    }
+  }
+
+  ~PtyShell() {
+    if (child_ > 0) {
+      kill(child_, SIGKILL);
+      waitpid(child_, nullptr, 0);
+    }
+    if (master_ >= 0) {
+      close(master_);
+    }
+  }
+
+  bool started() const { return child_ > 0; }
+  const std::string &transcript() const { return transcript_; }
+
+  bool resize(unsigned short columns) const {
+    const winsize size{24, columns, 0, 0};
+    return ioctl(master_, TIOCSWINSZ, &size) == 0;
+  }
+
+  bool send(std::string_view keys) const {
+    while (!keys.empty()) {
+      const auto n = write(master_, keys.data(), keys.size());
+      if (n <= 0) {
+        return false;
+      }
+      keys.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return true;
+  }
+
+  bool expect(std::string_view text) {
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (true) {
+      const auto found = transcript_.find(text, consumed_);
+      if (found != std::string::npos) {
+        consumed_ = found + text.size();
+        return true;
+      }
+      if (read(deadline) != Read::data) {
+        return false;
+      }
+    }
+  }
+
+  int finish() {
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    Read result;
+    do {
+      result = read(deadline);
+    } while (result == Read::data);
+    if (result != Read::closed) {
+      return -1;
+    }
+    int status = 0;
+    if (waitpid(child_, &status, 0) != child_) {
+      return -1;
+    }
+    child_ = -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  }
+
+private:
+  using Clock = std::chrono::steady_clock;
+  enum class Read { data, closed, timeout };
+
+  Read read(Clock::time_point deadline) {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+    pollfd event{master_, POLLIN, 0};
+    if (ms.count() <= 0 || poll(&event, 1, static_cast<int>(ms.count())) <= 0) {
+      return Read::timeout;
+    }
+    char buffer[4096];
+    const auto n = ::read(master_, buffer, sizeof buffer);
+    if (n <= 0) {
+      // Linux PTY masters report EIO when the slave has closed.
+      return n == 0 || errno == EIO ? Read::closed : Read::timeout;
+    }
+    transcript_.append(buffer, static_cast<std::size_t>(n));
+    return Read::data;
+  }
+
+  pid_t child_ = -1;
+  int master_ = -1;
+  std::string transcript_;
+  std::size_t consumed_ = 0;
+};
+
 class SmokeTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -82,6 +191,48 @@ TEST_F(SmokeTest, NoArgumentsReadsQueriesFromStdin) {
   const RunResult r = run({}, "SELECT 'query-ready' AS state;\n.quit\n");
   EXPECT_EQ(r.exit_status, 0) << r.output;
   EXPECT_NE(r.output.find("query-ready"), std::string::npos) << r.output;
+  EXPECT_EQ(r.output.find("sourcequery> "), std::string::npos) << r.output;
+  EXPECT_EQ(r.output.find("Sourcequery. Enter .help"), std::string::npos) << r.output;
+}
+
+TEST_F(SmokeTest, TerminalWrapsEditsAndRecallsHistory) {
+  PtyShell shell(src_, 24);
+  ASSERT_TRUE(shell.started());
+  ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
+
+  ASSERT_TRUE(shell.send("SELECT 'wrong and deliberately long terminal editing text' AS marker;"));
+  ASSERT_TRUE(shell.send("\x01" "\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C"
+                         "\x04\x04\x04\x04\x04" "right\n"));
+  ASSERT_TRUE(shell.expect("\r\nright and deliberately long terminal editing text\r\n"
+                           "sourcequery> ")) << shell.transcript();
+  // Returning to the start of a wrapped line requires moving up across terminal rows.
+  EXPECT_TRUE(std::regex_search(shell.transcript(), std::regex("\x1b\\[[0-9]*A")))
+      << shell.transcript();
+
+  ASSERT_TRUE(shell.send("\x1b[A\n"));
+  ASSERT_TRUE(shell.expect("\r\nright and deliberately long terminal editing text\r\n"
+                           "sourcequery> ")) << shell.transcript();
+  ASSERT_TRUE(shell.send("SELECT 'scratch' AS edited;\x1b[A\x1b[B\n"));
+  ASSERT_TRUE(shell.expect("\r\nscratch\r\nsourcequery> ")) << shell.transcript();
+
+  ASSERT_TRUE(shell.send("\x04"));
+  EXPECT_EQ(shell.finish(), 0) << shell.transcript();
+}
+
+TEST_F(SmokeTest, TerminalEditsUtf8OnAResizedContinuationLine) {
+  PtyShell shell(src_, 60);
+  ASSERT_TRUE(shell.started());
+  ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
+  ASSERT_TRUE(shell.resize(17));
+  ASSERT_TRUE(shell.send("SELECT\n"));
+  ASSERT_TRUE(shell.expect("   ...> ")) << shell.transcript();
+
+  ASSERT_TRUE(shell.send(" '界éx and a deliberately long continuation' AS utf8;"
+                         "\x01\x06\x06\x06\x06\x04" "z\n"));
+  ASSERT_TRUE(shell.expect("\r\n界éz and a deliberately long continuation\r\n"
+                           "sourcequery> ")) << shell.transcript();
+  ASSERT_TRUE(shell.send(".quit\n"));
+  EXPECT_EQ(shell.finish(), 0) << shell.transcript();
 }
 
 TEST_F(SmokeTest, QueryPackReportsErrorsAndRunsLaterQueries) {

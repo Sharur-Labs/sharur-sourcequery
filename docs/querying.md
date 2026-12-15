@@ -1,8 +1,8 @@
 # Querying a local repository
 
 Build Sourcequery from the checkout with `make` using a C compiler, a
-C++17 compiler and the SQLite development package. Open a local directory
-with `build/sourcequery PATH`. The default directory is `.`. Use
+C++17 compiler and the SQLite and libedit development packages. Open a local
+directory with `build/sourcequery PATH`. The default directory is `.`. Use
 `build/sourcequery --help` to see the query options.
 
 The shell and source queries build a temporary index from source files. The index uses
@@ -16,6 +16,12 @@ reports and skips unreadable files, files larger than 4 MiB and source or
 paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
+
+Long input wraps across rows in an interactive terminal. Use Left and Right
+to edit text, Ctrl+A and Ctrl+E to move to the start and end of the line, and Up
+and Down to recall previous input. History includes continuation lines and is
+available for the current session. Ctrl+D on an empty line closes the shell.
+Terminals with `TERM=dumb` use plain line input.
 
 ## Run a query pack
 

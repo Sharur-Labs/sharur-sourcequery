@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "line_editor.hpp"
 #include "pack.hpp"
 #include "sql.hpp"
 #include "tree.hpp"
@@ -18,12 +19,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace sq {
 namespace {
@@ -771,7 +766,7 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
 
 int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
           Bindings &bindings, TraceFormat format, std::istream &input, std::ostream &output,
-          std::ostream &errors, bool interactive) {
+          std::ostream &errors, bool interactive, LineEditor *editor) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -791,16 +786,29 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
   }
   std::string pending;
   std::string line;
+  const LineCompleter complete;
   for (;;) {
     if (empty_sql(pending)) {
       pending.clear();
     }
-    if (interactive) {
-      output << (pending.empty() ? "sourcequery> " : "   ...> ") << std::flush;
-    }
-    if (!std::getline(input, line)) {
+    const char *prompt = pending.empty() ? "sourcequery> " : "   ...> ";
+    const auto read_line = [&] {
+      if (editor) {
+        output.flush();
+        return editor->read(prompt, line, complete);
+      }
+      if (interactive) {
+        output << prompt << std::flush;
+      }
+      if (std::getline(input, line)) {
+        return LineEditor::Status::line;
+      }
+      return input.bad() ? LineEditor::Status::error : LineEditor::Status::eof;
+    };
+    const auto status = read_line();
+    if (status != LineEditor::Status::line) {
       execute(pending);
-      if (input.bad()) {
+      if (status == LineEditor::Status::error) {
         fail("could not read shell input");
       }
       if (interactive) {
@@ -814,6 +822,9 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
       continue;
     }
     const auto trimmed = trim(line);
+    if (editor && !trimmed.empty()) {
+      editor->remember(line);
+    }
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
       if (trimmed == ".reload") {
         try {
@@ -895,7 +906,7 @@ void diagnostic(std::ostream &errors, std::string_view level, std::string_view m
 } // namespace detail
 
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
-        bool interactive) {
+        bool interactive, LineEditor *editor) {
   Options options;
   try {
     options = parse_options(argc, argv);
@@ -936,19 +947,11 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
       return 0;
     }
     return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
-                 interactive);
+                 interactive, editor);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;
   }
 }
 
-int run(int argc, char **argv) {
-#ifdef _WIN32
-  const bool interactive = _isatty(_fileno(stdin)) != 0;
-#else
-  const bool interactive = isatty(STDIN_FILENO) != 0;
-#endif
-  return run(argc, argv, std::cin, std::cout, std::cerr, interactive);
-}
 } // namespace sq

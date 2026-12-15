@@ -7,9 +7,11 @@
 #include <string_view>
 
 namespace sq {
+class LineEditor;
+
 int run(int argc, char **argv);
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
-        bool interactive = false);
+        bool interactive = false, LineEditor *editor = nullptr);
 
 std::vector<SourceFile> discover(const std::filesystem::path &path, std::ostream &errors);
 
