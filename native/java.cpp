@@ -1,7 +1,6 @@
 #include "java.hpp"
 #include "extract.hpp"
 
-#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -25,13 +24,13 @@ bool type_declaration(TSNode node) {
 }
 
 bool definition(TSNode node) {
-  return among(node, {"method_declaration", "constructor_declaration",
-                      "compact_constructor_declaration"});
+  return among(
+      node, {"method_declaration", "constructor_declaration", "compact_constructor_declaration"});
 }
 
 bool call_expression(TSNode node) {
-  return among(node, {"method_invocation", "object_creation_expression",
-                      "explicit_constructor_invocation"});
+  return among(
+      node, {"method_invocation", "object_creation_expression", "explicit_constructor_invocation"});
 }
 
 bool comment(TSNode node) { return among(node, {"line_comment", "block_comment"}); }
@@ -207,9 +206,8 @@ private:
           collect(member);
         }
       });
-      named_children(child(owner, "parameters"), [&](TSNode parameter) {
-        names.insert(text(parameter_name(parameter)));
-      });
+      named_children(child(owner, "parameters"),
+                     [&](TSNode parameter) { names.insert(text(parameter_name(parameter))); });
     }
     return entry->second;
   }
@@ -241,8 +239,8 @@ private:
         const auto binding = kind(parameter) == "spread_parameter"
                                  ? BindingKind::variadic_positional
                                  : BindingKind::positional;
-        function.parameters.push_back({std::string(text(name)), position, line(name), column(name),
-                                       binding});
+        function.parameters.push_back(
+            {std::string(text(name)), position, line(name), column(name), binding});
       }
     });
   }
@@ -256,10 +254,13 @@ private:
 
   [[nodiscard]] Call call(TSNode node, const Nodes &ancestors, bool owned) const {
     const auto method = kind(node) == "method_invocation";
-    const auto name = child(node, method ? "name" :
-                                   kind(node) == "object_creation_expression" ? "type" : "constructor");
-    Call result{std::string(source_.substr(start(node), end(name) - start(node))), line(node),
-                column(node), {}};
+    const auto name = child(node, method                                       ? "name"
+                                  : kind(node) == "object_creation_expression" ? "type"
+                                                                               : "constructor");
+    Call result{std::string(source_.substr(start(node), end(name) - start(node))),
+                line(node),
+                column(node),
+                {}};
     result.offset = start(node);
     result.end_offset = end(node);
     result.branches = lifecycle_syntax::branches(node, ancestors);
@@ -269,9 +270,8 @@ private:
     named_children(child(node, "arguments"), [&](TSNode argument) {
       if (!ts_node_is_missing(argument)) {
         result.arguments.push_back({std::string(text(argument)),
-                                    static_cast<int>(result.arguments.size()) + 1,
-                                    line(argument), column(argument), start(argument),
-                                    references(argument)});
+                                    static_cast<int>(result.arguments.size()) + 1, line(argument),
+                                    column(argument), start(argument), references(argument)});
       }
     });
     return result;
@@ -284,11 +284,12 @@ private:
     }
     auto identifiers = references(value);
     const auto spelling = text(name);
-    if (compound && std::find(identifiers.begin(), identifiers.end(), spelling) == identifiers.end()) {
+    if (compound &&
+        std::find(identifiers.begin(), identifiers.end(), spelling) == identifiers.end()) {
       identifiers.insert(identifiers.begin(), std::string(spelling));
     }
-    function.assignments.push_back({std::string(spelling), std::move(identifiers), offset, scope_end,
-                                    line(name), column(name),
+    function.assignments.push_back({std::string(spelling), std::move(identifiers), offset,
+                                    scope_end, line(name), column(name),
                                     compound ? std::nullopt : result_call(value),
                                     lifecycle_syntax::branches(node, ancestors)});
   }
@@ -329,16 +330,15 @@ private:
         const auto handler = child(syntax::parent(ancestors), "body");
         declare(node, child(node, "name"), {}, ancestors, start(handler), end(handler));
       } else if (type == "resource") {
-        const auto block = ancestors.size() < 2 ? TSNode{} :
-                           child(ancestors[ancestors.size() - 2], "body");
+        const auto block =
+            ancestors.size() < 2 ? TSNode{} : child(ancestors[ancestors.size() - 2], "body");
         declare(node, child(node, "name"), child(node, "value"), ancestors, end(node), end(block));
       } else if (type == "return_statement") {
         lifecycle_syntax::returned_expressions(first_named(node), [&](TSNode value) {
           const auto expression = ts_node_is_null(value) ? node : value;
-          function.returns.push_back({line(node), column(node), start(expression), references(value),
-                                      result_call(value),
-                                      lifecycle_syntax::branches_below(node, expression, ancestors),
-                                      end(expression)});
+          function.returns.push_back(
+              {line(node), column(node), start(expression), references(value), result_call(value),
+               lifecycle_syntax::branches_below(node, expression, ancestors), end(expression)});
         });
       }
       return true;
@@ -350,10 +350,11 @@ private:
         continue;
       }
       const auto shadow = shadows.find(receiver);
-      const bool local = shadow != shadows.end() &&
-                         std::any_of(shadow->second.begin(), shadow->second.end(), [&](CallSite scope) {
-                           return scope.offset <= call.offset && call.offset < scope.end_offset;
-                         });
+      const bool local =
+          shadow != shadows.end() &&
+          std::any_of(shadow->second.begin(), shadow->second.end(), [&](CallSite scope) {
+            return scope.offset <= call.offset && call.offset < scope.end_offset;
+          });
       call.supported = !local && std::none_of(owners.begin(), owners.end(), [&](TSNode owner) {
         return fields(owner).count(receiver) != 0;
       });
@@ -389,10 +390,9 @@ private:
         function.file_local = token(item, "private");
       }
     });
-    const auto parameter_list =
-        kind(node) == "compact_constructor_declaration" && !owners.empty()
-            ? child(owners.back(), "parameters")
-            : child(node, "parameters");
+    const auto parameter_list = kind(node) == "compact_constructor_declaration" && !owners.empty()
+                                    ? child(owners.back(), "parameters")
+                                    : child(node, "parameters");
     parameters(parameter_list, function);
     const auto body = child(node, "body");
     if (!ts_node_is_null(body)) {
@@ -414,48 +414,66 @@ JavaResolver::JavaResolver(const std::vector<SourceFile> &files) {
     }
     for (const auto &function : file.functions) {
       if (function.eligible) {
-        types_[type_name(file.package, function.scope)][function.name].push_back({&file, &function});
+        types_[type_name(file.package, function.scope)][&file][function.name].push_back(&function);
       }
     }
   }
 }
 
-JavaResolution JavaResolver::match(const SourceFile &source, const Methods &methods,
-                                   std::string_view name, std::size_t arity,
-                                   bool static_only) const {
+JavaResolution JavaResolver::match(const Methods &methods, std::string_view name, std::size_t arity,
+                                   bool static_only, bool same_file) {
   const auto entries = methods.find(name);
   if (entries == methods.end()) {
     return {};
   }
   const Function *target = nullptr;
-  for (const auto &entry : entries->second) {
-    const auto &function = *entry.function;
-    const auto count = function.parameters.empty()
+  for (const auto *function : entries->second) {
+    const auto count = function->parameters.empty()
                            ? 0
-                           : static_cast<std::size_t>(function.parameters.back().position);
-    const bool variadic = count != 0 &&
-                          function.parameters.back().kind == BindingKind::variadic_positional;
+                           : static_cast<std::size_t>(function->parameters.back().position);
+    const bool variadic =
+        count != 0 && function->parameters.back().kind == BindingKind::variadic_positional;
     const bool accepts_arity = variadic ? arity >= count - 1 : arity == count;
-    if (!accepts_arity || (static_only && !function.static_member) ||
-        (function.file_local && entry.file != &source)) {
+    if (!accepts_arity || (static_only && !function->static_member) ||
+        (function->file_local && !same_file)) {
       continue;
     }
     if (target != nullptr) {
       return {nullptr, "ambiguous"};
     }
-    target = &function;
+    target = function;
   }
   return target == nullptr ? JavaResolution{} : JavaResolution{target, "resolved"};
+}
+
+JavaResolution JavaResolver::static_match(const Declarations &types, const SourceFile &source,
+                                          std::string_view name, std::size_t arity) {
+  const auto own = types.find(&source);
+  if (own != types.end()) {
+    return match(own->second, name, arity, true, true);
+  }
+  if (types.size() != 1) {
+    return {nullptr, "ambiguous"};
+  }
+  return match(types.begin()->second, name, arity, true, false);
 }
 
 JavaResolution JavaResolver::resolve(const SourceFile &source, const Function &caller,
                                      const Call &call, const Names &names) const {
   const auto arity = call.arguments.size();
   const auto &method = names.back();
-  const auto own = types_.find(type_name(source.package, caller.scope));
+  const auto caller_type = type_name(source.package, caller.scope);
+  const auto types = types_.find(caller_type);
+  const Methods *own = nullptr;
+  if (types != types_.end()) {
+    const auto declaration = types->second.find(&source);
+    if (declaration != types->second.end()) {
+      own = &declaration->second;
+    }
+  }
   if (names.size() == 1) {
-    if (own != types_.end() && own->second.count(method) != 0) {
-      return match(source, own->second, method, arity, caller.static_member);
+    if (own != nullptr && own->count(method) != 0) {
+      return match(*own, method, arity, caller.static_member, true);
     }
     const Import *binding = nullptr;
     for (const auto &import : source.imports) {
@@ -469,7 +487,7 @@ JavaResolution JavaResolver::resolve(const SourceFile &source, const Function &c
     if (binding != nullptr) {
       const auto type = types_.find(binding->module);
       if (type != types_.end()) {
-        return match(source, type->second, method, arity, true);
+        return static_match(type->second, source, method, arity);
       }
     }
     return {};
@@ -478,14 +496,31 @@ JavaResolution JavaResolver::resolve(const SourceFile &source, const Function &c
     if (names.size() != 2 || caller.static_member) {
       return {nullptr, "unsupported"};
     }
-    return own == types_.end() ? JavaResolution{} : match(source, own->second, method, arity, false);
+    return own == nullptr ? JavaResolution{} : match(*own, method, arity, false, true);
   }
 
+  return resolve_static(source, caller_type, names, arity);
+}
+
+JavaResolution JavaResolver::resolve_static(const SourceFile &source, std::string scope,
+                                            const Names &names, std::size_t arity) const {
+  const auto &method = names.back();
   std::string qualifier;
   for (auto part = names.begin(); part != names.end() - 1; ++part) {
     qualifier = qualify(qualifier, *part, ".");
   }
-  const Methods *target = nullptr;
+  while (!scope.empty() && scope != source.package) {
+    const auto type = types_.find(qualify(scope, qualifier, "."));
+    if (type != types_.end() && type->second.count(&source) != 0) {
+      return static_match(type->second, source, method, arity);
+    }
+    const auto parent = scope.rfind('.');
+    if (parent == std::string::npos) {
+      break;
+    }
+    scope.resize(parent);
+  }
+
   std::string imported;
   for (const auto &binding : source.imports) {
     if (binding.member.empty() && binding.local == names.front()) {
@@ -498,31 +533,18 @@ JavaResolution JavaResolver::resolve(const SourceFile &source, const Function &c
   }
   if (!imported.empty()) {
     const auto type = types_.find(imported);
-    return type == types_.end() ? JavaResolution{} : match(source, type->second, method, arity, true);
+    return type == types_.end() ? JavaResolution{}
+                                : static_match(type->second, source, method, arity);
   }
 
-  std::set<std::string> candidates{type_name(source.package, qualifier)};
-  if (names.size() > 2) {
-    candidates.insert(qualifier);
+  const auto package_type = types_.find(type_name(source.package, qualifier));
+  const auto qualified_type = names.size() > 2 ? types_.find(qualifier) : types_.end();
+  if (package_type != types_.end() && qualified_type != types_.end() &&
+      package_type != qualified_type) {
+    return {nullptr, "ambiguous"};
   }
-  auto scope = type_name(source.package, caller.scope);
-  while (!scope.empty() && scope != source.package) {
-    candidates.insert(qualify(scope, qualifier, "."));
-    const auto parent = scope.rfind('.');
-    if (parent == std::string::npos) {
-      break;
-    }
-    scope.resize(parent);
-  }
-  for (const auto &name : candidates) {
-    const auto type = types_.find(name);
-    if (type != types_.end()) {
-      if (target != nullptr) {
-        return {nullptr, "ambiguous"};
-      }
-      target = &type->second;
-    }
-  }
-  return target == nullptr ? JavaResolution{} : match(source, *target, method, arity, true);
+  const auto type = package_type == types_.end() ? qualified_type : package_type;
+  return type == types_.end() ? JavaResolution{}
+                              : static_match(type->second, source, method, arity);
 }
 } // namespace sq

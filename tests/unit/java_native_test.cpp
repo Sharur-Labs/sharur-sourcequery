@@ -29,7 +29,8 @@ TEST(NativeJava, DiscoversJavaAndQueriesTheExample) {
   sq::QueryEngine engine(files);
   const auto overview = engine.query("OVERVIEW");
   ASSERT_EQ(overview.rows.size(), 1U);
-  EXPECT_EQ(overview.rows[0], (std::vector<Value>{"java", Number{2}, Number{3}, Number{3}, Number{0}}));
+  EXPECT_EQ(overview.rows[0],
+            (std::vector<Value>{"java", Number{2}, Number{3}, Number{3}, Number{0}}));
 
   EXPECT_EQ(engine.query("DEFINITIONS 'greet'").rows.size(), 1U);
   EXPECT_EQ(engine.query("CALLS FROM 'render' FILE 'demo/app/Greeter.java'").rows.size(), 1U);
@@ -56,7 +57,8 @@ record Packet<T>(T value, int count) {
   }
 }
 interface Endpoint { void handle(String request); }
-)java", "java");
+)java",
+                                   "java");
   EXPECT_FALSE(file.has_errors);
   EXPECT_EQ(file.package, "sample.packet");
   ASSERT_EQ(file.functions.size(), 6U);
@@ -93,8 +95,7 @@ interface Endpoint { void handle(String request); }
 }
 
 TEST(NativeJava, ResolvesImportsAndAritiesAndKeepsOtherCallsVisible) {
-  const std::vector<sq::SourceFile> files{
-      sq::parse_file("Start.java", R"java(
+  const std::vector<sq::SourceFile> files{sq::parse_file("Start.java", R"java(
 package start;
 import helpers.Output;
 import static helpers.Output.forward;
@@ -126,8 +127,9 @@ class Start {
   void choose(Object reachable) {}
   void vararg(String fixed, String... tail) {}
 }
-)java", "java"),
-      sq::parse_file("Output.java", R"java(
+)java",
+                                                         "java"),
+                                          sq::parse_file("Output.java", R"java(
 package helpers;
 public class Output {
   public static void destination(String input) {}
@@ -135,7 +137,8 @@ public class Output {
   public void instance(String value) {}
   private static void hidden(String value) {}
 }
-)java", "java")};
+)java",
+                                                         "java")};
   EXPECT_FALSE(files[0].has_errors);
   EXPECT_FALSE(files[1].has_errors);
   const auto &origin = files[0].functions.front();
@@ -148,9 +151,48 @@ public class Output {
   sq::visit_links(files, [&](const sq::Link &link) {
     statuses.push_back(link.target != nullptr ? link.target->name : link.status);
   });
-  EXPECT_EQ(statuses, (Names{"first", "first", "second", "ambiguous", "input", "input",
-                            "unresolved", "unresolved", "unsupported", "payload", "unsupported",
-                            "input", "fixed", "unmapped", "unmapped", "unsupported", "unresolved"}));
+  EXPECT_EQ(statuses,
+            (Names{"first", "first", "second", "ambiguous", "input", "input", "unresolved",
+                   "unresolved", "unsupported", "payload", "unsupported", "input", "fixed",
+                   "unmapped", "unmapped", "unsupported", "unresolved"}));
+}
+
+TEST(NativeJava, PrefersLexicalTypesAndAvoidsCrossModuleGuesses) {
+  const std::vector<sq::SourceFile> files{sq::parse_file("first/Greeter.java", R"java(
+package example;
+import external.Output;
+class Greeter {
+  void greet(String source) { this.local(source); Output.send(source); }
+  void local(String first) {}
+  static void log(String first) {}
+  static class Output { static void send(String nested) {} }
+}
+)java",
+                                                         "java"),
+                                          sq::parse_file("second/Greeter.java", R"java(
+package example;
+class Greeter { void local(String second) {} static void log(String one, String two) {} }
+)java",
+                                                         "java"),
+                                          sq::parse_file("external/Output.java", R"java(
+package external;
+public class Output { public static void send(String imported) {} }
+)java",
+                                                         "java"),
+                                          sq::parse_file("third/Caller.java", R"java(
+package example;
+class Caller { void start(String source) { Greeter.log(source); } }
+)java",
+                                                         "java")};
+  for (const auto &file : files) {
+    EXPECT_FALSE(file.has_errors);
+  }
+
+  std::vector<std::string> statuses;
+  sq::visit_links(files, [&](const sq::Link &link) {
+    statuses.push_back(link.target != nullptr ? link.target->name : link.status);
+  });
+  EXPECT_EQ(statuses, (Names{"first", "nested", "ambiguous"}));
 }
 
 TEST(NativeJava, KeepsCallsInLocalAndAnonymousClassesSeparate) {
@@ -164,7 +206,8 @@ class Tasks {
   }
   void record(String item) {}
 }
-)java", "java");
+)java",
+                                   "java");
   EXPECT_FALSE(file.has_errors);
   ASSERT_EQ(file.functions.size(), 4U);
   ASSERT_EQ(file.functions[0].calls.size(), 2U);
