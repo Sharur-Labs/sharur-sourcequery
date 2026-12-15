@@ -1,4 +1,4 @@
-# Installing Sourcequery v0.1
+# Installing Sourcequery v0.1.1
 
 ## Linux binary
 
@@ -9,9 +9,9 @@ libstdc++ (GLIBCXX_3.4.32), libgcc, SQLite 3 (`libsqlite3.so.0`) and libedit
 Verify and unpack the files in the same directory.
 
 ```sh
-sha256sum -c sourcequery-v0.1-linux-x86_64.tar.gz.sha256
-tar -xzf sourcequery-v0.1-linux-x86_64.tar.gz
-cd sourcequery-v0.1-linux-x86_64
+sha256sum -c sourcequery-v0.1.1-linux-x86_64.tar.gz.sha256
+tar -xzf sourcequery-v0.1.1-linux-x86_64.tar.gz
+cd sourcequery-v0.1.1-linux-x86_64
 build/sourcequery --version
 build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 ```
