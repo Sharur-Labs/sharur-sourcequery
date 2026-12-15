@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Compare Sourcequery binaries on a deterministic code-navigation corpus.
+
+Example:
+    python3 utils/benchmark_v02.py --baseline /tmp/sq-baseline --candidate build/sq
+
+Fresh index measurements start before launching the process. For the other
+workloads, the shell signals that its index is ready and only then receives
+the benchmark commands. Each workload has its own process and peak RSS.
+The benchmark requires Linux wait4 for per-process RSS in KiB. It does not
+clear filesystem caches, and it alternates binary order to limit cache bias.
+"""
+
+import argparse
+import difflib
+import hashlib
+from itertools import islice
+import json
+import os
+from pathlib import Path
+import re
+import select
+from statistics import median
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Thread
+from time import perf_counter, sleep
+from typing import NamedTuple
+
+
+STEPS = 16
+DIALECTS = (
+    ("py", "python"),
+    ("js", "javascript"),
+    ("ts", "typescript"),
+    ("tsx", "tsx"),
+    ("c", "c"),
+    ("cpp", "cpp"),
+    ("rs", "rust"),
+    ("go", "go"),
+)
+READY = b"sq_benchmark_ready"
+DONE = b"sq_benchmark_done"
+
+
+class Sample(NamedTuple):
+    seconds: float
+    peak_rss_kib: int
+    output: str
+
+
+def function_name(extension, group, step):
+    return f"step_{extension}_{group:04}_{step:02}"
+
+
+def module(extension, group):
+    """A chain of forwarding functions, each also calling a local recorder."""
+    recorder = function_name(extension, group, STEPS)
+    head = "package catalog\n\n" if extension == "go" else ""
+    functions = []
+    for step in reversed(range(STEPS + 1)):
+        name = function_name(extension, group, step)
+        following = function_name(extension, group, step + 1)
+        parameters = "payload, offset" if step < STEPS else "payload"
+        successor = f"{following}(label, offset)" if step < STEPS else ""
+        if step == STEPS - 1:
+            successor = "label"
+        if extension == "py":
+            body = (
+                f"    label = payload\n    {recorder}(label)\n    return {successor}"
+                if successor else "    return payload"
+            )
+            functions.append(f"def {name}({parameters}):\n{body}\n")
+            continue
+
+        if extension in {"ts", "tsx"}:
+            parameters = "payload: string, offset: number" if successor else "payload: string"
+        if extension in {"c", "cpp", "rs", "go"}:
+            parameters = {
+                "c": "int payload, int offset" if successor else "int payload",
+                "cpp": "int payload, int offset" if successor else "int payload",
+                "rs": "payload: i32, offset: i32" if successor else "payload: i32",
+                "go": "payload, offset int" if successor else "payload int",
+            }[extension]
+        declaration, assignment, end = {
+            "js": (f"function {name}({parameters})", "const label = payload;", ";"),
+            "ts": (f"function {name}({parameters})", "const label = payload;", ";"),
+            "tsx": (f"function {name}({parameters})", "const label = payload;", ";"),
+            "c": (f"int {name}({parameters})", "int label = payload;", ";"),
+            "cpp": (f"int {name}({parameters})", "const int label = payload;", ";"),
+            "rs": (f"fn {name}({parameters}) -> i32", "let label = payload;", ";"),
+            "go": (f"func {name}({parameters}) int", "label := payload", ""),
+        }[extension]
+        body = (
+            f"    {assignment}\n    {recorder}(label){end}\n    return {successor}{end}"
+            if successor else f"    return payload{end}"
+        )
+        functions.append(f"{declaration} {{\n{body}\n}}\n")
+
+    if extension == "tsx":
+        functions.append("export function view(label: string) { return <span>{label}</span>; }\n")
+    return head + "\n".join(functions)
+
+
+def make_corpus(root, groups):
+    for group in range(groups):
+        package = root / f"catalog_{group:04}"
+        package.mkdir(parents=True)
+        for extension, _ in DIALECTS:
+            source = package / f"render.{extension}"
+            source.write_text(module(extension, group), encoding="utf-8")
+
+
+def marker(value):
+    return b"SELECT '" + value + b"' AS benchmark_phase;\n"
+
+
+def read_through(stream, delimiter, deadline):
+    output = bytearray()
+    while True:
+        left = max(deadline - perf_counter(), 0)
+        if not select.select([stream], [], [], left)[0]:
+            raise TimeoutError("benchmark process stopped responding")
+        chunk = os.read(stream.fileno(), 65_536)
+        if not chunk:
+            if delimiter is not None:
+                raise RuntimeError(f"benchmark process exited before {delimiter.decode().strip()}")
+            break
+        search_from = max(0, len(output) - len(delimiter) + 1) if delimiter else 0
+        output.extend(chunk)
+        if delimiter and output.find(delimiter, search_from) != -1:
+            break
+    return bytes(output)
+
+
+def wait_child(process, deadline):
+    while perf_counter() < deadline:
+        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+        if pid:
+            process.returncode = os.waitstatus_to_exitcode(status)
+            return usage.ru_maxrss
+        sleep(0.001)
+    raise TimeoutError("benchmark process did not exit")
+
+
+def measure(binary, root, script, *, warm, timeout):
+    with TemporaryFile() as diagnostics:
+        start = perf_counter()
+        deadline = start + timeout
+        process = subprocess.Popen(
+            [binary, root],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=diagnostics,
+        )
+        sender = None
+        try:
+            if warm:
+                process.stdin.write(marker(READY))
+                process.stdin.flush()
+                read_through(process.stdout, b"\n" + READY + b"\n", deadline)
+                start = perf_counter()
+
+            def send_script():
+                try:
+                    with process.stdin:
+                        process.stdin.write(script.encode("utf-8") + marker(DONE) + b".quit\n")
+                except BrokenPipeError:
+                    # The reader identifies a premature exit and reports its diagnostics.
+                    pass
+
+            sender = Thread(target=send_script)
+            sender.start()
+            output = read_through(process.stdout, b"\n" + DONE + b"\n", deadline)
+            elapsed = perf_counter() - start
+            remainder = read_through(process.stdout, None, deadline)
+            rss = wait_child(process, deadline)
+            diagnostics.seek(0)
+            errors = diagnostics.read().decode("utf-8", errors="replace")
+            if process.returncode or errors or remainder or not output.endswith(b"\n" + DONE + b"\n"):
+                raise RuntimeError(f"{binary} exited {process.returncode} with diagnostics: {errors!r}")
+        except Exception as error:
+            if process.returncode is None:
+                process.kill()
+                process.wait()
+            diagnostics.seek(0)
+            errors = diagnostics.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"{binary}: {error}\n{errors}") from error
+        finally:
+            if sender is not None:
+                sender.join()
+            else:
+                process.stdin.close()
+            process.stdout.close()
+    return Sample(elapsed, rss, output.decode("utf-8").rsplit("\nbenchmark_phase\n", 1)[0] + "\n")
+
+
+SQL_BATCH = """\
+SELECT files.path, functions.line
+FROM functions JOIN files ON files.id = functions.file_id
+WHERE functions.name = :entry ORDER BY files.path, functions.line;
+SELECT files.path, calls.line, calls.callee
+FROM calls JOIN functions ON functions.id = calls.function_id
+JOIN files ON files.id = functions.file_id
+WHERE calls.callee = :following ORDER BY files.path, calls.line;
+SELECT path, function_name, callee, via
+FROM flows WHERE function_name = :entry ORDER BY path, call_line, argument_position;
+SELECT files.path, calls.callee, target.name AS parameter, argument_links.status
+FROM calls JOIN functions ON functions.id = calls.function_id
+JOIN files ON files.id = functions.file_id JOIN arguments ON arguments.call_id = calls.id
+JOIN argument_links ON argument_links.argument_id = arguments.id
+LEFT JOIN parameters AS target ON target.id = argument_links.target_parameter_id
+WHERE functions.name = :entry ORDER BY files.path, calls.line, arguments.position;
+"""
+
+NAVIGATION_BATCH = """\
+.param entry={entry}
+.param following={following}
+.param file={path}
+DEFINITIONS :entry FILE :file;
+CALLS TO :following;
+CALLS FROM :entry FILE :file;
+LOCATE :file LINE {first_line};
+OVERVIEW;
+"""
+
+SHELL_COMMANDS = """\
+.schema
+.param entry=render
+.params
+.format classic
+.unset entry
+.params
+.format tree
+"""
+
+
+def workload_scripts(groups, repeats):
+    sql = []
+    trace = []
+    navigation = []
+    for index in range(repeats):
+        extension, _ = DIALECTS[index % len(DIALECTS)]
+        group = (index * 17 + 3) % groups
+        entry = function_name(extension, group, 0)
+        following = function_name(extension, group, 1)
+        sql.append(f".param entry={entry}\n.param following={following}\n{SQL_BATCH}")
+        trace.append(f"TRACE PARAMETER 'payload' IN '{entry}' DEPTH 12 LIMIT 128;\n")
+        navigation.append(NAVIGATION_BATCH.format(
+            entry=entry, following=following, path=f"catalog_{group:04}/render.{extension}",
+            first_line=3 if extension == "go" else 1,
+        ))
+    return {
+        "cold index": "SELECT count(*) AS total_files, sum(has_errors) AS parse_errors FROM files;\n",
+        "warm SQL": "".join(sql),
+        "warm TRACE": "".join(trace),
+        "warm navigation": "".join(navigation),
+        "warm shell": SHELL_COMMANDS * repeats,
+    }
+
+
+def run_cli(binary, arguments, *, script=None):
+    result = subprocess.run(
+        [binary, *arguments], input=script or "", capture_output=True, text=True,
+        encoding="utf-8", timeout=60, check=False,
+    )
+    if result.returncode or result.stderr:
+        raise RuntimeError(f"{binary} exited {result.returncode}: {result.stderr}")
+    return result.stdout
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def compare(name, baseline, candidate):
+    if baseline != candidate:
+        diff = difflib.unified_diff(baseline.splitlines(), candidate.splitlines(), "baseline", "candidate")
+        raise RuntimeError(f"{name} output differs:\n" + "\n".join(islice(diff, 40)))
+
+
+def check_small_corpus(binary, root):
+    output = run_cli(binary, [root, "-q", """
+        SELECT files.language, count(DISTINCT files.id) AS files, count(functions.id) AS definitions
+        FROM files JOIN functions ON functions.file_id = files.id
+        GROUP BY files.language ORDER BY files.language;
+    """])
+    rows = [line.split() for line in output.splitlines()[2:]]
+    expected = [[language, "1", str(STEPS + 1 + (extension == "tsx"))] for extension, language in DIALECTS]
+    require(sorted(rows) == sorted(expected), f"mixed-language definition counts differ: {rows}")
+    help_output = run_cli(binary, [root], script=".help\n.quit\nSELECT 123456789 AS after_quit;\n")
+    for command in (".schema", ".format", ".param", ".params", ".unset", ".help", ".quit"):
+        require(command in help_output, f"shell .help omits {command}")
+    require("after_quit" not in help_output, ".quit did not stop the shell")
+    return output
+
+
+def check_examples(binary, checkout):
+    greetings = checkout / "examples" / "greetings"
+    forwarding = checkout / "examples" / "forwarding"
+    lifecycle = checkout / "examples" / "lifecycle"
+    output = run_cli(binary, [greetings, "-q", """
+        SELECT count(DISTINCT language) AS languages
+        FROM files JOIN functions ON functions.file_id = files.id
+        WHERE functions.name = 'greet';
+    """])
+    require(output.splitlines()[-1].strip() == "8", "expected greet definitions in eight example languages")
+    for example in (greetings, forwarding, lifecycle):
+        tour = example / "tour.sql"
+        require(run_cli(binary, [example], script=tour.read_text(encoding="utf-8")), f"{tour} produced no output")
+    navigation = run_cli(binary, [greetings], script=(greetings / "navigation.sql").read_text(encoding="utf-8"))
+    lifecycle_output = run_cli(binary, [lifecycle], script=(lifecycle / "tour.sql").read_text(encoding="utf-8"))
+    statuses = run_cli(binary, [
+        greetings, "--pack", greetings / "ci.sql", "--jobs", "2", "--strict", "--status-json",
+    ])
+    coverage, *queries = [json.loads(line) for line in statuses.splitlines()]
+    require(coverage.get("complete") is True, f"incomplete greeting example coverage: {coverage}")
+    require(len(queries) == 4 and all(query.get("status") == "ok" for query in queries), f"unexpected query pack status: {queries}")
+    return {
+        trace_format: run_cli(binary, [
+            forwarding, "--format", trace_format,
+            "-q", "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2",
+        ])
+        for trace_format in ("tree", "classic")
+    } | {"navigation": navigation, "lifecycle": lifecycle_output, "query pack": statuses}
+
+
+def check_uncapped_trace(binary, root):
+    root.mkdir()
+    depth = 24
+    chain = [
+        f"function chain_{i}(value) {{ return chain_{i + 1}(value); }}"
+        for i in range(depth)
+    ]
+    chain.append(f"function chain_{depth}(value) {{ return value; }}")
+    (root / "chain.js").write_text("\n".join(chain) + "\n", encoding="utf-8")
+    width = 1_050
+    (root / "wide.js").write_text(
+        "function stamp(value) { return value; }\n"
+        "function preview(value) {\n" + "  stamp(value);\n" * width + "}\n",
+        encoding="utf-8",
+    )
+    (root / "cycle.js").write_text(
+        "function greet(value) { return repeat(value); }\n"
+        "function repeat(value) { return greet(value); }\n",
+        encoding="utf-8",
+    )
+    chain_query = "TRACE PARAMETER 'value' IN 'chain_0'"
+    wide_query = "TRACE PARAMETER 'value' IN 'preview'"
+    deep = run_cli(binary, [root, "-q", chain_query])
+    require(f"chain_{depth}(value)" in deep and "[terminal]" in deep, "default TRACE did not reach the terminal stage past hop 16")
+    bounded = run_cli(binary, [root, "-q", chain_query + " DEPTH 2"])
+    require("chain_2(value)" in bounded and "chain_3(value)" not in bounded, "explicit DEPTH 2 did not bound the trace")
+    wide = run_cli(binary, [root, "-q", wide_query])
+    require(wide.count("stamp(value)") == width, f"default TRACE did not show all {width} calls")
+    empty = run_cli(binary, [root, "-q", wide_query + " LIMIT 0"])
+    require("stamp(value)" not in empty, "explicit LIMIT 0 showed calls")
+    limited = subprocess.run(
+        [binary, root, "-q", wide_query + " LIMIT 3"], capture_output=True, text=True,
+        encoding="utf-8", timeout=60, check=True,
+    )
+    require(limited.stdout.count("stamp(value)") == 3, "explicit LIMIT 3 did not select three calls")
+    cyclic = run_cli(binary, [root, "-q", "TRACE PARAMETER 'value' IN 'greet'"])
+    require("[cycle]" in cyclic and cyclic.count("repeat(value)") == 1, "default TRACE did not terminate the cycle")
+    print(f"Release TRACE checks passed ({depth} hops, {width:,} calls, explicit bounds and cycles).")
+
+
+def positive(value):
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("expected an integer greater than 0")
+    return parsed
+
+
+def verify(failures, label, check, *arguments, **options):
+    try:
+        return check(*arguments, **options)
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        failures.setdefault(label, str(error))
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--baseline-checkout", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--candidate-checkout", type=Path)
+    parser.add_argument("--groups", type=positive, default=100, help="groups of eight source files (default: 100)")
+    parser.add_argument("--rounds", type=positive, default=5)
+    parser.add_argument("--repeats", type=positive, default=32, help="batches per warm workload (default: 32)")
+    parser.add_argument("--timeout", type=positive, default=180, help="seconds per benchmark process")
+    parser.add_argument("--json", type=Path, help="save per-round timings, RSS and output hashes")
+    parser.add_argument("--release-checks", action="store_true", help="check candidate's uncapped TRACE behavior")
+    args = parser.parse_args()
+    if args.release_checks and args.candidate is None:
+        parser.error("--release-checks requires --candidate")
+
+    binaries = {"baseline": args.baseline.resolve()}
+    if args.candidate is not None:
+        binaries["candidate"] = args.candidate.resolve()
+    for binary in binaries.values():
+        require(os.access(binary, os.X_OK) and binary.is_file(), f"not an executable file: {binary}")
+
+    scripts = workload_scripts(args.groups, args.repeats)
+    samples = {workload: {label: [] for label in binaries} for workload in scripts}
+    reference = {workload: {} for workload in scripts}
+    failures = {}
+    with TemporaryDirectory(prefix="sq-benchmark-") as directory:
+        root = Path(directory)
+        small = root / "small"
+        make_corpus(small, 1)
+        mixed_baseline = verify(failures, "baseline mixed-language fixture", check_small_corpus, binaries["baseline"], small)
+        baseline_examples = verify(
+            failures, "baseline examples", check_examples, binaries["baseline"], args.baseline_checkout,
+        )
+        if "candidate" in binaries:
+            mixed_candidate = verify(failures, "candidate mixed-language fixture", check_small_corpus, binaries["candidate"], small)
+            if mixed_baseline is not None and mixed_candidate is not None:
+                verify(failures, "mixed-language fixture parity", compare, "mixed-language SQL", mixed_baseline, mixed_candidate)
+            candidate_examples = verify(
+                failures, "candidate with v0.1 examples", check_examples, binaries["candidate"], args.baseline_checkout,
+            )
+            if baseline_examples is not None and candidate_examples is not None:
+                for name, output in candidate_examples.items():
+                    verify(failures, f"v0.1 examples ({name})", compare, name, baseline_examples[name], output)
+            if args.candidate_checkout is not None:
+                verify(failures, "candidate examples", check_examples, binaries["candidate"], args.candidate_checkout)
+        if args.release_checks:
+            verify(failures, "uncapped TRACE", check_uncapped_trace, binaries["candidate"], root / "uncapped")
+
+        corpus = root / "corpus"
+        make_corpus(corpus, args.groups)
+        file_count = args.groups * len(DIALECTS)
+        print(f"Corpus: {file_count:,} files, {args.groups * (len(DIALECTS) * (STEPS + 1) + 1):,} definitions")
+        print(f"{args.rounds} round(s), {args.repeats} batches per warm workload. Filesystem caches are retained.", flush=True)
+        for round_number in range(args.rounds):
+            order = list(binaries) if round_number % 2 == 0 else list(reversed(binaries))
+            for workload, script in scripts.items():
+                for label in order:
+                    sample = verify(
+                        failures, f"{workload} ({label})", measure, binaries[label], corpus, script,
+                        warm=workload != "cold index", timeout=args.timeout,
+                    )
+                    if sample is None:
+                        continue
+                    if workload == "cold index":
+                        verify(
+                            failures, f"indexed file count ({label})", require,
+                            re.search(rf"^\s*{file_count}\s+0\s*$", sample.output, re.MULTILINE),
+                            f"unexpected indexed file count or parse errors: {sample.output}",
+                        )
+                    first = reference[workload].setdefault(label, sample.output)
+                    verify(failures, f"{workload} ({label}) repeatability", compare, workload, first, sample.output)
+                    samples[workload][label].append(sample)
+
+    data = {"groups": args.groups, "repeats": args.repeats, "rounds": args.rounds, "workloads": {}}
+    print(f"{'workload':<16} {'build':<11} {'median ms':>10} {'median peak MiB':>16} {'relative time':>14}")
+    for workload, by_build in samples.items():
+        outputs = reference[workload]
+        if "baseline" in outputs and "candidate" in outputs:
+            verify(failures, f"{workload} parity", compare, workload, outputs["baseline"], outputs["candidate"])
+        baseline_seconds = median(sample.seconds for sample in by_build["baseline"]) if by_build["baseline"] else None
+        data["workloads"][workload] = {"builds": {}}
+        for label, measurements in by_build.items():
+            if not measurements:
+                continue
+            seconds = median(sample.seconds for sample in measurements)
+            peak = median(sample.peak_rss_kib for sample in measurements) / 1024
+            relative = f"{seconds / baseline_seconds:.2%}" if baseline_seconds else "unavailable"
+            print(f"{workload:<16} {label:<11} {seconds * 1000:>10.2f} {peak:>16.2f} {relative:>14}")
+            data["workloads"][workload]["builds"][label] = {
+                "output_sha256": hashlib.sha256(outputs[label].encode("utf-8")).hexdigest(),
+                "measurements": [
+                    {"seconds": sample.seconds, "peak_rss_kib": sample.peak_rss_kib} for sample in measurements
+                ],
+            }
+    data["failures"] = failures
+    if args.json:
+        args.json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if failures:
+        for name, error in failures.items():
+            print(f"FAILED {name}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
