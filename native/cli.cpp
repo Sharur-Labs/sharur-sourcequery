@@ -867,6 +867,17 @@ bool valid_utf8(std::string_view text) {
   return true;
 }
 
+bool safe_terminal_text(std::string_view text) {
+  for (std::size_t i = 0; i < text.size();) {
+    const auto rune = utf8_at(text, i);
+    if (rune.size == 0 || is_terminal_control(rune.code)) {
+      return false;
+    }
+    i += rune.size;
+  }
+  return true;
+}
+
 std::string display_text(std::string_view text, std::size_t limit) {
   std::string result;
   std::size_t width = 0;
