@@ -54,7 +54,7 @@ struct Argument {
   ByteOffset offset = 0;
   Names identifiers;
   BindingKind kind = BindingKind::positional;
-  // A Python keyword is part of the owned argument text. Store byte offsets so
+  // A named argument keyword is part of the owned argument text. Store byte offsets so
   // moving the record cannot invalidate the name.
   ByteOffset keyword_offset = 0, keyword_length = 0;
 };
