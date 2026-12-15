@@ -1,5 +1,6 @@
 #include "parser.hpp"
 #include "extract.hpp"
+#include "java.hpp"
 
 #include <array>
 #include <cstdint>
@@ -17,6 +18,7 @@ const TSLanguage *tree_sitter_c();
 const TSLanguage *tree_sitter_cpp();
 const TSLanguage *tree_sitter_rust();
 const TSLanguage *tree_sitter_go();
+const TSLanguage *tree_sitter_java();
 }
 
 namespace sq {
@@ -27,7 +29,7 @@ struct Grammar {
   void (*extract)(SourceFile &, TSNode, std::string_view);
 };
 
-constexpr std::array<Grammar, 8> grammars{{
+constexpr std::array<Grammar, 9> grammars{{
     {"python", tree_sitter_python, extract_script},
     {"javascript", tree_sitter_javascript, extract_script},
     {"typescript", tree_sitter_typescript, extract_script},
@@ -36,6 +38,7 @@ constexpr std::array<Grammar, 8> grammars{{
     {"cpp", tree_sitter_cpp, extract_compiled},
     {"rust", tree_sitter_rust, extract_compiled},
     {"go", tree_sitter_go, extract_compiled},
+    {"java", tree_sitter_java, extract_java},
 }};
 
 const Grammar &grammar_for(std::string_view language) {
@@ -51,14 +54,14 @@ struct Extension {
   std::string_view language;
 };
 
-constexpr std::array<Extension, 26> extensions{{
+constexpr std::array<Extension, 27> extensions{{
     {"py", "python"},      {"pyw", "python"},     {"pyi", "python"},     {"js", "javascript"},
     {"jsx", "javascript"}, {"mjs", "javascript"}, {"cjs", "javascript"}, {"ts", "typescript"},
     {"mts", "typescript"}, {"cts", "typescript"}, {"tsx", "tsx"},        {"c", "c"},
     {"h", "cpp"},          {"cc", "cpp"},         {"cp", "cpp"},         {"cpp", "cpp"},
     {"cxx", "cpp"},        {"c++", "cpp"},        {"hh", "cpp"},         {"hpp", "cpp"},
     {"hxx", "cpp"},        {"h++", "cpp"},        {"ipp", "cpp"},        {"tpp", "cpp"},
-    {"rs", "rust"},        {"go", "go"},
+    {"rs", "rust"},        {"go", "go"},         {"java", "java"},
 }};
 
 using Parser = std::unique_ptr<TSParser, decltype(&ts_parser_delete)>;
@@ -67,7 +70,7 @@ using Tree = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
 
 std::string language_for(std::string_view path) {
   const auto dot = path.find_last_of("./\\");
-  if (dot == std::string_view::npos || path[dot] != '.' || path.size() - dot > 4)
+  if (dot == std::string_view::npos || path[dot] != '.' || path.size() - dot > 5)
     return {};
   std::string suffix(path.substr(dot + 1));
   for (char &ch : suffix) {

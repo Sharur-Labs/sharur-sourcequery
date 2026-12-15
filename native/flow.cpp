@@ -1,4 +1,5 @@
 #include "flow.hpp"
+#include "java.hpp"
 
 #include <algorithm>
 #include <array>
@@ -263,7 +264,7 @@ Location rust_location(const fs::path &path, const RustRoots &roots) {
 
 class Resolver {
 public:
-  explicit Resolver(const std::vector<SourceFile> &files) {
+  explicit Resolver(const std::vector<SourceFile> &files) : java_(files) {
     RustRoots rust_roots;
     for (const auto &file : files) {
       if (ecmascript(file.language)) {
@@ -282,6 +283,14 @@ public:
 
   [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
+    if (source.language == "java") {
+      const auto names = name_parts(call.callee, ".");
+      if (!call.supported || names.empty()) {
+        return unsupported;
+      }
+      const auto result = java_.resolve(source, caller, call, names);
+      return {result.function, result.status};
+    }
     return resolve(source, caller, call.callee, call.supported);
   }
 
@@ -320,6 +329,9 @@ private:
   using Visited = std::set<Symbols>;
 
   void index(const SourceFile &file, const RustRoots &rust_roots) {
+    if (file.language == "java") {
+      return;
+    }
     Location location;
     if (file.language == "rust") {
       location = rust_location(repository_path(file.path), rust_roots);
@@ -639,6 +651,7 @@ private:
     return from_module(source, binding.module, rest, std::move(visited));
   }
 
+  JavaResolver java_;
   std::map<std::string, const SourceFile *> files_;
   std::map<const SourceFile *, Location> locations_;
   std::map<Names, Candidates<SourceFile>> python_modules_, python_src_modules_;
