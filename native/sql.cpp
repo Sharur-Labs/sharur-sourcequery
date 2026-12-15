@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -605,6 +607,73 @@ struct QueryEngine::NavigationCache {
   StatementCache statements;
 };
 
+struct QueryEngine::OverviewOffsets {
+  struct Checkpoint {
+    std::int64_t row, file_id;
+  };
+  struct Rows {
+    std::int64_t count = 0;
+    std::vector<Checkpoint> checkpoints;
+
+    void add(std::int64_t file_id, std::int64_t rows) {
+      // A file with no functions still contributes one row to the left join.
+      // Keep a sparse index and let SQLite apply the remaining local offset.
+      if (checkpoints.empty() || count - checkpoints.back().row >= 128) {
+        checkpoints.push_back({count, file_id});
+      }
+      count += std::max(std::int64_t{1}, rows);
+    }
+  };
+
+  Rows all;
+  std::map<std::string, Rows> languages;
+
+  explicit OverviewOffsets(const std::vector<SourceFile> &files) {
+    const auto append = [&](std::size_t index) {
+      const auto &file = files[index];
+      // The index loader inserts every file in input order into an empty table.
+      const auto file_id = static_cast<std::int64_t>(index) + 1;
+      const auto rows = static_cast<std::int64_t>(file.functions.size());
+      all.add(file_id, rows);
+      languages[file.language].add(file_id, rows);
+    };
+    // std::string order matches SQLite's BINARY collation on path.
+    if (std::is_sorted(files.begin(), files.end(),
+                       [](const auto &left, const auto &right) { return left.path < right.path; })) {
+      for (std::size_t index = 0; index < files.size(); ++index) {
+        append(index);
+      }
+      return;
+    }
+    std::vector<std::size_t> order(files.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(),
+              [&](auto left, auto right) { return files[left].path < files[right].path; });
+    for (const auto index : order) {
+      append(index);
+    }
+  }
+
+  void seek(Bindings &bindings) const {
+    const Rows *rows = &all;
+    if (const auto language = bindings.find("language"); language != bindings.end()) {
+      const auto entry = languages.find(std::get<std::string>(language->second));
+      rows = entry == languages.end() ? nullptr : &entry->second;
+    }
+    auto &offset = std::get<std::int64_t>(bindings.at("offset"));
+    if (rows == nullptr || offset >= rows->count) {
+      bindings.at("limit") = std::int64_t{0};
+      return;
+    }
+    const auto after = std::upper_bound(
+        rows->checkpoints.begin(), rows->checkpoints.end(), offset,
+        [](auto row, const auto &checkpoint) { return row < checkpoint.row; });
+    const auto &start = *std::prev(after);
+    bindings.at("start_file") = start.file_id;
+    offset -= start.row;
+  }
+};
+
 // Small indexes keep the original single-connection in-memory fast path.
 // For large repositories all readers open the same private temporary file.
 struct QueryEngine::Storage {
@@ -782,6 +851,7 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_sh
     execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
     execute(db_, index_schema);
     load_index(db_, files);
+    overview_offsets_ = std::make_shared<OverviewOffsets>(files);
     lifetime_->files = std::move(files);
     execute(db_, indexes);
     execute(db_, "COMMIT;");
@@ -793,7 +863,8 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_sh
 }
 
 QueryEngine::QueryEngine(ReaderTag, const QueryEngine &source)
-    : lifetime_(source.lifetime_), storage_(source.storage_) {
+    : lifetime_(source.lifetime_), storage_(source.storage_),
+      overview_offsets_(source.overview_offsets_) {
   const char *name = storage_ ? storage_->path.c_str() : ":memory:";
   const int flags = storage_ ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
   const int opened = sqlite3_open_v2(name, &db_, flags, nullptr);
@@ -918,6 +989,9 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return result;
   };
   if (auto navigation = compile_navigation(sql, parameters)) {
+    if (navigation->seek_overview) {
+      overview_offsets_->seek(navigation->bindings);
+    }
     return run_navigation(*navigation);
   }
   if (auto trace = compile_trace(sql, parameters)) {

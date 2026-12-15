@@ -20,6 +20,7 @@ struct TraceQuery {
   // Optional views into immutable, process-lifetime lookup plans.
   std::string_view probe_sql{};
   std::string_view ordered_sql{};
+  bool seek_overview = false;
 };
 
 std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters);

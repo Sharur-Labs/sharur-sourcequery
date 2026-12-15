@@ -474,6 +474,7 @@ TraceQuery compile_overview(Lexer &lexer, const Bindings &parameters) {
     return {overview_summary_sql, {}};
   }
 
+  // The source-position index also orders definitions within each file.
   std::string sql = R"sql(
 SELECT file.path, file.language, definition.line, definition.column, definition.name AS function_name,
        CASE WHEN definition.id IS NOT NULL THEN
@@ -482,22 +483,35 @@ SELECT file.path, file.language, definition.line, definition.column, definition.
                                   WHERE function_id = definition.id ORDER BY position)), '') || ')'
        END AS parameters
 FROM files AS file
-LEFT JOIN functions AS definition ON definition.file_id = file.id)sql";
+LEFT JOIN functions AS definition INDEXED BY functions_by_file
+       ON definition.file_id = file.id)sql";
   const bool match_language = bindings.count("language") != 0;
   if (match_language) {
     sql += " WHERE file.language = :language";
   }
-  if (bindings.count("path") != 0) {
+  const bool match_path = bindings.count("path") != 0;
+  const auto offset = bindings.find("offset");
+  const bool seek_overview =
+      !match_path && offset != bindings.end() && std::get<std::int64_t>(offset->second) > 0;
+  if (match_path) {
     sql += match_language ? " AND file.path = :path" : " WHERE file.path = :path";
+  } else if (seek_overview) {
+    sql += match_language ? " AND " : " WHERE ";
+    sql += "file.path >= coalesce((SELECT path FROM files WHERE id = :start_file), '')";
+    bindings.emplace("start_file", std::int64_t{0});
   }
-  sql += " ORDER BY file.path, definition.line, definition.column, definition.id";
+  // Include the file rowid for the non-unique language index. The path is already
+  // unique, and SQLite can use the rowid to recognize the per-file ordering.
+  sql += " ORDER BY file.path, file.id, definition.line, definition.column, definition.id";
   if (bindings.count("limit") != 0) {
     sql += " LIMIT :limit";
     if (bindings.count("offset") != 0) {
       sql += " OFFSET :offset";
     }
   }
-  return {std::move(sql), std::move(bindings), Builtin::none, true};
+  TraceQuery query{std::move(sql), std::move(bindings), Builtin::none, true};
+  query.seek_overview = seek_overview;
+  return query;
 }
 
 } // namespace
