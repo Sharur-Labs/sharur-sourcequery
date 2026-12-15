@@ -1,4 +1,7 @@
 #include "cli.hpp"
+#include "completion.hpp"
+#include "line_editor.hpp"
+#include "pack.hpp"
 #include "sql.hpp"
 #include "tree.hpp"
 
@@ -12,23 +15,24 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
-
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace sq {
 namespace {
 constexpr auto usage =
-    R"(Usage: sourcequery [PATH] [-q SQL] [--param NAME=VALUE ...] [--format tree|classic]
+    R"(Usage: sourcequery [PATH] [-q SQL ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
+                   [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
-  -q, --query SQL       Execute one statement and exit
+  -q, --query SQL       Add one statement (repeatable)
+  --pack FILE           Add statements from a query script
+  --jobs N              Run up to N queries in parallel (1–8, default: 1)
+  --strict              Fail a batch on incomplete indexing or truncated results
+  --status-json         Write coverage and ordered query statuses as JSON lines
   -p, --param NAME=VALUE
                         Bind a named value (repeatable)
   --format tree|classic
@@ -36,10 +40,23 @@ Query a local source directory. PATH defaults to the current directory.
   --help                Show this help
   --version             Show the program version
 
+Try -q "OVERVIEW" to list files and function signatures, or use .help in the shell.
 A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
 Use --help for the shell and --param NAME=VALUE for named bindings.
+Look up an API offline with -q "DANGEROUS 'strcpy'".
+Find uses of an exact formal parameter with -q "LOCATE ':name'".
 )";
-constexpr auto shell_help = R"(End each SELECT, WITH, or TRACE PARAMETER statement with a semicolon.
+constexpr auto shell_help = R"(End each statement with a semicolon. Use Tab for suggestions and Up for history.
+
+DEFINITIONS value [FILE value] [LIMIT n]
+CALLS TO value [FILE value] [LIMIT n]
+CALLS FROM value [FILE value] [LIMIT n]
+Find exact function names or call expressions. CALL TO and CALL FROM are aliases.
+
+OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]
+OVERVIEW SUMMARY
+List files, function names and parameter names, or show totals by language.
+FILE selects an exact index-relative path. LIMIT and OFFSET paginate the rows.
 
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
 Use single-quoted strings or :NAME bindings for values.
@@ -50,7 +67,25 @@ With examples/greetings open, run
 With examples/forwarding open, run
   TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
 
+LIFECYCLE FROM path LINE n COLUMN n [SYMBOL value]
+          [TO path LINE n COLUMN n [SYMBOL value]] [DEPTH n]
+Use one-based UTF-8 byte positions. Omit TO to inspect all observed branches.
+DEPTH accepts 1–64 steps and defaults to 32.
+
+Additional commands
+LOCATE value
+Find exact parameter uses by source position, including local aliases and call arguments.
+Use LOCATE ':name'; LOCATE 'name'; or a named text binding such as LOCATE :parameter;
+
+LOCATE value LINE n
+Find functions containing a positive source line and arguments of calls starting there.
+Use an exact index-relative path, for example LOCATE 'py/greetings.py' LINE 7;
+
+DANGEROUS value
+Look up migration guidance for one API by exact name, e.g. DANGEROUS 'strcpy';
+
 .schema               Show the tables and columns
+.reload               Rebuild the index and keep bindings
 .format tree|classic  Set TRACE output (default: tree)
 .param NAME=VALUE     Bind a value to :NAME
 .params               List current bindings
@@ -310,11 +345,29 @@ TraceFormat parse_format(std::string_view value) {
   throw std::invalid_argument("expected TRACE format tree or classic");
 }
 
+std::size_t parse_jobs(std::string_view value) {
+  std::size_t jobs = 0;
+  const auto parsed = std::from_chars(value.data(), value.data() + value.size(), jobs);
+  if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || jobs == 0 ||
+      jobs > max_pack_jobs) {
+    throw std::invalid_argument("jobs must be between 1 and 8");
+  }
+  return jobs;
+}
+
+struct QueryInput {
+  std::string_view value;
+  bool pack_file;
+};
+
 struct Options {
   std::filesystem::path path{"."};
-  std::optional<std::string_view> query;
+  std::vector<QueryInput> queries;
   Bindings bindings;
   TraceFormat format = TraceFormat::tree;
+  std::optional<std::size_t> jobs;
+  bool strict = false;
+  bool status_json = false;
   bool help = false;
   bool version = false;
 };
@@ -340,9 +393,19 @@ Options parse_options(int argc, char **argv) {
         options.version = true;
         return options;
       }
+      if (argument == "--strict" || argument == "--status-json") {
+        if (argument == "--strict") {
+          options.strict = true;
+        } else {
+          options.status_json = true;
+        }
+        continue;
+      }
       const bool query = name == "-q" || name == "--query";
+      const bool pack = name == "--pack";
       const bool format = name == "--format";
-      if (!query && !format && name != "-p" && name != "--param") {
+      const bool jobs = name == "--jobs";
+      if (!query && !pack && !format && !jobs && name != "-p" && name != "--param") {
         throw std::invalid_argument("unknown option: " + std::string(name));
       }
       if (equals == std::string_view::npos && i + 1 == argc) {
@@ -350,10 +413,12 @@ Options parse_options(int argc, char **argv) {
       }
       const std::string_view value = equals == std::string_view::npos ? std::string_view(argv[++i])
                                                                       : argument.substr(equals + 1);
-      if (query) {
-        options.query = value;
+      if (query || pack) {
+        options.queries.push_back({value, pack});
       } else if (format) {
         options.format = parse_format(value);
+      } else if (jobs) {
+        options.jobs = parse_jobs(value);
       } else {
         bind(options.bindings, value);
       }
@@ -365,12 +430,36 @@ Options parse_options(int argc, char **argv) {
       has_path = true;
     }
   }
+  if (options.queries.empty() && (options.jobs || options.strict || options.status_json)) {
+    throw std::invalid_argument("--jobs, --strict and --status-json require -q or --pack");
+  }
   return options;
 }
 
-std::string display_cell(const Value &value) {
+std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
+  std::vector<PackQuery> queries;
+  for (const auto &input : inputs) {
+    if (input.pack_file) {
+      auto statements = read_query_pack(std::filesystem::path(input.value));
+      if (statements.size() > max_pack_queries - queries.size()) {
+        throw std::invalid_argument("query batch exceeds 256 statements");
+      }
+      for (auto &statement : statements) {
+        queries.push_back(std::move(statement));
+      }
+    } else {
+      if (queries.size() == max_pack_queries) {
+        throw std::invalid_argument("query batch exceeds 256 statements");
+      }
+      queries.push_back({std::string(input.value), {}, 0, {}});
+    }
+  }
+  return queries;
+}
+
+std::string display_cell(const Value &value, std::size_t text_limit = detail::display_text_limit) {
   if (const auto *text = std::get_if<std::string>(&value)) {
-    return detail::display_text(*text);
+    return detail::display_text(*text, text_limit);
   }
   if (const auto *integer = std::get_if<std::int64_t>(&value)) {
     return std::to_string(*integer);
@@ -407,23 +496,28 @@ void print_table(std::ostream &output, const Result &result) {
   for (const auto &column : result.columns) {
     display.front().push_back(detail::display_text(column));
   }
+  const auto text_limit = result.full_text ? std::numeric_limits<std::size_t>::max()
+                                           : detail::display_text_limit;
   for (const auto &row : result.rows) {
     auto &cells = display.emplace_back();
     for (const auto &value : row) {
-      cells.push_back(display_cell(value));
+      cells.push_back(display_cell(value, text_limit));
     }
   }
   std::vector<std::size_t> widths(result.columns.size());
   for (const auto &row : display) {
     for (std::size_t col = 0; col < row.size(); ++col) {
-      widths[col] = std::max(widths[col], display_width(row[col]));
+      const auto width = std::min(display_width(row[col]), detail::display_text_limit);
+      widths[col] = std::max(widths[col], width);
     }
   }
   const auto write_row = [&](const Names &row) {
     for (std::size_t col = 0; col < row.size(); ++col) {
       output << row[col];
       if (col + 1 != row.size()) {
-        output << std::string(widths[col] - display_width(row[col]) + 2, ' ');
+        // A long value can extend past the column without padding every other row to match it.
+        const auto width = std::min(display_width(row[col]), widths[col]);
+        output << std::string(widths[col] - width + 2, ' ');
       }
     }
     output << '\n';
@@ -483,8 +577,21 @@ void print_hops(std::ostream &output, const Result &result) {
   }
 }
 
+void print_truncation(std::ostream &errors, const Result &result, std::string_view label) {
+  if (result.truncated) {
+    if (!label.empty()) {
+      errors << label << ": ";
+    }
+    if (result.rows.empty()) {
+      errors << "No rows shown because the first row exceeds the result size limit.\n";
+    } else {
+      errors << "Showing the first " << result.rows.size() << " rows.\n";
+    }
+  }
+}
+
 void print_result(std::ostream &output, std::ostream &errors, const Result &result,
-                  TraceFormat format) {
+                  TraceFormat format, std::string_view label = {}) {
   if (result.trace && format == TraceFormat::tree) {
     print_tree(output, result);
   } else if (result.cross_trace) {
@@ -492,13 +599,130 @@ void print_result(std::ostream &output, std::ostream &errors, const Result &resu
   } else {
     print_table(output, result);
   }
-  if (result.truncated) {
-    if (result.rows.empty()) {
-      errors << "No rows shown because the first row exceeds the result size limit.\n";
+  print_truncation(errors, result, label);
+}
+
+std::string json_string(std::string_view text) {
+  constexpr std::string_view hex = "0123456789abcdef";
+  const auto valid_text = detail::valid_utf8(text)
+                              ? std::string(text)
+                              : detail::display_text(text, std::numeric_limits<std::size_t>::max());
+  std::string quoted = "\"";
+  for (const unsigned char byte : valid_text) {
+    if (byte == '"' || byte == '\\') {
+      quoted += '\\';
+      quoted += static_cast<char>(byte);
+    } else if (byte < 0x20) {
+      quoted += "\\u00";
+      quoted += hex[byte >> 4];
+      quoted += hex[byte & 0xf];
     } else {
-      errors << "Showing the first " << result.rows.size() << " rows.\n";
+      quoted += static_cast<char>(byte);
     }
   }
+  return quoted + '"';
+}
+
+void print_status_json(std::ostream &output, std::size_t index, const PackQuery &query,
+                       const PackOutcome &outcome) {
+  output << R"({"type":"query","id":)" << json_string(pack_query_id(query, index)) << R"(,"index":)"
+         << index + 1 << R"(,"status":)" << json_string(pack_status_name(pack_status(outcome)));
+  if (query.source.empty()) {
+    output << R"(,"source":null,"line":null)";
+  } else {
+    output << R"(,"source":)" << json_string(query.source) << R"(,"line":)" << query.line;
+  }
+  if (const auto *result = std::get_if<Result>(&outcome)) {
+    output << R"(,"rows":)" << result->rows.size();
+  } else {
+    output << R"(,"rows":null,"error":)" << json_string(std::get<std::string>(outcome));
+  }
+  output << "}\n" << std::flush;
+}
+
+std::string query_label(std::size_t index, const PackQuery &query) {
+  auto label = "Query " + std::to_string(index + 1);
+  if (!query.id.empty()) {
+    label += " [" + query.id + ']';
+  }
+  if (!query.source.empty()) {
+    label +=
+        " (" + detail::display_text(query.source, 200) + ':' + std::to_string(query.line) + ')';
+  }
+  return label;
+}
+
+void print_pack_outcome(std::ostream &output, std::ostream &errors, const Options &options,
+                        std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
+  const auto label = query_label(index, query);
+  const auto *result = std::get_if<Result>(&outcome);
+  if (options.status_json) {
+    print_status_json(output, index, query, outcome);
+    if (result != nullptr) {
+      print_truncation(errors, *result, label);
+    }
+  } else {
+    if (index != 0) {
+      output << '\n';
+    }
+    output << "== " << label << " ==\n";
+    if (result != nullptr) {
+      print_result(output, errors, *result, options.format, label);
+      output << "Status: " << pack_status_name(pack_status(outcome)) << " (" << result->rows.size()
+             << " rows)\n";
+    } else {
+      output << "Status: error\n" << std::flush;
+    }
+  }
+  if (result == nullptr) {
+    errors << "error: " << label << ": "
+           << detail::display_text(std::get<std::string>(outcome), 300) << '\n';
+  }
+}
+
+int print_query_pack(QueryEngine &engine, const Options &options,
+                     const std::vector<PackQuery> &queries, const PackCoverage &coverage,
+                     std::ostream &output, std::ostream &errors) {
+  const bool complete = pack_coverage_complete(coverage);
+  if (options.status_json) {
+    output << R"({"type":"coverage","indexed_files":)" << coverage.indexed_files
+           << R"(,"parse_error_files":)" << coverage.parse_error_files
+           << R"(,"discovery_warnings":)" << coverage.discovery_warnings << R"(,"complete":)"
+           << (complete ? "true" : "false") << "}\n";
+  }
+  bool failed = options.strict && !complete;
+  if (failed) {
+    errors << "error: incomplete index (";
+    if (coverage.indexed_files == 0) {
+      errors << "no indexed source files, ";
+    }
+    errors << coverage.parse_error_files << " files with parse errors, "
+           << coverage.discovery_warnings << " discovery warnings)\n";
+  }
+  run_query_pack(engine, options.bindings, queries, options.jobs.value_or(1),
+                 [&](std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
+                   print_pack_outcome(output, errors, options, index, query, outcome);
+                   const auto status = pack_status(outcome);
+                   failed = failed || status == PackStatus::error ||
+                            (options.strict && status == PackStatus::truncated);
+                 });
+  return failed ? 1 : 0;
+}
+
+int query_pack(const std::filesystem::path &root, const Options &options,
+               const std::vector<PackQuery> &queries, std::ostream &output, std::ostream &errors) {
+  std::unique_ptr<QueryEngine> engine;
+  PackCoverage coverage;
+  {
+    std::ostringstream discovery;
+    auto files = discover(root, discovery);
+    const auto warnings = discovery.str();
+    errors << warnings;
+    coverage = pack_coverage(
+        files, static_cast<std::size_t>(std::count(warnings.begin(), warnings.end(), '\n')));
+    engine = std::make_unique<QueryEngine>(std::move(files));
+  }
+  return print_query_pack(*engine, options, queries, coverage, output, errors);
 }
 
 bool empty_sql(std::string_view text) {
@@ -553,8 +777,9 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
   return false;
 }
 
-int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istream &input,
-          std::ostream &output, std::ostream &errors, bool interactive) {
+int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
+          Bindings &bindings, TraceFormat format, std::istream &input, std::ostream &output,
+          std::ostream &errors, bool interactive, LineEditor *editor) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -563,7 +788,7 @@ int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istr
   const auto execute = [&](std::string_view sql) {
     if (!empty_sql(sql)) {
       try {
-        print_result(output, errors, engine.query(sql, bindings), format);
+        print_result(output, errors, engine->query(sql, bindings), format);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -574,16 +799,47 @@ int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istr
   }
   std::string pending;
   std::string line;
+  const LineCompleter complete = [&](std::string_view current, std::size_t cursor) {
+    LineCompletion line_result;
+    // The parser can see prior lines, but libedit can only replace the editable line.
+    if (cursor > current.size() || pending.size() + current.size() > 100'000) {
+      return line_result;
+    }
+    auto choices = sq::complete(pending + std::string(current), pending.size() + cursor,
+                                engine.get(), bindings);
+    if (choices.replace_begin < pending.size() || choices.replace_end < pending.size()) {
+      return line_result;
+    }
+    line_result.replace_begin = choices.replace_begin - pending.size();
+    line_result.replace_end = choices.replace_end - pending.size();
+    line_result.incomplete = choices.incomplete;
+    for (auto &item : choices.suggestions) {
+      line_result.suggestions.push_back({std::move(item.replacement), std::move(item.display)});
+    }
+    return line_result;
+  };
   for (;;) {
     if (empty_sql(pending)) {
       pending.clear();
     }
-    if (interactive) {
-      output << (pending.empty() ? "sourcequery> " : "   ...> ") << std::flush;
-    }
-    if (!std::getline(input, line)) {
+    const char *prompt = pending.empty() ? "sourcequery> " : "   ...> ";
+    const auto read_line = [&] {
+      if (editor) {
+        output.flush();
+        return editor->read(prompt, line, complete);
+      }
+      if (interactive) {
+        output << prompt << std::flush;
+      }
+      if (std::getline(input, line)) {
+        return LineEditor::Status::line;
+      }
+      return input.bad() ? LineEditor::Status::error : LineEditor::Status::eof;
+    };
+    const auto status = read_line();
+    if (status != LineEditor::Status::line) {
       execute(pending);
-      if (input.bad()) {
+      if (status == LineEditor::Status::error) {
         fail("could not read shell input");
       }
       if (interactive) {
@@ -597,7 +853,21 @@ int shell(QueryEngine &engine, Bindings &bindings, TraceFormat format, std::istr
       continue;
     }
     const auto trimmed = trim(line);
+    if (editor && !trimmed.empty()) {
+      editor->remember(line);
+    }
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
+      if (trimmed == ".reload") {
+        try {
+          auto replacement = std::make_unique<QueryEngine>(discover(root, errors));
+          engine.swap(replacement);
+        } catch (const std::exception &error) {
+          fail("could not reload index: " + std::string(error.what()));
+          continue;
+        }
+        output << "Index reloaded.\n";
+        continue;
+      }
       try {
         if (handle_command(bindings, format, trimmed, output)) {
           break;
@@ -637,6 +907,17 @@ bool valid_utf8(std::string_view text) {
   return true;
 }
 
+bool safe_terminal_text(std::string_view text) {
+  for (std::size_t i = 0; i < text.size();) {
+    const auto rune = utf8_at(text, i);
+    if (rune.size == 0 || is_terminal_control(rune.code)) {
+      return false;
+    }
+    i += rune.size;
+  }
+  return true;
+}
+
 std::string display_text(std::string_view text, std::size_t limit) {
   std::string result;
   std::size_t width = 0;
@@ -667,7 +948,7 @@ void diagnostic(std::ostream &errors, std::string_view level, std::string_view m
 } // namespace detail
 
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
-        bool interactive) {
+        bool interactive, LineEditor *editor) {
   Options options;
   try {
     options = parse_options(argc, argv);
@@ -680,31 +961,39 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.1\n";
+    output << "sourcequery 0.1.1\n";
     return 0;
   }
   try {
-    QueryEngine engine(discover(options.path, errors));
-    if (options.query) {
-      if (!detail::valid_utf8(*options.query)) {
+    const bool standalone = options.queries.size() == 1 && !options.queries.front().pack_file &&
+                            !options.strict && !options.status_json;
+    const auto queries = standalone ? std::vector<PackQuery>{} : expand_queries(options.queries);
+    if (standalone) {
+      const auto query = options.queries.front().value;
+      if (!detail::valid_utf8(query)) {
         throw QueryError("query must be valid UTF-8");
       }
-      print_result(output, errors, engine.query(*options.query, options.bindings), options.format);
+      if (const auto answer = QueryEngine::reference(query, options.bindings)) {
+        print_result(output, errors, *answer, options.format);
+        return 0;
+      }
+    }
+    const auto root = std::filesystem::canonical(options.path);
+    if (!queries.empty()) {
+      return query_pack(root, options, queries, output, errors);
+    }
+    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
+    if (standalone) {
+      print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
+                   options.format);
       return 0;
     }
-    return shell(engine, options.bindings, options.format, input, output, errors, interactive);
+    return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
+                 interactive, editor);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;
   }
 }
 
-int run(int argc, char **argv) {
-#ifdef _WIN32
-  const bool interactive = _isatty(_fileno(stdin)) != 0;
-#else
-  const bool interactive = isatty(STDIN_FILENO) != 0;
-#endif
-  return run(argc, argv, std::cin, std::cout, std::cerr, interactive);
-}
 } // namespace sq

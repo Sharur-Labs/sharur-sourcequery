@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string_view>
@@ -24,6 +25,7 @@ struct Alias {
 struct Binding {
   std::size_t scope_end;
   Origins origins;
+  int formal = 0;
 };
 
 class Bindings {
@@ -31,23 +33,18 @@ public:
   explicit Bindings(const std::vector<Parameter> &parameters) {
     for (const auto &parameter : parameters) {
       parameters_.emplace(parameter.position, &parameter);
-      bindings_[parameter.name].push_back({0, {{parameter.position, 0}}});
+      bindings_[parameter.name].push_back({0, {{parameter.position, 0}}, parameter.position});
     }
   }
 
   Origins origins(const Names &names, std::size_t offset, std::string_view target = {}) {
     Origins result;
     for (const auto &name : names) {
-      const auto binding = bindings_.find(name);
-      if (binding == bindings_.end()) {
+      const auto *binding = lookup(name, offset);
+      if (binding == nullptr) {
         continue;
       }
-      auto &stack = binding->second;
-      expire(stack, offset);
-      if (stack.empty()) {
-        continue;
-      }
-      for (const auto &[position, alias] : stack.back().origins) {
+      for (const auto &[position, alias] : binding->origins) {
         const std::string_view previous_name =
             alias == 0 ? parameters_.at(position)->name : aliases_[alias].name;
         const bool renamed = !target.empty() && target != previous_name;
@@ -77,6 +74,12 @@ public:
   }
 
   Flow make_flow(int position, const Argument &argument, std::size_t alias) const {
+    return {parameter(position), &argument, alias_names(alias)};
+  }
+
+  Parameter const *parameter(int position) const { return parameters_.at(position); }
+
+  Names alias_names(std::size_t alias) const {
     Names via;
     via.reserve(aliases_[alias].length);
     while (alias != 0) {
@@ -84,7 +87,17 @@ public:
       alias = aliases_[alias].previous;
     }
     std::reverse(via.begin(), via.end());
-    return {parameters_.at(position), &argument, std::move(via)};
+    return via;
+  }
+
+  const Binding *lookup(std::string_view name, std::size_t offset) {
+    const auto binding = bindings_.find(name);
+    if (binding == bindings_.end()) {
+      return nullptr;
+    }
+    auto &stack = binding->second;
+    expire(stack, offset);
+    return stack.empty() ? nullptr : &stack.back();
   }
 
 private:
@@ -97,6 +110,46 @@ private:
   std::unordered_map<int, const Parameter *> parameters_;
   std::unordered_map<std::string_view, std::vector<Binding>> bindings_;
   std::vector<Alias> aliases_{{{}, 0, 0}};
+};
+
+class AssignmentWalk {
+public:
+  explicit AssignmentWalk(const Function &function,
+                          const std::vector<Assignment> &shadow_declarations = {})
+      : bindings(function.parameters) {
+    assignments_.reserve(function.assignments.size() + shadow_declarations.size());
+    for (const auto &shadow : shadow_declarations) {
+      assignments_.push_back(&shadow);
+    }
+    for (const auto &assignment : function.assignments) {
+      assignments_.push_back(&assignment);
+    }
+    std::stable_sort(assignments_.begin(), assignments_.end(), [](const auto *left, const auto *right) {
+      return left->offset < right->offset;
+    });
+  }
+
+  void advance(std::size_t offset) {
+    while (next_ < assignments_.size() && assignments_[next_]->offset <= offset) {
+      // Parallel assignment reads every right-hand side before writing any target.
+      const auto assignment_offset = assignments_[next_]->offset;
+      std::vector<std::pair<const Assignment *, Origins>> updates;
+      while (next_ < assignments_.size() && assignments_[next_]->offset == assignment_offset) {
+        const auto *assignment = assignments_[next_++];
+        auto origins = bindings.origins(assignment->identifiers, assignment_offset, assignment->name);
+        updates.emplace_back(assignment, std::move(origins));
+      }
+      for (auto &[assignment, origins] : updates) {
+        bindings.assign(*assignment, std::move(origins));
+      }
+    }
+  }
+
+  Bindings bindings;
+
+private:
+  std::vector<const Assignment *> assignments_;
+  std::size_t next_ = 0;
 };
 
 namespace fs = std::filesystem;
@@ -668,14 +721,6 @@ std::vector<Flow> flows(const Function &function) {
   if (function.parameters.empty() || function.calls.empty()) {
     return {};
   }
-  std::vector<const Assignment *> assignments;
-  assignments.reserve(function.assignments.size());
-  for (const auto &assignment : function.assignments) {
-    assignments.push_back(&assignment);
-  }
-  std::stable_sort(assignments.begin(), assignments.end(), [](const auto *left, const auto *right) {
-    return left->offset < right->offset;
-  });
   std::vector<const Argument *> arguments;
   for (const auto &call : function.calls) {
     for (const auto &argument : call.arguments) {
@@ -686,45 +731,96 @@ std::vector<Flow> flows(const Function &function) {
     return left->offset < right->offset;
   });
 
-  Bindings bindings(function.parameters);
+  AssignmentWalk walk(function);
   std::vector<Flow> result;
-  auto next = assignments.begin();
   for (const auto *argument : arguments) {
-    while (next != assignments.end() && (*next)->offset <= argument->offset) {
-      // A parallel assignment reads every right-hand side before writing its targets.
-      const auto offset = (*next)->offset;
-      std::vector<std::pair<const Assignment *, Origins>> updates;
-      while (next != assignments.end() && (*next)->offset == offset) {
-        const auto *assignment = *next++;
-        auto origins = bindings.origins(assignment->identifiers, offset, assignment->name);
-        updates.emplace_back(assignment, std::move(origins));
-      }
-      for (auto &[assignment, origins] : updates) {
-        bindings.assign(*assignment, std::move(origins));
-      }
-    }
+    walk.advance(argument->offset);
     for (const auto &[position, alias] :
-         bindings.origins(argument->identifiers, argument->offset)) {
-      result.push_back(bindings.make_flow(position, *argument, alias));
+         walk.bindings.origins(argument->identifiers, argument->offset)) {
+      result.push_back(walk.bindings.make_flow(position, *argument, alias));
     }
   }
   return result;
 }
 
-std::vector<Link> links(const std::vector<SourceFile> &files) {
+void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite> &references,
+                            const std::vector<Assignment> &shadow_declarations) {
+  if (references.empty()) {
+    return;
+  }
+  AssignmentWalk walk(function, shadow_declarations);
+  // Call ranges are in source order, with outer calls preceding nested calls
+  // at the same offset. The innermost call owns references in its arguments.
+  std::vector<std::size_t> enclosing_calls;
+  std::size_t next_call = 0;
+  for (const auto &reference : references) {
+    walk.advance(reference.offset);
+    const auto *binding = walk.bindings.lookup(reference.name, reference.offset);
+    if (binding == nullptr || (binding->formal == 0 && binding->origins.empty())) {
+      continue;
+    }
+    while (!enclosing_calls.empty() &&
+           function.calls[enclosing_calls.back()].end_offset <= reference.offset) {
+      enclosing_calls.pop_back();
+    }
+    while (next_call < function.calls.size() && function.calls[next_call].offset <= reference.offset) {
+      if (function.calls[next_call].end_offset > reference.offset) {
+        enclosing_calls.push_back(next_call);
+      }
+      ++next_call;
+    }
+    std::optional<ArgumentSite> site;
+    if (!enclosing_calls.empty()) {
+      const auto call_index = enclosing_calls.back();
+      const auto &arguments = function.calls[call_index].arguments;
+      const auto next = std::upper_bound(arguments.begin(), arguments.end(), reference.offset,
+                                         [](std::size_t offset, const Argument &argument) {
+                                           return offset < argument.offset;
+                                         });
+      if (next != arguments.begin()) {
+        const auto argument = std::prev(next);
+        if (reference.offset - argument->offset < argument->text.size()) {
+          site = ArgumentSite{call_index, static_cast<std::size_t>(argument - arguments.begin())};
+        }
+      }
+    }
+    const auto append = [&](int position, std::size_t alias) {
+      const auto index = walk.bindings.parameter(position) - function.parameters.data();
+      function.parameter_uses.push_back({static_cast<std::size_t>(index), reference.line,
+                                         reference.column, site, walk.bindings.alias_names(alias)});
+    };
+    if (binding->formal != 0) {
+      append(binding->formal, 0);
+    }
+    for (const auto &[position, alias] : binding->origins) {
+      if (position != binding->formal) {
+        append(position, alias);
+      }
+    }
+  }
+}
+
+void visit_links(const std::vector<SourceFile> &files,
+                 const std::function<void(const Link &)> &visit,
+                 const CallTargetVisitor &target) {
   const Resolver resolver(files);
   std::unordered_map<const Function *, Signature> signatures;
-  std::vector<Link> result;
   for (const auto &file : files) {
     for (const auto &caller : file.functions) {
       for (const auto &call : caller.calls) {
-        if (call.arguments.empty()) {
+        if (call.arguments.empty() && !target) {
           continue;
         }
         const auto resolution = resolver.resolve(file, caller, call);
+        if (target) {
+          target(call, resolution.function);
+        }
+        if (call.arguments.empty()) {
+          continue;
+        }
         if (resolution.function == nullptr) {
           for (const auto &argument : call.arguments) {
-            result.push_back({&argument, nullptr, resolution.status});
+            visit({&argument, nullptr, resolution.status});
           }
           continue;
         }
@@ -733,12 +829,17 @@ std::vector<Link> links(const std::vector<SourceFile> &files) {
         const auto parameters = signature.first->second.bind(call);
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];
-          result.push_back(
+          visit(
               {&call.arguments[index], parameter, parameter != nullptr ? "resolved" : "unmapped"});
         }
       }
     }
   }
+}
+
+std::vector<Link> links(const std::vector<SourceFile> &files) {
+  std::vector<Link> result;
+  visit_links(files, [&](const Link &link) { result.push_back(link); });
   return result;
 }
 } // namespace sq

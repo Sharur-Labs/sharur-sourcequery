@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, 'sharur-sq/**']
 
 permissions:
   contents: read
@@ -19,6 +19,9 @@ jobs:
         compiler: [g++, clang++]
     steps:
       - uses: actions/checkout@v7
+
+      - name: Install terminal editing headers
+        run: sudo apt-get update && sudo apt-get install -y libedit-dev
 
       - name: Build the binary
         run: make -j"$(nproc)" CXX=${{ matrix.compiler }}

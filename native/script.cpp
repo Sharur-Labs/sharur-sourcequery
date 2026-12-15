@@ -1,4 +1,5 @@
 #include "extract.hpp"
+#include "uses.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -265,6 +266,7 @@ public:
   }
 
   [[nodiscard]] bool python() const { return python_; }
+  [[nodiscard]] std::string_view source() const { return source_; }
 
 private:
   static bool comprehension(TSNode node) {
@@ -309,6 +311,31 @@ private:
 };
 int line(TSNode node) { return static_cast<int>(ts_node_start_point(node).row) + 1; }
 int column(TSNode node) { return static_cast<int>(ts_node_start_point(node).column) + 1; }
+
+std::optional<CallSite> result_call(TSNode value, const ScriptSyntax &syntax) {
+  value = unparenthesize(value);
+  if (!syntax.is_call(value) || ts_node_has_error(value)) {
+    return std::nullopt;
+  }
+  return CallSite{ts_node_start_byte(value), ts_node_end_byte(value)};
+}
+
+ReturnValue return_value(TSNode node, TSNode value, const ScriptSyntax &syntax) {
+  const auto offset = present(value) ? ts_node_start_byte(value) : ts_node_end_byte(node);
+  return {line(node),
+          column(node),
+          offset,
+          syntax.identifiers(value, node),
+          result_call(value, syntax),
+          lifecycle_syntax::branches(present(value) ? value : node),
+          ts_node_end_byte(present(value) ? value : node)};
+}
+
+void append_returns(Function &function, TSNode node, TSNode value, const ScriptSyntax &syntax) {
+  lifecycle_syntax::returned_expressions(value, [&](TSNode expression) {
+    function.returns.push_back(return_value(node, expression, syntax));
+  });
+}
 
 std::string parameter_kind(TSNode syntax, bool positional_only, bool keyword_only) {
   if (type(syntax) == "typed_parameter") {
@@ -402,6 +429,9 @@ std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax) {
     return std::nullopt;
   }
   Call result{syntax.text(callee), line(node), column(node), {}};
+  result.offset = ts_node_start_byte(node);
+  result.end_offset = ts_node_end_byte(node);
+  result.branches = lifecycle_syntax::branches(node);
   const auto arguments = field(node, "arguments");
   result.supported = !constructor && !ts_node_has_error(node) &&
                      type(arguments) != "template_string" && call_head(callee, syntax).has_value();
@@ -456,6 +486,15 @@ TSNode assignment_target(TSNode node) {
   return {};
 }
 
+TSNode javascript_lexical_scope(TSNode node) {
+  auto scope = ts_node_parent(node);
+  while (present(scope) &&
+         !is(scope, {"statement_block", "for_statement", "for_in_statement", "switch_body"})) {
+    scope = ts_node_parent(scope);
+  }
+  return scope;
+}
+
 void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax) {
   const auto target = assignment_target(node);
   if (!present(target) || type(node) == "as_pattern_target") {
@@ -468,11 +507,7 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
     value = field(node, "value");
     const auto declaration = ts_node_parent(node);
     if (type(declaration) == "lexical_declaration") {
-      auto scope = ts_node_parent(declaration);
-      while (present(scope) &&
-             !is(scope, {"statement_block", "for_statement", "for_in_statement", "switch_body"})) {
-        scope = ts_node_parent(scope);
-      }
+      const auto scope = javascript_lexical_scope(declaration);
       if (present(scope)) {
         scope_end = ts_node_end_byte(scope);
       }
@@ -495,14 +530,17 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   }
   const auto augmented =
       is(node, {"augmented_assignment", "augmented_assignment_expression", "update_expression"});
-  const auto references =
-      type(unparenthesize(target)) == "identifier" ? syntax.identifiers(value, node) : Names{};
+  const auto simple = type(unparenthesize(target)) == "identifier";
+  const auto references = simple ? syntax.identifiers(value, node) : Names{};
+  const auto call = simple && !augmented ? result_call(value, syntax) : std::nullopt;
+  const auto branches = lifecycle_syntax::branches(node);
   for (auto name : syntax.bindings(target)) {
     auto inputs = references;
     if (augmented && std::find(inputs.begin(), inputs.end(), name) == inputs.end()) {
       inputs.insert(inputs.begin(), name);
     }
-    records.push_back({std::move(name), std::move(inputs), ts_node_end_byte(owner), scope_end});
+    records.push_back({std::move(name), std::move(inputs), ts_node_end_byte(owner), scope_end,
+                       line(target), column(target), call, branches});
   }
 }
 
@@ -533,7 +571,14 @@ void implicit_bindings(std::vector<Assignment> &records, TSNode node, const Scri
   }
   if (present(target) && present(start)) {
     for (auto name : syntax.bindings(target)) {
-      records.push_back({std::move(name), {}, ts_node_end_byte(start), scope_end});
+      records.push_back({std::move(name),
+                         {},
+                         ts_node_end_byte(start),
+                         scope_end,
+                         line(target),
+                         column(target),
+                         std::nullopt,
+                         lifecycle_syntax::branches(node)});
     }
   }
 }
@@ -664,10 +709,76 @@ std::vector<std::string> binding_names(TSNode node, const ScriptSyntax &syntax) 
   return names;
 }
 
+bool script_parameter_read(TSNode node, std::string_view name, bool target,
+                           const ScriptSyntax &syntax) {
+  const auto reference = node;
+  auto parent = ts_node_parent(node);
+  if (target) {
+    while (type(parent) == "parenthesized_expression") {
+      parent = ts_node_parent(parent);
+    }
+    if (!is(parent, {"augmented_assignment", "augmented_assignment_expression", "update_expression"})) {
+      return false;
+    }
+  }
+  for (; present(parent) && !is(parent, {"block", "statement_block"}) &&
+         !syntax.nested_scope(parent);
+       node = parent, parent = ts_node_parent(parent)) {
+    if (ts_node_eq(node, field(parent, "type")) ||
+        ts_node_eq(node, field(parent, "type_arguments")) ||
+        ts_node_eq(node, field(parent, "attribute")) ||
+        is(parent, {"global_statement", "nonlocal_statement", "import_statement",
+                    "import_from_statement", "type_annotation", "case_pattern"})) {
+      return false;
+    }
+    if ((is(parent, {"keyword_argument", "named_expression", "variable_declarator"}) &&
+         ts_node_eq(node, field(parent, "name"))) ||
+        (is(parent, {"for_in_clause", "for_in_statement", "for_statement", "pair_pattern",
+                     "assignment_pattern", "object_assignment_pattern"}) &&
+         ts_node_eq(node, field(parent, "left"))) ||
+        ts_node_eq(node, field(parent, "alias"))) {
+      return false;
+    }
+    if (is(parent, {"jsx_opening_element", "jsx_self_closing_element", "jsx_closing_element"}) &&
+        ts_node_eq(node, field(parent, "name"))) {
+      return false;
+    }
+  }
+  if (syntax.python()) {
+    const auto shadowed = syntax.comprehension_bindings(reference);
+    return std::find(shadowed.begin(), shadowed.end(), name) == shadowed.end();
+  }
+  return true;
+}
+
+void javascript_shadows(std::vector<Assignment> &shadows, TSNode node, const ScriptSyntax &syntax) {
+  auto target = TSNode{};
+  auto scope = TSNode{};
+  if (type(node) == "variable_declarator" && type(ts_node_parent(node)) == "lexical_declaration") {
+    target = field(node, "name");
+    scope = javascript_lexical_scope(ts_node_parent(node));
+  } else if (type(node) == "for_in_statement" && is(field(node, "kind"), {"const", "let"})) {
+    target = field(node, "left");
+    scope = node;
+  } else if (is(node, {"class_declaration", "abstract_class_declaration", "function_declaration",
+                       "generator_function_declaration"})) {
+    target = field(node, "name");
+    scope = javascript_lexical_scope(node);
+  }
+  if (present(scope)) {
+    for (auto name : syntax.bindings(target)) {
+      shadows.push_back({std::move(name), {}, ts_node_start_byte(scope), ts_node_end_byte(scope)});
+    }
+  }
+}
+
 void collect_function(Function &function, TSNode declaration, TSNode body, bool module_scope,
                       const ScriptSyntax &syntax) {
   std::unordered_set<std::string> local_names;
   parameters(function, local_names, declaration, syntax);
+  if (type(declaration) == "arrow_function" && type(body) != "statement_block") {
+    append_returns(function, body, body, syntax);
+  }
   if (is(declaration, {"function_expression", "generator_function"})) {
     const auto inner = field(declaration, "name");
     if (present(inner)) {
@@ -675,12 +786,18 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     }
   }
   std::vector<std::string> heads;
+  std::vector<TSNode> possible_uses;
+  std::vector<Assignment> shadows;
   std::vector<TSNode> pending{body};
   while (!pending.empty()) {
     const auto node = pending.back();
     pending.pop_back();
     const auto locals = binding_names(node, syntax);
     local_names.insert(locals.begin(), locals.end());
+    if (!function.parameters.empty() && !syntax.python() &&
+        (!locals.empty() || type(node) == "for_in_statement")) {
+      javascript_shadows(shadows, node, syntax);
+    }
     const auto earlier = function.assignments.size();
     implicit_bindings(function.assignments, node, syntax);
     for (auto index = earlier; index < function.assignments.size(); ++index) {
@@ -688,6 +805,9 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     }
     if (syntax.nested_scope(node)) {
       continue;
+    }
+    if (!function.parameters.empty() && is(node, {"identifier", "shorthand_property_identifier"})) {
+      possible_uses.push_back(node);
     }
     if (syntax.is_call(node)) {
       if (auto call = make_call(node, syntax)) {
@@ -701,11 +821,23 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
       }
     } else {
       assignments(function.assignments, node, syntax);
+      if (type(node) == "return_statement") {
+        append_returns(function, node, first_child(node), syntax);
+      }
     }
     append_children(pending, node);
   }
   std::stable_sort(function.assignments.begin(), function.assignments.end(),
                    [](const auto &a, const auto &b) { return a.offset < b.offset; });
+  if (!possible_uses.empty()) {
+    ParameterReferences references(function, syntax.source());
+    for (const auto node : possible_uses) {
+      references.add(node, [&](std::string_view name, bool target) {
+        return script_parameter_read(node, name, target, syntax);
+      });
+    }
+    references.resolve(function, shadows);
+  }
   for (std::size_t index = 0; index < function.calls.size(); ++index) {
     auto &call = function.calls[index];
     call.supported = call.supported && module_scope && local_names.count(heads[index]) == 0;

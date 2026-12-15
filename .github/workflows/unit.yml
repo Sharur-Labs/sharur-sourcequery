@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, 'sharur-sq/**']
 
 permissions:
   contents: read
@@ -15,6 +15,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+
+      - name: Install terminal editing headers
+        run: sudo apt-get update && sudo apt-get install -y libedit-dev
 
       - name: Build the unit tests
         id: build
@@ -32,3 +35,6 @@ jobs:
       - name: Run native_test
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: build/tests/unit/native_test
+
+      - name: Check navigation and REPL workflows
+        run: make -j"$(nproc)" benchmark

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,22 @@ namespace sq {
 // Source lines, UTF-8 byte columns and positions are one-based.
 // Offsets are zero-based byte indices, and end offsets are exclusive.
 using Names = std::vector<std::string>;
+
+struct CallSite {
+  std::size_t offset, end_offset;
+};
+
+struct BranchArm {
+  std::size_t control_offset, offset, end_offset;
+  int line, column;
+  std::string label;
+  std::size_t exhaustive_arms = 0;
+};
+
+using BranchPath = std::vector<BranchArm>;
+
+// Empty defaults on the added collections preserve existing partial aggregate
+// initializers under -Wmissing-field-initializers.
 
 struct Parameter {
   std::string name;
@@ -28,12 +45,34 @@ struct Call {
   int line = 0, column = 0;
   std::vector<Argument> arguments;
   bool supported = true; // false for dynamic calls or locally shadowed callees
+  std::size_t offset = 0, end_offset = 0;
+  BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Assignment {
   std::string name;
   Names identifiers;
   std::size_t offset = 0,
               scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
+  int line = 0, column = 0;
+  std::optional<CallSite> result_call = std::nullopt;
+  BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
+};
+struct ReturnValue {
+  int line, column;
+  std::size_t offset;
+  Names identifiers;
+  std::optional<CallSite> result_call;
+  BranchPath branches;
+  std::size_t end_offset = 0;
+};
+struct ArgumentSite {
+  std::size_t call, argument; // indices within the enclosing function
+};
+struct ParameterUse {
+  std::size_t parameter; // index within the enclosing function
+  int line, column;
+  std::optional<ArgumentSite> argument;
+  Names via;
 };
 struct Function {
   std::string name;
@@ -41,10 +80,12 @@ struct Function {
   std::vector<Parameter> parameters;
   std::vector<Call> calls;
   std::vector<Assignment> assignments;
-  bool eligible = true;    // false for methods and nested definitions
-  bool file_local = false; // e.g. static in C
-  std::string scope;       // :: separated C++ or Rust scope
-  Names exports;           // JS/TS exported names including default
+  bool eligible = true;                  // false for methods and nested definitions
+  bool file_local = false;               // e.g. static in C
+  std::string scope;                     // :: separated C++ or Rust scope
+  Names exports;                         // JS/TS exported names including default
+  std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
+  std::vector<ParameterUse> parameter_uses = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding

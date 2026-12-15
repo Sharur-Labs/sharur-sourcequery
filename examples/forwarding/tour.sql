@@ -1,3 +1,8 @@
+-- Find definitions and inspect the sites that call frame.
+DEFINITIONS 'greet';
+CALLS TO 'frame';
+CALLS FROM 'greet' FILE 'compose.js';
+
 -- Choose the greet function in compose.js and inspect its local argument.
 TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
 

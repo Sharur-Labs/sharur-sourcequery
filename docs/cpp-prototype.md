@@ -1,7 +1,7 @@
 # Legacy C++ options
 
-The legacy CLI walks source directories and formats **SCF records** describing
-a function, its location and the symbols it uses. It builds and parses both
+The legacy C++ code includes a directory walker and a formatter for **SCF records** describing
+a function, its location and the symbols it uses. The CLI parses options for both
 modes. Generating SCF records from source code and running a server are planned.
 
 ## SCF output
@@ -74,9 +74,10 @@ as `Error: <message>` and the program exits with status 1.
 
 ## Building
 
-Use a C++17 compiler, a C11 compiler, GNU make and the SQLite development
-package (`libsqlite3-dev` on Debian and Ubuntu). To use a local installation,
-set `SQLITE_DIR` to a directory containing the header and library.
+Use a C++17 compiler, a C11 compiler, GNU make and the SQLite and libedit
+development packages (`libsqlite3-dev` and `libedit-dev` on Debian and Ubuntu).
+For a local SQLite installation, set `SQLITE_DIR` to a directory containing
+the header and library.
 
 `make native-deps` builds the Tree-sitter runtime and generated C parsers
 for all eight grammars. The first build fetches pinned sources, verifies the
@@ -108,8 +109,9 @@ Each C++ CI workflow has a script in `utils/` that runs the same steps locally:
 | `utils/run_smoke.sh` | Smoke tests (`smoke.yml`) | Builds the program and runs the smoke tests against it |
 | `utils/run_lint.sh` | Lint (`lint.yml`) | Runs `clang-tidy` with the rules in `.clang-tidy` |
 
-- **Unit tests** (`tests/unit/`) test `parse_args`, `walk_dir` and
-  `write_output_file` directly.
+- **Unit tests** (`tests/unit/`) cover CLI options, file handling, parsing,
+  value tracking, SQL execution and tree rendering. The unit workflow also
+  runs the synthetic navigation and reload benchmarks.
 - **Smoke tests** (`tests/smoke/`) run the real `build/sourcequery` binary
   with basic arguments and check its exit status and output.
 - **Lint** uses the check groups common to C++ projects (`bugprone`, `cert`,

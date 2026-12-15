@@ -1,11 +1,11 @@
 # Querying a local repository
 
 Build Sourcequery from the checkout with `make` using a C compiler, a
-C++17 compiler and the SQLite development package. Open a local directory
-with `build/sourcequery PATH`. The default directory is `.`. Use
+C++17 compiler and the SQLite and libedit development packages. Open a local
+directory with `build/sourcequery PATH`. The default directory is `.`. Use
 `build/sourcequery --help` to see the query options.
 
-Each invocation builds an in-memory index from source files. The index uses
+The shell and source queries build a temporary index from source files. The index uses
 relative paths with forward slashes and supports Python, JavaScript (including
 JSX), TypeScript, TSX, C, C++, Rust and Go. Extension matching is
 case-insensitive. Ambiguous `.h` headers use the C++ parser. Sourcequery skips
@@ -13,9 +13,77 @@ symlinks inside the index root and directories named `.git`, `.hg`, `.svn`,
 `.venv`, `venv`, `__pycache__`, `build`, `dist`, `node_modules` or
 `target`. The scan is based on these directory and extension rules. It
 reports and skips unreadable files, files larger than 4 MiB and source or
-paths with invalid UTF-8. Reopen the directory to index edits.
+paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
+It rescans the original directory and keeps named bindings. If the rebuild
+fails, the shell reports the error and keeps the previous index available.
 
-## Look up definitions and callers
+In an interactive terminal, press Tab to complete query keywords and dot
+commands. Try `LOC` for `LOCATE`, `OVERVIEW S` for `OVERVIEW SUMMARY` or
+`CALLS TO ` to see callee names from the current index. Text values such as
+relative paths and function names are inserted with single quotes. Type `:` in
+a text value position to complete a named text binding. For `LOCATE`, a prefix
+like `':na` completes an indexed parameter name. Type a longer prefix to narrow
+the suggestions on a large index.
+
+Long input wraps across rows in an interactive terminal. Use Left and Right
+to edit text, Ctrl+A and Ctrl+E to move to the start and end of the line, and Up
+and Down to recall previous input. History includes continuation lines and is
+available for the current session. Ctrl+D on an empty line closes the shell.
+Terminals with `TERM=dumb` use plain line input.
+
+## Run a query pack
+
+Use `--pack FILE` to run a UTF-8 script and label each result with its
+query number, script path and starting line. The pack accepts multiline
+statements, SQL comments and quotes. Separate queries with semicolons.
+The final statement can end at EOF. Dot commands such as `.reload`,
+`.format` and `.param` belong to the interactive shell.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql --jobs 2
+```
+
+Repeat `-q` or mix it with `--pack` to add queries in command-line order.
+Use `--param` to supply named bindings for the whole batch. All indexed
+queries use the same index generation, and `--jobs 1` through `--jobs 8`
+controls concurrency. Results and diagnostics are printed in input order
+regardless of scheduling. A single `-q` keeps its usual unlabeled output.
+
+Each result reports `ok`, `error`, or `truncated` and successful results
+include a row count. A failed query emits its labeled diagnostic and the
+remaining queries still run. The process exits with status 1 when a query
+fails, or when a pack cannot be read or parsed. Successful queries can
+return zero rows. The included pack reports index coverage and partial
+files alongside definition and call lookups so that those empty results
+can be interpreted in context. A pack file can contain up to 1 MiB of
+SQL, and a batch can contain up to 256 statements.
+
+Use `--strict` to also fail a batch when the index has no source files,
+parsing reported errors, discovery warned about skipped sources, or the
+engine truncated a result.
+Requested query limits still apply. The batch prints its available results
+even when strict checks fail.
+
+```sh
+build/sourcequery examples/greetings --pack examples/greetings/ci.sql \
+  --jobs 2 --strict --status-json
+```
+
+`--status-json` writes JSON Lines to stdout. The first record has
+`type: "coverage"` and reports indexed files, files with parse errors,
+discovery warnings and whether coverage is complete. Each following record
+has `type: "query"`, a stable `id`, a 1-based `index`, `source` and
+`line` when read from a pack, a `status`, and a row count. Query errors
+include error text and a null row count. The output contains statuses and
+counts. Human tables remain the default without `--status-json`, and
+diagnostics go to stderr in both modes.
+
+Place a `-- id: name` comment before a statement to give it a stable ID
+even if the script is reordered. IDs must be unique in a batch and use
+up to 64 letters, digits, dots, underscores or hyphens. Queries without
+explicit IDs get `query-1`, `query-2` and so on in input order.
+
+## Look up definitions and call sites
 
 The shell accepts read-only SQLite `SELECT` and `WITH` statements. Use
 `.schema` to inspect the available columns. Enter a complete statement with a
@@ -23,10 +91,75 @@ semicolon or continue it over multiple lines. You can run one statement with
 `-q`/`--query` or feed multiple UTF-8 statements into standard input.
 
 ```sh
-build/sourcequery examples/greetings < examples/greetings/tour.sql
+build/sourcequery examples/greetings < examples/greetings/navigation.sql
 ```
 
-List function definitions by name.
+`OVERVIEW` lists the indexed files and their function signatures. Each
+definition has one row with its path, language, line, byte column, name
+and parameter names in declaration order. `()` identifies a function with
+no indexed parameters. A file with no indexed definitions has one row with
+its path and language and `NULL` values for the definition fields. Rows are
+ordered by path, line and byte column.
+
+```text
+OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]
+OVERVIEW SUMMARY
+```
+
+`LANGUAGE` and `FILE` match the exact indexed language and index-relative
+path. `LIMIT` bounds the number of rows, and `OFFSET` skips rows after
+filtering and ordering. Both accept nonnegative integers. The engine caps
+each result at 1,000 rows and 8 MiB. For example, page with `OVERVIEW LIMIT
+100` and then `OVERVIEW LIMIT 100 OFFSET 100` against the same index.
+
+With `examples/forwarding` open, `OVERVIEW FILE 'compose.js';` lists `greet`
+with parameter `(name)`. Use those values in the next query.
+
+```sql
+OVERVIEW FILE 'compose.js';
+TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
+```
+
+`OVERVIEW SUMMARY` shows the file, definition, call-site and parse-error
+file counts for each indexed language. The forwarding example has four
+JavaScript files, four definitions, three call sites and no files with
+parse errors.
+
+These commands accept the same single-quoted values and named text bindings
+as `TRACE`.
+
+```text
+DEFINITIONS value [FILE value] [LIMIT n]
+CALLS TO value [FILE value] [LIMIT n]
+CALLS FROM value [FILE value] [LIMIT n]
+```
+
+`DEFINITIONS` lists every indexed definition with the exact function name.
+Each row has the path, start line and byte column, end line, and function
+name. In the forwarding example, `DEFINITIONS 'greet';` returns definitions
+in both `compose.js` and `preview.js`.
+
+`CALLS TO` selects call sites by exact written callee expression. In the
+forwarding example, `CALLS TO 'frame';` returns the sites in `preview.js`
+and `salutation.js`. `CALLS FROM` selects call sites by the exact name of
+their enclosing function. `CALLS FROM 'greet' FILE 'compose.js';` returns
+the call to `addSalutation` at `compose.js:5:12`. Both forms return one
+row per call site, even for calls with no arguments or several arguments.
+`CALL TO` and `CALL FROM` are aliases for their plural forms.
+Each row has the path, line and byte column of the call, its caller and
+its written callee expression. A query for `console.log` matches that
+spelling in the greetings example. A query for `log` returns no matches.
+These commands can match the same spelling at unrelated sites and leave
+aliases as written. Use `argument_links` or `TRACE` with `DEPTH` to inspect
+supported argument-to-parameter links.
+
+`FILE` selects the exact index-relative path holding the definition or call
+site. Paths must contain at least one character and be free of null bytes.
+Rows are ordered by path, line and byte column. `LIMIT` takes a nonnegative
+integer and bounds the number of rows returned.
+
+Use SQL to customize the result. For example, this query projects the
+location and name of each `greet` definition.
 
 ```sql
 SELECT files.path, functions.line, functions.name
@@ -36,23 +169,10 @@ WHERE functions.name = 'greet'
 ORDER BY files.path, functions.line;
 ```
 
-Find call sites for an exact callee expression and the enclosing function.
-
-```sql
-SELECT files.path, calls.line, functions.name AS caller, calls.callee
-FROM calls
-JOIN functions ON functions.id = calls.function_id
-JOIN files ON files.id = functions.file_id
-WHERE calls.callee = 'display'
-ORDER BY files.path, calls.line;
-```
-
-Calls store their callee expression as written, such as `display` or
-`console.log`. Exact name searches may return several definitions or call
-sites. To inspect an argument-to-parameter link, use `argument_links` or
-trace with `DEPTH`.
-
 ## Follow a named parameter into call arguments
+
+For a specific variable, argument or return location, use the [lifecycle query](lifecycle.md).
+
 
 ```text
 TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
@@ -155,21 +275,26 @@ their availability depends on the condition.
 JavaScript and TypeScript follow supported static imports with relative
 paths and named, default or namespace bindings. C and C++ use eligible
 free-function definitions and account for file-local names and ambiguity.
-Rust supports selected module paths and `use` bindings. Go resolves
-same-package functions and supported directory-relative package imports.
-Dynamic calls, arbitrary package resolution, overload selection and type
-inference are outside this model.
+Rust supports selected module paths and `use` bindings. For cross-file
+module hops, it looks for the nearest enclosing directory containing
+`main.rs` or `lib.rs` and skips hops whose crate ownership is ambiguous,
+such as modules beside both roots. Cargo target metadata is outside this
+model. Go resolves same-package functions and supported directory-relative
+package imports. Dynamic calls, arbitrary package resolution, overload
+selection and type inference are outside this model.
 
 ## Schema
 
 | Table | Important columns |
 | --- | --- |
 | `files` | `id`, `path`, `language`, `has_errors` |
+| `language_totals` | `language`, `files`, `definitions`, `call_sites`, `files_with_parse_errors` |
 | `functions` | `id`, `file_id`, `name`, `line`, `column`, `end_line` |
 | `parameters` | `id`, `function_id`, `name`, `position`, `line`, `column` |
 | `calls` | `id`, `function_id`, `callee`, `line`, `column` |
 | `arguments` | `id`, `call_id`, `text`, `position`, `line`, `column`, `offset` |
 | `argument_links` | `argument_id`, `target_parameter_id`, `status` |
+| `parameter_uses` | `parameter_id`, `argument_id`, `line`, `column`, `via` |
 | `flows` | `path`, `language`, `function_name`, `function_line`, `parameter`, `parameter_position`, `callee`, `call_line`, `argument`, `argument_position`, `via`, `file_id`, `function_id`, `parameter_id`, `call_id`, `argument_id` |
 
 IDs apply to a single index. Lines, byte columns and parameter or argument
@@ -199,3 +324,98 @@ Add `WHERE`, `ORDER BY` and `LIMIT` to narrow large results.
 utils/run_unit.sh
 utils/run_smoke.sh
 ```
+
+## Look up an API by name
+
+Use `DANGEROUS` for an offline reference on a known API. In the shell, enter
+one exact, case-sensitive name as a single-quoted string or a text binding.
+
+```sql
+DANGEROUS 'snprintf';
+DANGEROUS 'dangerouslySetInnerHTML';
+```
+
+The result explains a risk, suggests a migration, lists cases to test and
+links to documentation. For example, a bounded formatting call can still
+truncate output. The React prop `dangerouslySetInnerHTML` has its own entry
+and accepts the alias `dangerousinnerhtml`. The DOM property `innerHTML`
+has different semantics.
+
+A one-shot lookup skips indexing, even if a path was supplied.
+
+```sh
+build/sourcequery --param api=strcpy -q 'DANGEROUS :api'
+```
+
+This is a curated reference. A match says nothing about how a particular
+project uses the API. An unknown name returns a coverage note.
+
+## Look up a source location
+
+`LOCATE ':name'` and `LOCATE 'name'` find uses of the exact, case-sensitive
+formal parameter `name` across indexed functions. `LOCATE :parameter` reads
+the name from a text binding, such as `--param parameter=name`.
+
+For example, start `build/sourcequery examples/greetings` and enter
+
+```sql
+LOCATE ':name';
+```
+
+Each row gives the index-relative path, one-based source line and UTF-8 byte
+column of the identifier, its enclosing function, and the formal parameter.
+When an identifier occurs in an indexed call argument, the row includes the
+written callee and one-based argument position of the innermost call. Repeated
+identifiers in the same argument have separate rows. Reads such as conditions,
+return expressions, and use as a callee have null call and argument fields.
+`via` shows the local assignment chain when a use refers to the parameter
+through an alias. Direct references have an empty `via` field.
+
+The lookup covers recognized identifier uses in indexed function bodies and
+follows the parser's local binding and assignment model. Function signatures,
+outer parameter captures in nested functions, unindexed calls and macro
+expansions, and cross-function alias tracking are outside that model. Alias
+tracking follows source order and does not establish which branch executes.
+The ordinary query result limits apply.
+
+`LOCATE value LINE n` lists indexed functions whose source ranges contain
+line `n`, including nested definitions. It reports one row per argument
+for calls that start on that line. Calls without arguments have null
+argument columns. Containing functions without calls on the line have
+null call and argument columns.
+
+Use a single-quoted exact path relative to the index root, or a named text
+binding such as `:path`. Lines are positive decimal integers starting at 1.
+For example, start `build/sourcequery examples/greetings` and enter the
+following statement.
+
+```sql
+LOCATE 'py/greetings.py' LINE 7;
+```
+
+The result includes the path, function name, start line and byte column,
+end line, callee, the call's start line and byte column, and the argument
+position and text.
+
+## Index storage and parallel readers
+
+Sourcequery builds one index per session. The engine keeps small indexes in
+memory. With 10,000 or more files, 100,000 or more combined function,
+parameter, parameter use, call and argument rows, or 8 MiB of argument text, it builds a
+SQLite file in a private temporary directory. Set `TMPDIR` to a trusted
+directory with enough disk space. The temporary database includes source
+excerpts and paths. The last connection removes the database on normal
+shutdown. A crash or forced termination can leave a `sourcequery-XXXXXX`
+directory behind. Consider this when working with confidential sources.
+
+Native clients can call `QueryEngine::reader()` before starting worker threads.
+Use one connection per worker. Each reader has independent named bindings,
+a fresh execution budget per query and the same read-only rules. Small
+in-memory indexes are copied into worker connections. Larger indexes share
+one disk file. Readers keep their snapshot alive even if the original engine
+closes or the application reloads the repository. Use a thread-safe SQLite build.
+
+Parsing and link resolution still use memory during index construction.
+The disk threshold limits SQLite storage pressure and does not bound overall
+peak memory. A database size threshold alone cannot demonstrate support for
+a repository the size of Chromium.

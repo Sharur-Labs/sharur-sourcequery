@@ -2,10 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -15,6 +18,32 @@ struct Invocation {
   int status;
   std::string output;
   std::string errors;
+};
+
+class InputWithEdit : public std::streambuf {
+public:
+  InputWithEdit(std::string before, std::function<void()> edit, std::string after)
+      : segments_{std::move(before), std::move(after)}, edit_(std::move(edit)) {}
+
+private:
+  int_type underflow() override {
+    if (next_ == segments_.size()) {
+      return traits_type::eof();
+    }
+    if (next_ == 1) {
+      edit_();
+    }
+    auto &segment = segments_[next_++];
+    if (segment.empty()) {
+      return traits_type::eof();
+    }
+    setg(segment.data(), segment.data(), segment.data() + segment.size());
+    return traits_type::to_int_type(segment.front());
+  }
+
+  std::array<std::string, 2> segments_;
+  std::function<void()> edit_;
+  std::size_t next_ = 0;
 };
 
 class NativeCliTest : public ::testing::Test {
@@ -35,12 +64,16 @@ protected:
   }
 
   Invocation invoke(std::vector<std::string> arguments, const std::string &script = {}) const {
+    std::istringstream input(script);
+    return invoke(std::move(arguments), input);
+  }
+
+  Invocation invoke(std::vector<std::string> arguments, std::istream &input) const {
     arguments.insert(arguments.begin(), {"sourcequery", root_.string()});
     std::vector<char *> argv;
     for (auto &argument : arguments) {
       argv.push_back(argument.data());
     }
-    std::istringstream input(script);
     std::ostringstream output;
     std::ostringstream errors;
     const auto status = sq::run(static_cast<int>(argv.size()), argv.data(), input, output, errors);
@@ -75,8 +108,134 @@ TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
 
   const auto version = invoke({"--version"});
   EXPECT_EQ(version.status, 0);
-  EXPECT_EQ(version.output, "sourcequery 0.1\n");
+  EXPECT_EQ(version.output, "sourcequery 0.1.1\n");
   EXPECT_TRUE(version.errors.empty());
+}
+
+TEST_F(NativeCliTest, PacksAndRepeatedQueriesReportOrderedResultsAndFailures) {
+  write("card.js", "function browse(label) { return label; }\n");
+  write("checks pack.sql", "-- comment with a semicolon;\n"
+                           "SELECT\n"
+                           "  :label || ';tail' AS packed;\n"
+                           "SELECT missing FROM files;\n"
+                           "SELECT path FROM files WHERE 0\n");
+  const auto pack = (root_ / "checks pack.sql").string();
+  const auto result = invoke({"--query", "SELECT 'first' AS initial", "--pack", pack, "--jobs", "3",
+                              "--param", "label=bound", "-q", "SELECT 'after' AS last"});
+  EXPECT_EQ(result.status, 1);
+  const auto first = result.output.find("== Query 1 ==\n");
+  const auto packed = result.output.find("== Query 2 (" + pack + ":2) ==\n");
+  const auto failed = result.output.find("== Query 3 (" + pack + ":4) ==\nStatus: error\n");
+  const auto empty = result.output.find("== Query 4 (" + pack + ":5) ==\n");
+  const auto last = result.output.find("== Query 5 ==\n");
+  ASSERT_NE(first, std::string::npos);
+  ASSERT_NE(packed, std::string::npos);
+  ASSERT_NE(failed, std::string::npos);
+  ASSERT_NE(empty, std::string::npos);
+  ASSERT_NE(last, std::string::npos);
+  EXPECT_LT(first, packed);
+  EXPECT_LT(packed, failed);
+  EXPECT_LT(failed, empty);
+  EXPECT_LT(empty, last);
+  EXPECT_NE(result.output.find("bound;tail"), std::string::npos);
+  EXPECT_NE(result.output.find("Status: ok (0 rows)"), std::string::npos);
+  EXPECT_NE(result.output.find("after"), std::string::npos);
+  EXPECT_NE(result.errors.find("error: Query 3 (" + pack + ":4):"), std::string::npos);
+  EXPECT_NE(result.errors.find("missing"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, RejectsPackShellCommandsAndInvalidJobCounts) {
+  write("unsafe.sql", "SELECT 7;\n  .quit\n");
+  const auto rejected = invoke({"--pack", (root_ / "unsafe.sql").string()});
+  EXPECT_EQ(rejected.status, 1);
+  EXPECT_TRUE(rejected.output.empty());
+  EXPECT_NE(rejected.errors.find("unsafe.sql:2: shell commands are not allowed"),
+            std::string::npos);
+
+  const auto jobs = invoke({"--jobs=9", "-q", "SELECT 1"});
+  EXPECT_EQ(jobs.status, 2);
+  EXPECT_NE(jobs.errors.find("jobs must be between 1 and 8"), std::string::npos);
+  EXPECT_EQ(invoke({"--jobs", "2"}).status, 2);
+}
+
+TEST_F(NativeCliTest, StandaloneQueryKeepsPlainOutput) {
+  const auto standalone = invoke({"--jobs", "2", "-q", "SELECT 3 AS value"});
+  EXPECT_EQ(standalone.status, 0) << standalone.errors;
+  EXPECT_EQ(standalone.output, "value\n-----\n3\n");
+}
+
+TEST_F(NativeCliTest, JsonStatusesKeepIdsCoverageAndZeroRowSuccessDistinct) {
+  write("card.js", "function browse(label) { return label; }\n");
+  write("statuses pack.sql", "-- id: inventory\nSELECT path FROM files;\n"
+                             "-- id: invalid\nSELECT missing FROM files;\n"
+                             "-- id: empty\nSELECT path FROM files WHERE 0;\n");
+  const auto path = (root_ / "statuses pack.sql").string();
+  const auto serial = invoke({"--pack", path, "--status-json", "--jobs", "1"});
+  const auto parallel = invoke({"--pack", path, "--status-json", "--jobs", "3"});
+  EXPECT_EQ(serial.status, 1);
+  EXPECT_EQ(parallel.status, 1);
+  EXPECT_EQ(serial.output, parallel.output);
+  EXPECT_EQ(serial.errors, parallel.errors);
+  EXPECT_NE(
+      serial.output.find("{\"type\":\"coverage\",\"indexed_files\":1,"
+                         "\"parse_error_files\":0,\"discovery_warnings\":0,\"complete\":true}\n"),
+      std::string::npos);
+  EXPECT_NE(serial.output.find("\"id\":\"inventory\",\"index\":1,\"status\":\"ok\""),
+            std::string::npos);
+  EXPECT_NE(serial.output.find("\"id\":\"invalid\",\"index\":2,\"status\":\"error\""),
+            std::string::npos);
+  EXPECT_NE(serial.output.find("\"id\":\"empty\",\"index\":3,\"status\":\"ok\""),
+            std::string::npos);
+  EXPECT_NE(serial.output.find("\"line\":6,\"rows\":0}"), std::string::npos);
+  EXPECT_NE(serial.errors.find("error: Query 2 [invalid]"), std::string::npos);
+  EXPECT_EQ(serial.output.find("== Query"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, StrictModeReportsIncompleteIndexButKeepsSuccessfulQueryStatus) {
+  write("partial.py", "def broken(:\n  pass\n");
+  write("skipped.js", std::string(1, static_cast<char>(0xff)));
+  const auto result = invoke({"--strict", "--status-json", "-q", "SELECT path FROM files WHERE 0"});
+  EXPECT_EQ(result.status, 1);
+  EXPECT_NE(
+      result.output.find("\"parse_error_files\":1,\"discovery_warnings\":1,\"complete\":false"),
+      std::string::npos);
+  EXPECT_NE(result.output.find("\"id\":\"query-1\",\"index\":1,\"status\":\"ok\""),
+            std::string::npos);
+  EXPECT_NE(result.output.find("\"rows\":0"), std::string::npos);
+  EXPECT_NE(result.errors.find("incomplete index"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, StrictModeRejectsAnEmptyIndexWhileNonstrictKeepsTheResult) {
+  write("checks.sql", "-- id: coverage-check\nSELECT path FROM files;\n");
+  const auto path = (root_ / "checks.sql").string();
+  const auto nonstrict = invoke({"--status-json", "--pack", path});
+  const auto strict = invoke({"--strict", "--status-json", "--pack", path});
+  EXPECT_EQ(nonstrict.status, 0);
+  EXPECT_EQ(strict.status, 1);
+  EXPECT_EQ(nonstrict.output, strict.output);
+  EXPECT_NE(strict.output.find("\"indexed_files\":0,\"parse_error_files\":0,"
+                               "\"discovery_warnings\":0,\"complete\":false"),
+            std::string::npos);
+  EXPECT_NE(strict.output.find("\"id\":\"coverage-check\",\"index\":1,\"status\":\"ok\""),
+            std::string::npos);
+  EXPECT_NE(strict.output.find("\"rows\":0"), std::string::npos);
+  EXPECT_NE(strict.errors.find("no indexed source files"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, StrictModeRejectsResultTruncationButAllowsExplicitLimits) {
+  write("card.js", "function browse(label) { return label; }\n");
+  const std::string large = "WITH RECURSIVE seq(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM seq "
+                            "WHERE x<1001) SELECT x FROM seq";
+  const auto nonstrict = invoke({"--status-json", "-q", large});
+  EXPECT_EQ(nonstrict.status, 0);
+  const auto strict = invoke({"--strict", "--status-json", "-q", large});
+  EXPECT_EQ(strict.status, 1);
+  EXPECT_NE(strict.output.find("\"status\":\"truncated\""), std::string::npos);
+  EXPECT_NE(strict.output.find("\"rows\":1000"), std::string::npos);
+  const auto limited = invoke({"--strict", "--status-json", "-q", large + " LIMIT 0"});
+  EXPECT_EQ(limited.status, 0);
+  EXPECT_NE(limited.output.find("\"status\":\"ok\""), std::string::npos);
+  EXPECT_NE(limited.output.find("\"rows\":0"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, PipedStatementsAndBindings) {
@@ -94,12 +253,69 @@ TEST_F(NativeCliTest, PipedStatementsAndBindings) {
   EXPECT_NE(result.output.find("[FILE value] [TO value] [DEPTH n]"), std::string::npos);
   EXPECT_NE(result.output.find("TRACE PARAMETER 'name' IN 'greet' TO 'display';"),
             std::string::npos);
+  EXPECT_NE(result.output.find("LOCATE value LINE n"), std::string::npos);
+  EXPECT_NE(result.output.find(".reload"), std::string::npos);
   EXPECT_NE(result.output.find(".format tree|classic"), std::string::npos);
   EXPECT_NE(result.output.find("blue;berry;pie  43"), std::string::npos);
   EXPECT_NE(result.output.find("second"), std::string::npos);
   EXPECT_NE(result.output.find("title = blue;berry"), std::string::npos);
   EXPECT_EQ(result.output.find("ignored"), std::string::npos);
   EXPECT_EQ(result.output.find("sourcequery>"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, NavigationWorksInOneShotAndPipedModes) {
+  write_greetings();
+  const auto single = invoke(
+      {"--param", "name=greet", "--param", "path=compose.js", "-q", "CALLS FROM :name FILE :path"});
+  EXPECT_EQ(single.status, 0) << single.errors;
+  EXPECT_TRUE(single.errors.empty());
+  EXPECT_NE(single.output.find("compose.js"), std::string::npos);
+  EXPECT_NE(single.output.find("addSalutation"), std::string::npos);
+  EXPECT_EQ(single.output.find("preview.js"), std::string::npos);
+
+  const auto piped = invoke({}, ".param name=greet\n.param path=compose.js\n"
+                                "CALLS FROM :name\n  FILE :path;\n");
+  EXPECT_EQ(piped.status, 0) << piped.errors;
+  EXPECT_TRUE(piped.errors.empty());
+  EXPECT_EQ(piped.output, single.output);
+
+  const auto overview = invoke({"-q", "OVERVIEW FILE 'compose.js'"});
+  EXPECT_EQ(overview.status, 0) << overview.errors;
+  EXPECT_NE(overview.output.find("compose.js"), std::string::npos);
+  EXPECT_NE(overview.output.find("greet"), std::string::npos);
+  EXPECT_NE(overview.output.find("(name)"), std::string::npos);
+  EXPECT_EQ(overview.output.find("preview.js"), std::string::npos);
+
+  const auto help = invoke({}, ".help\n");
+  EXPECT_NE(help.output.find("DEFINITIONS value [FILE value] [LIMIT n]"), std::string::npos);
+  EXPECT_NE(help.output.find("CALLS TO value"), std::string::npos);
+  EXPECT_NE(help.output.find("OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("OVERVIEW SUMMARY"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, OverviewPreservesLongSignaturesAndPaths) {
+  const auto directory = std::string(125, 'd');
+  const auto function = "translateUserMessage" + std::string(105, 'x') + "End";
+  const std::string parameters =
+      "(language, region, inputMessage, defaultLanguage, defaultText, savedTranslation, "
+      "customDescription, optionalCode, fallbackName)";
+  write(directory + "/before\xe2\x80\xae" "after.js",
+        "function " + function + parameters + " { display(fallbackName); }\n");
+  write("short.js", "function greet() {}\n");
+
+  const auto overview = invoke({"-q", "OVERVIEW"});
+  ASSERT_EQ(overview.status, 0) << overview.errors;
+  EXPECT_NE(overview.output.find(directory + "/before\\u202eafter.js"), std::string::npos);
+  EXPECT_NE(overview.output.find(function), std::string::npos);
+  EXPECT_NE(overview.output.find(parameters + '\n'), std::string::npos);
+  EXPECT_NE(overview.output.find("short.js"), std::string::npos);
+  EXPECT_EQ(overview.output.find("…"), std::string::npos);
+
+  const auto sql = invoke({"-q", "SELECT path, name FROM files JOIN functions ON file_id = files.id"});
+  ASSERT_EQ(sql.status, 0) << sql.errors;
+  EXPECT_NE(sql.output.find("…"), std::string::npos);
+  EXPECT_EQ(sql.output.find(function), std::string::npos);
 }
 
 TEST_F(NativeCliTest, DecodesScalarsAndPreservesTextBindings) {
@@ -133,6 +349,60 @@ TEST_F(NativeCliTest, ExplainsWhenTheFirstRowExceedsTheResultSizeLimit) {
       invoke({"-q", "SELECT zeroblob(3000000), zeroblob(3000000), zeroblob(3000000)"});
   EXPECT_EQ(result.status, 0) << result.errors;
   EXPECT_EQ(result.errors, "No rows shown because the first row exceeds the result size limit.\n");
+}
+
+TEST_F(NativeCliTest, ReloadRescansTheRootAndPreservesBindings) {
+  write("card.js", "function browse(label) { prepare(label); }\n");
+  const std::string query = "TRACE PARAMETER :item IN 'browse' FILE :path;\n";
+  InputWithEdit script(
+      ".param item=label\n.param path=card.js\n" + query,
+      [&] { write("card.js", "function browse(label) { publish(label); }\n"); },
+      ".reload\n" + query + ".quit\n");
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  const auto first_callee = result.output.find("prepare");
+  const auto reload = result.output.find("Index reloaded.");
+  const auto second_callee = result.output.find("publish");
+  ASSERT_NE(first_callee, std::string::npos);
+  ASSERT_NE(reload, std::string::npos);
+  ASSERT_NE(second_callee, std::string::npos);
+  EXPECT_LT(first_callee, reload);
+  EXPECT_LT(reload, second_callee);
+}
+
+TEST_F(NativeCliTest, FailedReloadKeepsThePreviousIndexAvailable) {
+  write("card.js", "function browse(label) { prepare(label); }\n");
+  const std::string query = "SELECT name FROM functions WHERE name = :caller;\n";
+  InputWithEdit script(
+      ".param caller=browse\n" + query,
+      [&] {
+        fs::remove(root_ / "card.js");
+        fs::remove(root_);
+      },
+      ".reload\n" + query + ".quit\n");
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  EXPECT_EQ(result.status, 1);
+  EXPECT_NE(result.errors.find("could not reload index"), std::string::npos);
+  EXPECT_EQ(result.output.find("Index reloaded."), std::string::npos);
+  const auto before = result.output.find("\nbrowse\n");
+  ASSERT_NE(before, std::string::npos);
+  EXPECT_NE(result.output.find("\nbrowse\n", before + 1), std::string::npos);
+}
+
+TEST_F(NativeCliTest, LocateUsesTheBoundPathAndShowsArgumentsInTheShell) {
+  write("card.js", "function browse(label) {\n  prepare(label);\n}\n");
+  const auto result = invoke({}, ".param path=card.js\nLOCATE :path LINE 2;\n");
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_NE(result.output.find("argument_position"), std::string::npos);
+  EXPECT_NE(result.output.find("card.js"), std::string::npos);
+  EXPECT_NE(result.output.find("browse"), std::string::npos);
+  EXPECT_NE(result.output.find("prepare"), std::string::npos);
+  EXPECT_NE(result.output.find("label\n"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSymlinks) {
@@ -186,6 +456,37 @@ TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadc
             std::string::npos);
   EXPECT_EQ(filtered.output.find("Hop 1"), std::string::npos);
   EXPECT_EQ(filtered.output.find("preview.js"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, ReferenceWorksWithoutOpeningAnIndex) {
+  const auto root = root_;
+  root_ /= "absent";
+  const auto one = invoke({"-q", "/* docs */ DaNgErOuS 'strcpy'; -- note"});
+  root_ = root;
+  ASSERT_EQ(one.status, 0) << one.errors;
+  EXPECT_TRUE(one.errors.empty());
+  EXPECT_NE(one.output.find("strcpy"), std::string::npos);
+  const auto bound = invoke({"--param", "api=strcpy", "-q", "DANGEROUS :api"});
+  ASSERT_EQ(bound.status, 0) << bound.errors;
+  EXPECT_EQ(bound.output, one.output);
+  const auto shell = invoke({}, ".param api=strcpy\nDANGEROUS\n :api;\n.quit\n");
+  ASSERT_EQ(shell.status, 0) << shell.errors;
+  EXPECT_EQ(shell.output, one.output);
+}
+
+TEST_F(NativeCliTest, ReferenceRequiresOneTextNameAndAllowsShellRecovery) {
+  for (const auto *statement :
+       {"DANGEROUS", "DANGEROUS strcpy", "DANGEROUS ''", "DANGEROUS '  '", "DANGEROUS :missing",
+        "DANGEROUS :number", "DANGEROUS 'strcpy' extra", "DANGEROUS 'strcpy'; SELECT 1"}) {
+    const auto result = invoke({"--param", "number=1", "-q", statement});
+    EXPECT_EQ(result.status, 1) << statement;
+    EXPECT_FALSE(result.errors.empty()) << statement;
+    EXPECT_TRUE(result.output.empty()) << statement;
+  }
+  const auto shell = invoke({}, "DANGEROUS; SELECT 'still working';\n");
+  EXPECT_EQ(shell.status, 1);
+  EXPECT_NE(shell.errors.find("DANGEROUS"), std::string::npos);
+  EXPECT_NE(shell.output.find("still working"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, LocalAndMultiHopTracesDefaultToTrees) {

@@ -1,4 +1,5 @@
 #include "trace.hpp"
+#include "reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,9 @@ namespace sq {
 namespace {
 constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
+constexpr std::string_view overview_syntax =
+    "OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]";
+constexpr std::string_view locate_syntax = "LOCATE value or LOCATE value LINE n";
 
 enum class Kind : std::uint8_t { end, word, text, binding, integer, punctuation };
 
@@ -108,7 +112,7 @@ bool keyword(Token token, std::string_view expected) {
                     });
 }
 
-std::string read_text(Token token, const Bindings &parameters) {
+std::string read_text(Token token, const Bindings &parameters, std::string_view command = "TRACE") {
   if (token.kind == Kind::text) {
     const auto text = token.text.substr(1, token.text.size() - 2);
     std::string value;
@@ -129,13 +133,15 @@ std::string read_text(Token token, const Bindings &parameters) {
     if (const auto *text = std::get_if<std::string>(&position->second)) {
       return *text;
     }
-    throw QueryError(std::string(token.text) + " must be text in a TRACE command.");
+    throw QueryError(std::string(token.text) + " must be text in a " + std::string(command) +
+                     " command.");
   }
-  throw QueryError("TRACE expects a single-quoted string or a named value such as :name.");
+  throw QueryError(std::string(command) +
+                   " expects a single-quoted string or a named value such as :name.");
 }
 
 std::int64_t read_integer(Token token, std::string_view clause, std::int64_t minimum,
-                          std::int64_t maximum) {
+                          std::int64_t maximum, std::string_view command = "TRACE") {
   if (token.kind == Kind::integer) {
     std::int64_t number = 0;
     const auto *end = token.text.data() + token.text.size();
@@ -144,7 +150,7 @@ std::int64_t read_integer(Token token, std::string_view clause, std::int64_t min
       return number;
     }
   }
-  throw QueryError("TRACE " + std::string(clause) + " expects an integer from " +
+  throw QueryError(std::string(command) + " " + std::string(clause) + " expects an integer from " +
                    std::to_string(minimum) + " through " + std::to_string(maximum) + ".");
 }
 
@@ -274,7 +280,211 @@ ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id, wa
          step.argument_id)sql");
   return sql;
 }
+
+constexpr std::string_view definitions_sql = R"sql(
+SELECT file.path, definition.line, definition.column, definition.end_line,
+       definition.name AS function_name
+FROM functions AS definition
+JOIN files AS file ON file.id = definition.file_id
+WHERE definition.name = :name)sql";
+
+constexpr std::string_view calls_sql = R"sql(
+SELECT file.path, call.line, call.column, definition.name AS caller, call.callee
+FROM calls AS call
+JOIN functions AS definition ON definition.id = call.function_id
+JOIN files AS file ON file.id = definition.file_id
+WHERE )sql";
+
+constexpr auto overview_summary_sql = R"sql(
+SELECT language, files, definitions, call_sites, files_with_parse_errors
+FROM language_totals ORDER BY language)sql";
+
+std::string read_navigation_path(Token token, const Bindings &parameters, std::string_view command) {
+  auto path = read_text(token, parameters, command);
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    throw QueryError(std::string(command) + " requires a nonempty path without null bytes.");
+  }
+  return path;
+}
+
+TraceQuery compile_overview(Lexer &lexer, const Bindings &parameters) {
+  constexpr std::string_view command = "OVERVIEW";
+  auto token = lexer.next();
+  const bool summary = keyword(token, "SUMMARY");
+  Bindings bindings;
+  if (summary) {
+    token = lexer.next();
+  } else {
+    if (keyword(token, "LANGUAGE")) {
+      bindings.emplace("language", read_text(lexer.next(), parameters, command));
+      token = lexer.next();
+    }
+    if (keyword(token, "FILE")) {
+      bindings.emplace("path", read_navigation_path(lexer.next(), parameters, command));
+      token = lexer.next();
+    }
+    if (keyword(token, "LIMIT")) {
+      constexpr auto max = std::numeric_limits<std::int64_t>::max();
+      bindings.emplace("limit", read_integer(lexer.next(), "LIMIT", 0, max, command));
+      token = lexer.next();
+      if (keyword(token, "OFFSET")) {
+        bindings.emplace("offset", read_integer(lexer.next(), "OFFSET", 0, max, command));
+        token = lexer.next();
+      }
+    }
+  }
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(overview_syntax) + " or OVERVIEW SUMMARY.");
+  }
+  if (summary) {
+    return {overview_summary_sql, {}, false};
+  }
+
+  std::string sql = R"sql(
+SELECT file.path, file.language, definition.line, definition.column, definition.name AS function_name,
+       CASE WHEN definition.id IS NOT NULL THEN
+           '(' || COALESCE((SELECT group_concat(name, ', ')
+                            FROM (SELECT name FROM parameters
+                                  WHERE function_id = definition.id ORDER BY position)), '') || ')'
+       END AS parameters
+FROM files AS file
+LEFT JOIN functions AS definition ON definition.file_id = file.id)sql";
+  const bool match_language = bindings.count("language") != 0;
+  if (match_language) {
+    sql += " WHERE file.language = :language";
+  }
+  if (bindings.count("path") != 0) {
+    sql += match_language ? " AND file.path = :path" : " WHERE file.path = :path";
+  }
+  add_order_and_limit(sql, bindings,
+                      " ORDER BY file.path, definition.line, definition.column, definition.id");
+  if (bindings.count("offset") != 0) {
+    sql += " OFFSET :offset";
+  }
+  TraceQuery query{std::move(sql), std::move(bindings), false};
+  query.full_text = true;
+  return query;
+}
+
 } // namespace
+
+std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "LIFECYCLE")) {
+    return std::nullopt;
+  }
+  constexpr std::string_view command = "LIFECYCLE";
+  auto next = lexer.next();
+  const auto expect = [&](std::string_view word) {
+    if (!keyword(next, word)) {
+      throw QueryError("LIFECYCLE expected " + std::string(word) + ".");
+    }
+    next = lexer.next();
+  };
+  const auto text = [&]() {
+    auto value = read_text(next, parameters, command);
+    if (value.empty() || value.find('\0') != std::string::npos) {
+      throw QueryError("LIFECYCLE requires nonempty paths and symbols without null bytes.");
+    }
+    next = lexer.next();
+    return value;
+  };
+  const auto coordinate = [&](std::string_view word) {
+    expect(word);
+    auto value = read_integer(next, word, 1, std::numeric_limits<int>::max(), command);
+    next = lexer.next();
+    return static_cast<int>(value);
+  };
+  const auto anchor = [&]() {
+    LifecycleAnchor result;
+    result.path = text();
+    result.line = coordinate("LINE");
+    result.column = coordinate("COLUMN");
+    if (keyword(next, "SYMBOL")) {
+      next = lexer.next();
+      result.symbol = text();
+    }
+    return result;
+  };
+
+  LifecycleQuery request;
+  expect("FROM");
+  request.source = anchor();
+  if (keyword(next, "TO")) {
+    next = lexer.next();
+    request.destination = anchor();
+  }
+  if (keyword(next, "DEPTH")) {
+    request.depth = static_cast<std::size_t>(read_integer(lexer.next(), "DEPTH", 1, 64, command));
+    next = lexer.next();
+  }
+  if (next.kind == Kind::punctuation && next.text == ";") {
+    next = lexer.next();
+  }
+  if (next.kind != Kind::end) {
+    throw QueryError("Unexpected input after LIFECYCLE. Use .help to see the supported clauses.");
+  }
+  return request;
+}
+
+std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  const auto first = lexer.next();
+  if (keyword(first, "OVERVIEW")) {
+    return compile_overview(lexer, parameters);
+  }
+
+  const bool definitions = keyword(first, "DEFINITIONS");
+  std::string_view command = "DEFINITIONS";
+  bool calls_from = false;
+  if (!definitions) {
+    if (!keyword(first, "CALLS") && !keyword(first, "CALL")) {
+      return std::nullopt;
+    }
+    const auto direction = lexer.next();
+    calls_from = keyword(direction, "FROM");
+    if (!calls_from && !keyword(direction, "TO")) {
+      throw QueryError("Expected CALLS TO or CALLS FROM.");
+    }
+    command = calls_from ? "CALLS FROM" : "CALLS TO";
+  }
+
+  Bindings bindings{{"name", read_text(lexer.next(), parameters, command)}};
+  auto token = lexer.next();
+  if (keyword(token, "FILE")) {
+    bindings.emplace("path", read_navigation_path(lexer.next(), parameters, command));
+    token = lexer.next();
+  }
+  if (keyword(token, "LIMIT")) {
+    bindings.emplace(
+        "limit", read_integer(lexer.next(), "LIMIT", 0, std::numeric_limits<std::int64_t>::max(),
+                              command));
+    token = lexer.next();
+  }
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(command) + " value [FILE value] [LIMIT n].");
+  }
+
+  std::string sql(definitions ? definitions_sql : calls_sql);
+  if (!definitions) {
+    sql += calls_from ? "definition.name = :name" : "call.callee = :name";
+  }
+  if (bindings.count("path") != 0) {
+    sql += " AND file.path = :path";
+  }
+  sql += definitions ? " ORDER BY file.path, definition.line, definition.column, definition.id"
+                     : " ORDER BY file.path, call.line, call.column, call.id";
+  if (bindings.count("limit") != 0) {
+    sql += " LIMIT :limit";
+  }
+  return TraceQuery{std::move(sql), std::move(bindings), false};
+}
 
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters) {
   Lexer lexer(input);
@@ -315,5 +525,97 @@ std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &
 
   auto sql = cross_trace ? cross_sql(bindings) : local_sql(bindings);
   return TraceQuery{std::move(sql), std::move(bindings), cross_trace};
+}
+
+std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters) {
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "LOCATE")) {
+    return std::nullopt;
+  }
+
+  const auto value_token = lexer.next();
+  auto value = read_text(value_token, parameters, "LOCATE");
+  auto token = lexer.next();
+  if (!keyword(token, "LINE")) {
+    if (token.kind == Kind::punctuation && token.text == ";") {
+      token = lexer.next();
+    }
+    if (token.kind != Kind::end) {
+      throw QueryError("Expected " + std::string(locate_syntax) + ".");
+    }
+    if (value_token.kind == Kind::text && !value.empty() && value.front() == ':') {
+      value.erase(0, 1);
+    }
+    if (value.empty() || value.find('\0') != std::string::npos) {
+      throw QueryError("LOCATE requires a nonempty parameter name without null bytes.");
+    }
+    return TraceQuery{R"sql(
+SELECT files.path, use.line, use.column, functions.name AS function_name,
+       parameters.name AS parameter, calls.callee, arguments.position AS argument_position, use.via
+FROM parameters
+JOIN parameter_uses AS use ON use.parameter_id = parameters.id
+JOIN functions ON functions.id = parameters.function_id
+JOIN files ON files.id = functions.file_id
+LEFT JOIN arguments ON arguments.id = use.argument_id
+LEFT JOIN calls ON calls.id = arguments.call_id
+WHERE parameters.name = :parameter
+ORDER BY files.path, use.line, use.column, functions.id, parameters.position
+)sql",
+                      {{"parameter", std::move(value)}}, false};
+  }
+  if (value.empty() || value.find('\0') != std::string::npos) {
+    throw QueryError("LOCATE requires a nonempty path without null bytes.");
+  }
+  Bindings bindings{{"path", std::move(value)}};
+  bindings.emplace("line", read_integer(lexer.next(), "LINE", 1,
+                                        std::numeric_limits<std::int64_t>::max(), "LOCATE"));
+  token = lexer.next();
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(locate_syntax) + ".");
+  }
+
+  return TraceQuery{R"sql(
+SELECT files.path, functions.name AS function_name,
+       functions.line AS start_line, functions.column AS start_column, functions.end_line,
+       calls.callee, calls.line AS call_line, calls.column AS call_column,
+       arguments.position AS argument_position, arguments.text AS argument
+FROM files
+JOIN functions ON functions.file_id = files.id
+LEFT JOIN calls ON calls.function_id = functions.id AND calls.line = :line
+LEFT JOIN arguments ON arguments.call_id = calls.id
+WHERE files.path = :path AND :line BETWEEN functions.line AND functions.end_line
+ORDER BY functions.line, functions.column, functions.end_line, functions.id,
+         calls.column, calls.id, arguments.position, arguments.id
+)sql",
+                    std::move(bindings), false};
+}
+
+// The one-shot CLI can answer reference questions before opening an index.
+// Use the same parser in the shell so bindings and quoting work identically.
+std::optional<Result> QueryEngine::reference(std::string_view input, const Bindings &parameters) {
+  if (input.size() > max_sql_bytes) {
+    throw QueryError("Query must be at most 100,000 bytes.");
+  }
+  if (input.find('\0') != std::string_view::npos) {
+    throw QueryError("Query contains a null byte.");
+  }
+  Lexer lexer(input);
+  if (!keyword(lexer.next(), "DANGEROUS")) {
+    return std::nullopt;
+  }
+  const auto name = read_text(lexer.next(), parameters, "DANGEROUS");
+  auto token = lexer.next();
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end || name.empty() || name.size() > 256 ||
+      name.find_first_not_of(" \t\n\r\f\v") == std::string::npos ||
+      name.find('\0') != std::string::npos) {
+    throw QueryError("DANGEROUS expects one API name of 1 to 256 bytes, e.g. DANGEROUS 'strcpy'.");
+  }
+  return api_reference(name);
 }
 } // namespace sq

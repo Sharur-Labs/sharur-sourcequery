@@ -16,6 +16,10 @@ OBJ   := $(BUILD)/obj
 BIN   := $(BUILD)/sourcequery
 
 SRC_OBJS   := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard *.cpp))
+TERMINAL_OBJ := $(OBJ)/terminal/repl.o
+ifneq ($(OS),Windows_NT)
+EDITLINE_LIBS ?= -ledit
+endif
 TEST_OBJS  := $(OBJ)/tests/unit/args_test.o $(OBJ)/tests/unit/utils_test.o \
               $(OBJ)/tests/smoke/smoke_test.o
 UNIT_TESTS := $(BUILD)/tests/unit/args_test $(BUILD)/tests/unit/utils_test
@@ -43,18 +47,21 @@ tests: unit smoke
 unit: $(UNIT_TESTS)
 smoke: $(SMOKE_TEST)
 
-$(BIN): LDLIBS += $(SQLITE_LIBS)
-$(BIN): $(SRC_OBJS) $(NATIVE_OBJS) $(GRAMMAR_LIB)
+$(TERMINAL_OBJ): CPPFLAGS += -I. $(EDITLINE_CPPFLAGS)
+$(BIN): LDLIBS += $(SQLITE_LIBS) $(EDITLINE_LIBS) -pthread
+$(BIN): $(SRC_OBJS) $(TERMINAL_OBJ) $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(BUILD)/tests/unit/args_test: $(OBJ)/tests/unit/args_test.o $(OBJ)/args.o $(GTEST_OBJS)
 $(BUILD)/tests/unit/utils_test: $(OBJ)/tests/unit/utils_test.o $(OBJ)/utils.o $(OBJ)/scf.o $(GTEST_OBJS)
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
+$(OBJ)/native/pack.o: CXXFLAGS += -pthread
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): | $(GRAMMARS_READY)
 $(BUILD)/tests/unit/native_test: $(NATIVE_TEST_OBJS) $(NATIVE_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
 $(BUILD)/tests/unit/native_test: LDLIBS += $(SQLITE_LIBS)
 # The smoke tests run the real binary, so building them builds it as well.
 $(SMOKE_TEST): $(OBJ)/tests/smoke/smoke_test.o $(GTEST_OBJS) | $(BIN)
+$(SMOKE_TEST): private LDLIBS += -lutil
 $(UNIT_TESTS) $(SMOKE_TEST):
 	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) -o $@
@@ -81,4 +88,21 @@ $(GTEST_TARBALL):
 	curl -fsSL -o $@ $(GTEST_URL)
 	echo '$(GTEST_SHA256)  $@' | sha256sum --check --quiet -
 
--include $(SRC_OBJS:.o=.d) $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+-include $(SRC_OBJS:.o=.d) $(TERMINAL_OBJ:.o=.d) $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+
+# Compare navigation workflows on deterministic synthetic fixtures.
+BENCHMARK := $(BUILD)/benchmarks/parameter_navigation
+BENCHMARK_OBJ := $(OBJ)/benchmarks/parameter_navigation.o
+$(BENCHMARK_OBJ): CPPFLAGS += $(NATIVE_CPPFLAGS)
+$(BENCHMARK_OBJ): | $(GRAMMARS_READY)
+$(BENCHMARK): $(BENCHMARK_OBJ) $(NATIVE_OBJS) $(GRAMMAR_LIB)
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) -o $@
+
+.PHONY: benchmark
+benchmark: $(BENCHMARK) $(BIN)
+	$(BENCHMARK)
+	bash benchmarks/repl_refresh.sh $(BIN) baseline
+	bash benchmarks/repl_refresh.sh $(BIN) reload
+
+-include $(BENCHMARK_OBJ:.o=.d)

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HTML and literal text</title>
+  <style>
+    body {
+      background: #f7f8fa;
+      color: #20252d;
+      font: 1rem/1.5 system-ui, sans-serif;
+      margin: 0;
+    }
+    main {
+      margin: 0 auto;
+      max-width: 44rem;
+      padding: 2rem 1.25rem;
+    }
+    h1 { margin: 0 0 1.5rem; }
+    label { display: block; font-weight: 600; }
+    input {
+      box-sizing: border-box;
+      width: 100%;
+      margin: 0.25rem 0 1rem;
+      padding: 0.5rem 0.75rem;
+      border: 1px solid #737e8c;
+      border-radius: 0.375rem;
+      font: inherit;
+    }
+    .comparison {
+      display: grid;
+      gap: 0.75rem;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+    }
+    section {
+      background: white;
+      border: 1px solid #d6dce3;
+      border-radius: 0.5rem;
+      padding: 1rem;
+    }
+    h2 { font-size: 1rem; margin: 0 0 0.5rem; }
+    output { overflow-wrap: anywhere; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>HTML and literal text</h1>
+    <label for="message">Text to display</label>
+    <input id="message" type="text">
+    <div class="comparison">
+      <section>
+        <h2>Fixed HTML</h2>
+        <strong>Guest</strong>
+      </section>
+      <section>
+        <h2>Editable text</h2>
+        <output id="literal" for="message"></output>
+      </section>
+    </div>
+  </main>
+  <script src="display.js"></script>
+</body>
+</html>
