@@ -335,22 +335,22 @@ void append_returns(Function &function, TSNode node, TSNode value, const ScriptS
   });
 }
 
-std::string parameter_kind(TSNode syntax, bool positional_only, bool keyword_only) {
+BindingKind parameter_kind(TSNode syntax, bool positional_only, bool keyword_only) {
   if (type(syntax) == "typed_parameter") {
     syntax = first_child(syntax);
   } else if (is(syntax, {"required_parameter", "optional_parameter"})) {
     syntax = field(syntax, "pattern");
   }
   if (is(syntax, {"list_splat_pattern", "rest_pattern"})) {
-    return "variadic_positional";
+    return BindingKind::variadic_positional;
   }
   if (type(syntax) == "dictionary_splat_pattern") {
-    return "variadic_keyword";
+    return BindingKind::variadic_keyword;
   }
   if (positional_only) {
-    return "positional_only";
+    return BindingKind::positional_only;
   }
-  return keyword_only ? "keyword_only" : "positional";
+  return keyword_only ? BindingKind::keyword_only : BindingKind::positional;
 }
 
 void parameters(Function &function, std::unordered_set<std::string> &locals, TSNode node,
@@ -399,7 +399,7 @@ void parameters(Function &function, std::unordered_set<std::string> &locals, TSN
       const auto names = syntax.bindings(pattern);
       locals.insert(names.begin(), names.end());
     }
-    if (syntax.python() && kind == "variadic_positional") {
+    if (syntax.python() && kind == BindingKind::variadic_positional) {
       keyword_only = true;
     }
   }
@@ -448,19 +448,18 @@ std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax) {
                       line(child),
                       column(child),
                       ts_node_start_byte(child),
-                      syntax.identifiers(child, node),
-                      "positional",
-                      {}};
+                      syntax.identifiers(child, node)};
     if (type(child) == "keyword_argument") {
-      argument.kind = "keyword";
+      argument.kind = BindingKind::keyword;
       const auto name = field(child, "name");
       if (present(name)) {
-        argument.keyword = syntax.text(name);
+        argument.keyword_offset = ts_node_start_byte(name) - argument.offset;
+        argument.keyword_length = ts_node_end_byte(name) - ts_node_start_byte(name);
       }
     } else if (is(child, {"list_splat", "spread_element"})) {
-      argument.kind = "variadic_positional";
+      argument.kind = BindingKind::variadic_positional;
     } else if (type(child) == "dictionary_splat") {
-      argument.kind = "variadic_keyword";
+      argument.kind = BindingKind::variadic_keyword;
     }
     result.arguments.push_back(std::move(argument));
   }

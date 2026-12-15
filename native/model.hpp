@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sq {
@@ -17,7 +19,7 @@ struct CallSite {
 struct BranchArm {
   std::size_t control_offset, offset, end_offset;
   int line, column;
-  std::string label;
+  std::string_view label; // Static spelling chosen by the syntax extractor.
   std::size_t exhaustive_arms = 0;
 };
 
@@ -26,19 +28,33 @@ using BranchPath = std::vector<BranchArm>;
 // Empty defaults on the added collections preserve existing partial aggregate
 // initializers under -Wmissing-field-initializers.
 
+enum class BindingKind : std::uint8_t {
+  positional,
+  positional_only,
+  keyword,
+  keyword_only,
+  variadic_positional,
+  variadic_keyword,
+};
+
 struct Parameter {
   std::string name;
   int position = 0, line = 0, column = 0;
-  std::string kind =
-      "positional"; // positional_only, keyword_only, variadic_positional, variadic_keyword
+  BindingKind kind = BindingKind::positional;
 };
 struct Argument {
   std::string text;
   int position = 0, line = 0, column = 0;
   std::size_t offset = 0;
   Names identifiers;
-  std::string kind = "positional"; // keyword, variadic_positional, variadic_keyword
-  std::string keyword;
+  BindingKind kind = BindingKind::positional;
+  // A Python keyword is part of the owned argument text. Store byte offsets so
+  // moving the record cannot invalidate the name.
+  std::uint32_t keyword_offset = 0, keyword_length = 0;
+
+  [[nodiscard]] std::string_view keyword() const {
+    return std::string_view(text).substr(keyword_offset, keyword_length);
+  }
 };
 struct Call {
   std::string callee;

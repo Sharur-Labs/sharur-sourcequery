@@ -100,6 +100,19 @@ SourceFile parse_file(std::string path, std::string_view source, std::string lan
   const TSNode root = ts_tree_root_node(tree.get());
   SourceFile file{std::move(path), std::move(language), {}, ts_node_has_error(root), {}, {}};
   grammar.extract(file, root, source);
+  // The records are complete and may stay alive through the entire index build
+  // and until the first lifecycle query. Release extraction's spare capacity
+  // while touching just one file's records at a time.
+  for (auto &function : file.functions) {
+    for (auto &call : function.calls) {
+      call.arguments.shrink_to_fit();
+    }
+    function.parameters.shrink_to_fit();
+    function.calls.shrink_to_fit();
+    function.assignments.shrink_to_fit();
+    function.returns.shrink_to_fit();
+  }
+  file.functions.shrink_to_fit();
   return file;
 }
 } // namespace sq

@@ -454,9 +454,10 @@ private:
         if (!ts_node_is_missing(name) && (file_->language != "go" || text(name) != "_")) {
           const bool variadic =
               is_one_of(kind, {"variadic_parameter", "variadic_parameter_declaration"});
-          function.parameters.push_back({std::string(text(name)), position, line(name),
-                                         column(name),
-                                         variadic ? "variadic_positional" : "positional"});
+          const auto binding =
+              variadic ? BindingKind::variadic_positional : BindingKind::positional;
+          function.parameters.push_back(
+              {std::string(text(name)), position, line(name), column(name), binding});
         }
         ++position;
       }
@@ -603,14 +604,14 @@ private:
       if (!ts_node_is_missing(argument)) {
         const bool spread =
             is_one_of(type(argument), {"variadic_argument", "parameter_pack_expansion"});
+        const auto binding = spread ? BindingKind::variadic_positional : BindingKind::positional;
         result.arguments.push_back({std::string(text(argument)),
                                     position,
                                     line(argument),
                                     column(argument),
                                     start(argument),
                                     identifiers(argument),
-                                    spread ? "variadic_positional" : "positional",
-                                    {}});
+                                    binding});
       }
       ++position;
     }

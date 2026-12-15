@@ -109,7 +109,8 @@ std::string branch_text(const BranchPath &path) {
     if (!result.empty()) {
       result += " > ";
     }
-    result += arm.label + ' ' + std::to_string(arm.line) + ':' + std::to_string(arm.column);
+    result += arm.label;
+    result += ' ' + std::to_string(arm.line) + ':' + std::to_string(arm.column);
   }
   return result;
 }
@@ -584,7 +585,7 @@ private:
         const auto symbol = reference.empty() ? std::string_view(preview) : reference;
         const auto point = graph_->add_point(id, Kind::argument, argument.line, argument.column,
                                              symbol, preview, branch, argument.position);
-        arguments_.emplace(&argument, ArgumentPoints{point, result});
+        arguments_.push_back({point, result});
         // Only an exact span models the argument as the complete nested call result.
         const CallSite span{argument.offset, argument.offset + argument.text.size()};
         events.push_back(
@@ -608,12 +609,14 @@ private:
 
   void connect(const std::vector<SourceFile> &files) {
     // A resolved call receives a return independently of argument binding.
-    // Keep the same file/function/call order as visit_links, including f().
-    std::size_t index = 0;
+    // Calls and arguments have the same vector order as visit_links, including
+    // observations of f() with no arguments.
+    std::size_t call_index = 0;
+    std::size_t argument_index = 0;
     visit_links(
         files,
         [&](const Link &link) {
-          const auto argument = arguments_.at(link.argument);
+          const auto argument = arguments_.at(argument_index++);
           if (!graph_->points[argument.input].active || !graph_->points[argument.call].active) {
             return;
           }
@@ -624,7 +627,7 @@ private:
           graph_->add_edge(argument.input, parameters_.at(link.target), argument.call);
         },
         [&](const Call &, const Function *target) {
-          const auto call = calls_.at(index++);
+          const auto call = calls_.at(call_index++);
           if (target != nullptr && graph_->points[call].active) {
             graph_->add_receiver(definitions_.at(target), call);
           }
@@ -635,7 +638,7 @@ private:
   std::unordered_map<const Function *, Id> definitions_;
   Graph *graph_;
   std::unordered_map<const Parameter *, Id> parameters_;
-  std::unordered_map<const Argument *, ArgumentPoints> arguments_;
+  std::vector<ArgumentPoints> arguments_;
 };
 
 bool empty_anchor(const LifecycleAnchor &anchor) {

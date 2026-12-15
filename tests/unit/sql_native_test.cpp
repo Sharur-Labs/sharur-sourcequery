@@ -14,8 +14,8 @@ using sq::Value;
 using Rows = std::vector<std::vector<Value>>;
 
 std::vector<SourceFile> files() {
-  const Argument first{"label", 1, 4, 13, 70, {"label"}, "positional", {}};
-  const Argument second{"label", 2, 4, 20, 77, {"label"}, "positional", {}};
+  const Argument first{"label", 1, 4, 13, 70, {"label"}};
+  const Argument second{"label", 2, 4, 20, 77, {"label"}};
   const Function app{"present",
                      2,
                      1,
@@ -27,7 +27,7 @@ std::vector<SourceFile> files() {
                      false,
                      {},
                      {}};
-  const Argument combined{"left + right", 1, 2, 11, 42, {"left", "right"}, "positional", {}};
+  const Argument combined{"left + right", 1, 2, 11, 42, {"left", "right"}};
   const Function render{"display",
                         1,
                         1,
@@ -153,7 +153,7 @@ TEST(NativeSql, TraceMetadataKeepsAncestorsForDownstreamMatches) {
   const auto long_alias = std::string(80, 'd');
   sources[0].functions[0].calls[0].callee = long_alias;
   sources[0].imports[0].local = long_alias;
-  const Argument text{"text", 1, 4, 12, 73, {"text"}, "positional", {}};
+  const Argument text{"text", 1, 4, 12, 73, {"text"}};
   sources[1].functions.push_back({"print",
                                   3,
                                   1,
@@ -211,7 +211,7 @@ TEST(NativeSql, TraceLimitZeroSkipsAnExpensiveUnmatchedWalk) {
             {"f" + std::to_string(level + 1),
              line,
              5,
-             {{"x", 1, line, 8, static_cast<std::size_t>(line * 10), {"x"}, "positional", {}}}});
+             {{"x", 1, line, 8, static_cast<std::size_t>(line * 10), {"x"}}}});
       }
     }
     functions.push_back({"f" + std::to_string(level),
@@ -232,7 +232,7 @@ TEST(NativeSql, TraceLimitZeroSkipsAnExpensiveUnmatchedWalk) {
                        1,
                        58,
                        {{"x", 1, 57, 16}},
-                       {{"no_match", 58, 5, {{"x", 1, 58, 14, 580, {"x"}, "positional", {}}}}},
+                       {{"no_match", 58, 5, {{"x", 1, 58, 14, 580, {"x"}}}}},
                        {},
                        true,
                        false,
@@ -343,8 +343,8 @@ SELECT zeroblob(3100000), zeroblob(3100000), zeroblob(3100000);
 TEST(NativeSql, LocatesContainingFunctionsAndExplicitCallsWithArguments) {
   const std::string path = "src/layout's.py";
   const Function outer{"outer", 1, 1, 6, {}, {}, {}, true, false, {}, {}};
-  const Argument first{"title", 1, 4, 14, 42, {"title"}, "positional", {}};
-  const Argument second{"subtitle", 2, 4, 21, 49, {"subtitle"}, "positional", {}};
+  const Argument first{"title", 1, 4, 14, 42, {"title"}};
+  const Argument second{"subtitle", 2, 4, 21, 49, {"subtitle"}};
   const Function inner{
       "inner", 2,     5,     4,  {}, {{"draw", 4, 9, {first, second}}, {"finish", 4, 32, {}}},
       {},      false, false, {}, {}};

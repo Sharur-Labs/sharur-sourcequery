@@ -190,7 +190,7 @@ TEST(CompiledNative, TracksGoPackageSelectorsAndArgumentSlots) {
   ASSERT_EQ(show.parameters.size(), 3U);
   EXPECT_EQ(show.parameters[1].position, 2);
   EXPECT_EQ(show.parameters[2].position, 4);
-  EXPECT_EQ(show.parameters[2].kind, "variadic_positional");
+  EXPECT_EQ(show.parameters[2].kind, sq::BindingKind::variadic_positional);
   ASSERT_EQ(show.assignments.size(), 5U);
   EXPECT_EQ(show.assignments[2].offset, show.assignments[3].offset);
   ASSERT_EQ(show.calls.size(), 4U);
@@ -199,7 +199,7 @@ TEST(CompiledNative, TracksGoPackageSelectorsAndArgumentSlots) {
   EXPECT_FALSE(show.calls[2].supported);
   EXPECT_TRUE(show.calls[3].supported);
   ASSERT_EQ(show.calls[0].arguments.size(), 3U);
-  EXPECT_EQ(show.calls[0].arguments[2].kind, "variadic_positional");
+  EXPECT_EQ(show.calls[0].arguments[2].kind, sq::BindingKind::variadic_positional);
   EXPECT_EQ(show.calls[0].arguments[2].identifiers, (sq::Names{"names"}));
 }
 

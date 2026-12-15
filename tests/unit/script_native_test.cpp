@@ -14,19 +14,19 @@ TEST(ScriptNative, PythonRetainsArgumentKindsAndByteLocations) {
   const auto &function = file.functions.front();
   ASSERT_EQ(function.parameters.size(), 5U);
   EXPECT_EQ(function.parameters[0].name, u8"café");
-  EXPECT_EQ(function.parameters[0].kind, "positional_only");
-  EXPECT_EQ(function.parameters[2].kind, "variadic_positional");
-  EXPECT_EQ(function.parameters[3].kind, "keyword_only");
-  EXPECT_EQ(function.parameters[4].kind, "variadic_keyword");
+  EXPECT_EQ(function.parameters[0].kind, sq::BindingKind::positional_only);
+  EXPECT_EQ(function.parameters[2].kind, sq::BindingKind::variadic_positional);
+  EXPECT_EQ(function.parameters[3].kind, sq::BindingKind::keyword_only);
+  EXPECT_EQ(function.parameters[4].kind, sq::BindingKind::variadic_keyword);
   ASSERT_EQ(function.calls.size(), 1U);
   const auto &arguments = function.calls.front().arguments;
   ASSERT_EQ(arguments.size(), 5U);
   EXPECT_EQ(arguments[1].offset, source.rfind("caption"));
   EXPECT_EQ(arguments[1].column, 16);
-  EXPECT_EQ(arguments[2].keyword, "color");
+  EXPECT_EQ(arguments[2].keyword(), "color");
   EXPECT_EQ(arguments[2].identifiers, (sq::Names{"accent"}));
-  EXPECT_EQ(arguments[3].kind, "variadic_positional");
-  EXPECT_EQ(arguments[4].kind, "variadic_keyword");
+  EXPECT_EQ(arguments[3].kind, sq::BindingKind::variadic_positional);
+  EXPECT_EQ(arguments[4].kind, sq::BindingKind::variadic_keyword);
   ASSERT_EQ(function.assignments.size(), 1U);
   EXPECT_EQ(function.assignments[0].identifiers, (sq::Names{u8"café"}));
 }
@@ -173,9 +173,9 @@ export function show(label) {
   ASSERT_EQ(file.functions.size(), 3U);
   EXPECT_EQ(file.functions[0].exports, (sq::Names{"default"}));
   ASSERT_EQ(file.functions[0].parameters.size(), 2U);
-  EXPECT_EQ(file.functions[0].parameters[1].kind, "variadic_positional");
+  EXPECT_EQ(file.functions[0].parameters[1].kind, sq::BindingKind::variadic_positional);
   ASSERT_EQ(file.functions[0].calls.front().arguments.size(), 2U);
-  EXPECT_EQ(file.functions[0].calls.front().arguments[1].kind, "variadic_positional");
+  EXPECT_EQ(file.functions[0].calls.front().arguments[1].kind, sq::BindingKind::variadic_positional);
   EXPECT_EQ(file.functions[1].exports, (sq::Names{"preview"}));
   EXPECT_EQ(file.functions[2].exports, (sq::Names{"show"}));
   const auto &assignments = file.functions[2].assignments;
