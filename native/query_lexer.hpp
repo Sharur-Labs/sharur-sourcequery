@@ -23,6 +23,11 @@ inline bool digit(char ch) { return ch >= '0' && ch <= '9'; }
 
 inline bool word_char(char ch) { return word_start(ch) || digit(ch); }
 
+inline bool binding_name(std::string_view name) {
+  return !name.empty() && word_start(name.front()) &&
+         std::all_of(name.begin() + 1, name.end(), word_char);
+}
+
 class Lexer {
 public:
   explicit Lexer(std::string_view input) : input_(input), size_(input.size()) {}

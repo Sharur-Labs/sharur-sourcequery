@@ -568,9 +568,6 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
   Result result;
   result.columns.reserve(static_cast<std::size_t>(column_count));
   result.trace = trace;
-  if (trace) {
-    result.builtin = Builtin::trace;
-  }
   for (int column = 0; column < column_count; ++column) {
     const auto *name = sqlite3_column_name(statement, column);
     if (name == nullptr) {
@@ -926,7 +923,8 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   const auto run_navigation = [&](const TraceQuery &query) {
     const bool use_ordered = !query.probe_sql.empty() &&
                              !navigate(query.probe_sql, query.bindings).rows.empty();
-    auto result = navigate(use_ordered ? query.ordered_sql : query.sql, query.bindings);
+    auto result = navigate(use_ordered ? query.ordered_sql : query.sql, query.bindings,
+                           query.builtin == Builtin::trace);
     result.builtin = query.builtin;
     result.full_text = query.full_text;
     return result;
@@ -935,7 +933,7 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return run_navigation(*navigation);
   }
   if (auto trace = compile_trace(sql, parameters)) {
-    return navigate(trace->sql, trace->bindings, true);
+    return run_navigation(*trace);
   }
   if (auto locate = compile_locate(sql, parameters)) {
     return run_navigation(*locate);

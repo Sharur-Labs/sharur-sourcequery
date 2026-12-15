@@ -782,10 +782,6 @@ private:
 
   void follow(std::size_t head, Id target, Id context, std::string_view kind,
               std::string_view &outcome) {
-    if (result_.transitions.size() == max_transitions) {
-      result_.limited = true;
-      return;
-    }
     const auto found = seen(target, context);
     if (found != no_visit) {
       if (ancestor(head, found)) {

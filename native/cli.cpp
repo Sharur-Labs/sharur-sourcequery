@@ -25,6 +25,9 @@
 
 namespace sq {
 namespace {
+using query_syntax::binding_name;
+using query_syntax::digit;
+
 constexpr auto usage =
     R"(Usage: sq [PATH] [-q SQL|:NAME ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
           [--param NAME=VALUE ...] [--format tree|classic]
@@ -151,18 +154,6 @@ std::string_view trim(std::string_view text) {
              : text.substr(first, text.find_last_not_of(whitespace) - first + 1);
 }
 
-bool ascii_digit(char ch) { return ch >= '0' && ch <= '9'; }
-
-bool name_start(char ch) {
-  return ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
-}
-
-bool parameter_name(std::string_view name) {
-  return !name.empty() && name_start(name.front()) &&
-         std::all_of(name.begin() + 1, name.end(),
-                     [](char ch) { return name_start(ch) || ascii_digit(ch); });
-}
-
 void append_utf8(std::string &text, char32_t code) {
   if (code <= 0x7f) {
     text += static_cast<char>(code);
@@ -261,7 +252,7 @@ bool json_number(std::string_view text) {
   std::size_t i = !text.empty() && text.front() == '-' ? 1 : 0;
   const auto digits = [&] {
     const auto start = i;
-    while (i < text.size() && ascii_digit(text[i])) {
+    while (i < text.size() && digit(text[i])) {
       ++i;
     }
     return i != start;
@@ -327,7 +318,7 @@ Value parameter_value(std::string_view raw) {
 void bind(Bindings &bindings, std::string_view assignment) {
   const auto equals = assignment.find('=');
   const auto name = assignment.substr(0, equals);
-  if (equals == std::string_view::npos || !parameter_name(name)) {
+  if (equals == std::string_view::npos || !binding_name(name)) {
     throw std::invalid_argument("expected NAME=VALUE with a valid parameter name");
   }
   bindings.insert_or_assign(std::string(name), parameter_value(assignment.substr(equals + 1)));
@@ -363,7 +354,7 @@ struct QueryInput {
 void resolve_inline_query(QueryInput &query, const Bindings &bindings) {
   const std::string_view value = query.value;
   if (query.pack_file || value.empty() || value.front() != ':' ||
-      !parameter_name(value.substr(1))) {
+      !binding_name(value.substr(1))) {
     return;
   }
   const std::string name(value.substr(1));
@@ -556,11 +547,6 @@ DisplayCell render_text(std::string_view text, std::size_t limit) {
   return {std::move(escaped), width};
 }
 
-std::size_t display_width(std::string_view cell) {
-  return static_cast<std::size_t>(
-      std::count_if(cell.begin(), cell.end(), [](unsigned char c) { return (c & 0xc0) != 0x80; }));
-}
-
 DisplayCell render_cell(const Value &value, std::size_t text_limit) {
   if (const auto *text = std::get_if<std::string>(&value)) {
     return render_text(*text, text_limit);
@@ -656,18 +642,19 @@ void print_table(std::ostream &output, const Result &result) {
 }
 
 void print_breadcrumbs(std::ostream &output, std::string_view breadcrumbs) {
-  const auto text = detail::display_text(breadcrumbs, std::numeric_limits<std::size_t>::max());
+  const auto rendered = render_text(breadcrumbs, std::numeric_limits<std::size_t>::max());
+  const auto text = rendered.view();
   output << "  Breadcrumbs  ";
-  if (display_width(text) <= 85) {
+  if (rendered.width() <= 85) {
     output << text << '\n';
     return;
   }
   std::size_t start = 0;
-  for (auto end = text.find(" -> "); end != std::string::npos; end = text.find(" -> ", start)) {
-    output << std::string_view(text).substr(start, end - start) << "\n               -> ";
+  for (auto end = text.find(" -> "); end != std::string_view::npos; end = text.find(" -> ", start)) {
+    output << text.substr(start, end - start) << "\n               -> ";
     start = end + 4;
   }
-  output << std::string_view(text).substr(start) << '\n';
+  output << text.substr(start) << '\n';
 }
 
 void print_hops(std::ostream &output, const Result &result) {
@@ -915,7 +902,7 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
     for (const auto &[name, value] : bindings) {
       output << name << " = " << display_cell(value) << '\n';
     }
-  } else if (command == ".unset" && parameter_name(arguments)) {
+  } else if (command == ".unset" && binding_name(arguments)) {
     bindings.erase(std::string(arguments));
   } else {
     throw std::invalid_argument("unknown or malformed shell command. Enter .help for commands.");
