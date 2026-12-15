@@ -40,7 +40,7 @@ done
 [[ -z $destdir || $destdir == /* ]] || fail 'The staging directory must be an absolute path.'
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null && pwd)
-binary="$source_dir/build/sourcequery"
+binary=${SOURCEQUERY_INSTALL_BINARY:-"$source_dir/build/sourcequery"}
 [[ -x $binary ]] || fail "Missing executable $binary. Run make in the source checkout first."
 
 prefix=${prefix%/}

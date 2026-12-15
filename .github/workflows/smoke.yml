@@ -17,16 +17,16 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Build the binary and the smoke tests
-        run: make -j"$(nproc)" smoke
+        run: make -j"$(nproc)" BUILD=build/custom smoke
 
       - name: Run smoke_test
-        run: build/tests/smoke/smoke_test
+        run: build/custom/tests/smoke/smoke_test
 
       - name: Install and run sq from a staged prefix
         run: |
-          make install PREFIX=/usr DESTDIR="$RUNNER_TEMP/sourcequery"
+          make install BUILD=build/custom PREFIX=/usr DESTDIR="$RUNNER_TEMP/sourcequery"
           export PATH="$RUNNER_TEMP/sourcequery/usr/bin:$PATH"
-          test "$(sq --version)" = "$(build/sourcequery --version)"
+          test "$(sq --version)" = "$(build/custom/sourcequery --version)"
           sq examples/forwarding < examples/forwarding/tour.sql | grep -F frame.js
 
       - name: Package and exercise the native CLI
