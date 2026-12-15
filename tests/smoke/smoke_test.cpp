@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 
 #ifndef SOURCEQUERY_BIN
@@ -113,6 +114,43 @@ TEST_F(SmokeTest, FollowsAParameterThroughTwoFiles) {
   EXPECT_NE(r.output.find("sub/render.cpp"), std::string::npos) << r.output;
   EXPECT_NE(r.output.find("display"), std::string::npos) << r.output;
   EXPECT_NE(r.output.find("send.cpp"), std::string::npos) << r.output;
+}
+
+TEST(SmokeExample, AgendaTourRunsInShellAndCi) {
+  const std::string example = "examples/agenda";
+  const auto tour_path = example + "/tour.sql";
+  std::ifstream tour(tour_path);
+  ASSERT_TRUE(tour.is_open()) << tour_path;
+  const std::string script{std::istreambuf_iterator<char>(tour), std::istreambuf_iterator<char>()};
+
+  const RunResult shell = run({example}, script);
+  ASSERT_EQ(shell.exit_status, 0) << shell.output;
+  EXPECT_NE(shell.output.find("agenda.js:4:8 label [agenda-entry]"), std::string::npos)
+      << shell.output;
+  EXPECT_NE(shell.output.find("label [caption-handoff] This helper adds the agenda prefix"),
+            std::string::npos)
+      << shell.output;
+  EXPECT_NE(shell.output.find("destination  reached"), std::string::npos) << shell.output;
+
+  const RunResult trace =
+      run({example, "-q", "TRACE PARAMETER 'title' IN 'buildCard' FILE 'agenda.js'"});
+  ASSERT_EQ(trace.exit_status, 0) << trace.output;
+  EXPECT_NE(trace.output.find("caption.js:1 formatCaption(text)"), std::string::npos)
+      << trace.output;
+  EXPECT_NE(trace.output.find("label [caption-handoff]"), std::string::npos) << trace.output;
+
+  const RunResult pack =
+      run({example, "--pack", tour_path, "--jobs", "2", "--strict", "--status-json"});
+  ASSERT_EQ(pack.exit_status, 0) << pack.output;
+  EXPECT_NE(pack.output.find(R"("complete":true)"), std::string::npos) << pack.output;
+  EXPECT_NE(pack.output.find(R"("labels":[{"row":1,"path":"agenda.js",)"
+                             R"("line":4,"column":8,"rule":"agenda-entry")"),
+            std::string::npos)
+      << pack.output;
+  EXPECT_NE(pack.output.find(R"("labels":[{"row":2,"path":"caption.js",)"
+                             R"("line":7,"column":12,"rule":"caption-handoff")"),
+            std::string::npos)
+      << pack.output;
 }
 
 TEST_F(SmokeTest, HostAndPortAreHonoured) {
