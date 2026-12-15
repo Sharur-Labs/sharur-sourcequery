@@ -41,7 +41,7 @@ tests: unit smoke
 unit: $(UNIT_TEST)
 smoke: $(SMOKE_TEST)
 install: $(BIN)
-	./install.sh --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
+	SOURCEQUERY_INSTALL_BINARY="$(abspath $<)" ./install.sh --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
 
 $(BIN): LDLIBS += $(SQLITE_LIBS) -pthread
 $(BIN): $(OBJ)/main.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
