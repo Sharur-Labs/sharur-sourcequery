@@ -266,11 +266,14 @@ public:
   explicit Resolver(const std::vector<SourceFile> &files) {
     RustRoots rust_roots;
     for (const auto &file : files) {
-      const fs::path path(repository_path(file.path));
-      if (file.language == "rust" && rust_crate_root(path)) {
-        rust_roots[path.parent_path()].push_back(path);
+      if (ecmascript(file.language)) {
+        files_.emplace(repository_path(file.path), &file);
+      } else if (file.language == "rust") {
+        const fs::path path(repository_path(file.path));
+        if (rust_crate_root(path)) {
+          rust_roots[path.parent_path()].push_back(path);
+        }
       }
-      files_.emplace(path.generic_string(), &file);
     }
     for (const auto &file : files) {
       index(file, rust_roots);
@@ -279,10 +282,15 @@ public:
 
   [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
-    if (!call.supported) {
+    return resolve(source, caller, call.callee, call.supported);
+  }
+
+  [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
+                                   std::string_view callee, bool supported) const {
+    if (!supported) {
       return unsupported;
     }
-    auto callee = trim(call.callee);
+    callee = trim(callee);
     while (callee.size() >= 2 && callee.front() == '(' && callee.back() == ')') {
       callee = trim(callee.substr(1, callee.size() - 2));
     }
@@ -312,26 +320,30 @@ private:
   using Visited = std::set<Symbols>;
 
   void index(const SourceFile &file, const RustRoots &rust_roots) {
-    const fs::path path(repository_path(file.path));
     Location location;
     if (file.language == "rust") {
-      location = rust_location(path, rust_roots);
+      location = rust_location(repository_path(file.path), rust_roots);
     } else if (file.language == "go") {
-      location.group = directory(path);
+      location.group = directory(repository_path(file.path));
       if (!file.package.empty()) {
         location.prefix.push_back(file.package);
         go_packages_[location.group].insert(file.package);
       }
-    } else if (file.language == "python" && path.extension() == ".py") {
-      auto module = path_parts(path.stem() == "__init__" ? path.parent_path()
-                                                         : fs::path(path).replace_extension());
-      add_candidate(python_modules_[module], &file);
-      if (!module.empty() && module.front() == "src") {
-        module.erase(module.begin());
-        add_candidate(python_src_modules_[module], &file);
+    } else if (file.language == "python") {
+      const fs::path path(repository_path(file.path));
+      if (path.extension() == ".py") {
+        auto module = path_parts(path.stem() == "__init__" ? path.parent_path()
+                                                           : fs::path(path).replace_extension());
+        add_candidate(python_modules_[module], &file);
+        if (!module.empty() && module.front() == "src") {
+          module.erase(module.begin());
+          add_candidate(python_src_modules_[module], &file);
+        }
       }
     }
-    locations_.emplace(&file, location);
+    if (file.language == "rust" || file.language == "go") {
+      locations_.emplace(&file, location);
+    }
     for (const auto &binding : file.imports) {
       add_candidate(imports_[{file.path, binding.local}], &binding);
     }
@@ -537,26 +549,41 @@ private:
 
   [[nodiscard]] Resolution from_module(const SourceFile &source, const std::string &specifier,
                                        const Names &names, Visited visited) const {
-    const auto paths = source.language == "python" ? python_module(source, specifier)
-                                                   : js_module(source, specifier);
+    const auto paths = python_module(source, specifier);
     if (paths.ambiguous) {
       return ambiguous;
     }
     if (paths.value == nullptr) {
       return {};
     }
-    if (source.language == "python") {
-      return resolve_script(*paths.value, names, std::move(visited));
+    return resolve_script(*paths.value, names, std::move(visited));
+  }
+
+  [[nodiscard]] Resolution from_js_import(const SourceFile &source, const Import &binding,
+                                          const Names &names) const {
+    const auto [entry, inserted] = js_modules_.try_emplace(&binding);
+    if (inserted) {
+      entry->second = js_module(source, binding.module);
     }
-    return names.size() == 1
-               ? resolve_match(find(exports_, Symbols{paths.value->path, names.front()}))
-               : unsupported;
+    const auto paths = entry->second;
+    if (paths.ambiguous) {
+      return ambiguous;
+    }
+    if (paths.value == nullptr) {
+      return {};
+    }
+    const auto count = names.size() - 1 + static_cast<std::size_t>(!binding.member.empty());
+    if (count != 1) {
+      return unsupported;
+    }
+    const auto &name = binding.member.empty() ? names.back() : binding.member;
+    return resolve_match(find(exports_, Symbols{paths.value->path, name}));
   }
 
   [[nodiscard]] Resolution resolve_script(const SourceFile &source, const Names &names,
                                           Visited visited) const {
     const Symbols symbol{source.path, names.front()};
-    if (visited.size() >= 64 || !visited.insert(symbol).second) {
+    if (visited.size() >= 64) {
       return unsupported;
     }
     const auto local = find(local_, symbol);
@@ -572,6 +599,13 @@ private:
       return names.size() == 1 ? Resolution{} : unsupported;
     }
     const auto &binding = *import.value;
+    if (ecmascript(source.language)) {
+      return names.size() == 1 && binding.member.empty() ? unsupported
+                                                         : from_js_import(source, binding, names);
+    }
+    if (!visited.insert(symbol).second) {
+      return unsupported;
+    }
     Names rest(names.begin() + 1, names.end());
     if (binding.member.empty()) {
       if (source.language == "python") {
@@ -612,6 +646,8 @@ private:
   std::map<Symbols, Candidates<Function>> local_, exports_;
   std::map<Symbols, Candidates<Import>> imports_;
   std::map<Shared, Candidates<Function>> shared_;
+  // Resolve a relative module path once per binding, including misses.
+  mutable std::unordered_map<const Import *, Candidates<SourceFile>> js_modules_;
 };
 
 class Signature {
