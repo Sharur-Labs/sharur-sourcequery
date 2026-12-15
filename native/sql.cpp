@@ -2,6 +2,7 @@
 
 #include "completion.hpp"
 #include "flow.hpp"
+#include "parser.hpp"
 #include "trace.hpp"
 
 #include <sqlite3.h>
@@ -248,25 +249,6 @@ const ParameterRows &parameter_rows(const std::vector<ParameterRows> &rows,
   return *(next - 1);
 }
 
-void retain_argument_prefix(Argument &argument) {
-  // Keep one byte after the preview limit so lifecycle can distinguish
-  // truncated previews from complete expressions, and retain the full keyword.
-  const auto keyword_end = static_cast<std::size_t>(argument.keyword_offset) +
-                           argument.keyword_length;
-  auto keep = std::max(lifecycle_preview_bytes + 1, keyword_end);
-  if (argument.text.size() <= keep) {
-    return;
-  }
-  while (keep < argument.text.size() &&
-         (static_cast<unsigned char>(argument.text[keep]) & 0xc0) == 0x80) {
-    ++keep;
-  }
-  if (keep < argument.text.size()) {
-    argument.original_text_length = static_cast<ByteOffset>(argument.text.size());
-    argument.text = argument.text.substr(0, keep);
-  }
-}
-
 void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
   struct Counts {
     std::int64_t files = 0, definitions = 0, calls = 0, partial = 0;
@@ -325,8 +307,12 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
         const auto call_id =
             insert(add_call.get(), function_id, call.callee, call.line, call.column);
         for (auto &argument : call.arguments) {
+          const auto text = file.argument_source && argument.original_text_length != 0
+                                ? std::string_view(*file.argument_source)
+                                      .substr(argument.offset, argument.original_text_length)
+                                : std::string_view(argument.text);
           const auto id =
-              insert(add_argument.get(), call_id, argument.text, argument.position, argument.line,
+              insert(add_argument.get(), call_id, text, argument.position, argument.line,
                      argument.column, static_cast<std::int64_t>(argument.offset));
           if (id != ++argument_count) {
             throw QueryError("Unexpected argument index order.");
@@ -377,6 +363,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
       std::vector<ParameterUse>().swap(function.parameter_uses);
       std::vector<ParameterAlias>().swap(function.parameter_use_aliases);
     }
+    file.argument_source.reset();
   }
 
   const auto add_totals = prepare(db, "INSERT INTO language_totals VALUES (?, ?, ?, ?, ?)");
@@ -653,7 +640,8 @@ bool use_disk(const std::vector<SourceFile> &files) {
       for (const auto &call : function.calls) {
         rows += call.arguments.size();
         for (const auto &argument : call.arguments) {
-          text_bytes += argument.text.size();
+          text_bytes += argument.original_text_length != 0 ? argument.original_text_length
+                                                           : argument.text.size();
         }
       }
       if (rows >= 100'000 || text_bytes >= 8 * 1024 * 1024) {

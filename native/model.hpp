@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -60,8 +61,8 @@ struct Argument {
   // A named argument keyword is part of the owned argument text. Store byte offsets so
   // moving the record cannot invalidate the name.
   ByteOffset keyword_offset = 0, keyword_length = 0;
-  // Nonzero when the SQL index kept the full expression and this record keeps
-  // only the prefix needed by lifecycle previews and named-argument binding.
+  // Nonzero when this record keeps only the prefix needed by lifecycle previews
+  // and named-argument binding. The source snapshot or SQL holds the full text.
   ByteOffset original_text_length = 0;
 };
 
@@ -129,5 +130,8 @@ struct SourceFile {
   bool has_errors = false;
   std::vector<Import> imports;
   std::string package; // Go or Java package name
+  // For cropped arguments, use their offsets and original lengths to read the
+  // full expression until it has been inserted into SQL.
+  std::shared_ptr<const std::string> argument_source = nullptr;
 };
 } // namespace sq
