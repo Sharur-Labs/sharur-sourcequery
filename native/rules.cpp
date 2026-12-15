@@ -22,17 +22,17 @@ public:
   RuleParser(std::string_view source, std::string_view path)
       : source_(source), path_(path), lexer_(source) {}
 
-  std::vector<TraceRule> parse() {
+  std::vector<Rule> parse() {
     if (const auto nul = source_.find('\0'); nul != std::string_view::npos) {
       fail(nul, "rule file must not contain NUL bytes");
     }
-    std::vector<TraceRule> rules;
+    std::vector<Rule> rules;
     for (auto start = lexer_.next(); start.kind != Kind::end; start = lexer_.next()) {
       require_keyword(start, "RULE");
-      TraceRule rule;
+      Rule rule;
       rule.name = read_text("rule name", 128);
       require_keyword(lexer_.next(), "WHEN");
-      Token after;
+      Token after{};
       do {
         read_condition(rule);
         after = lexer_.next();
@@ -97,25 +97,33 @@ private:
       std::size_t value = 0;
       const auto *end = number.text.data() + number.text.size();
       const auto result = std::from_chars(number.text.data(), end, value);
-      if (result.ec == std::errc{} && result.ptr == end && value > 0) {
+      if (result.ec == std::errc{} && result.ptr == end) {
         return {comparison, value};
       }
     }
-    fail(number.offset, "expected a positive integer");
+    fail(number.offset, "expected a non-negative integer");
   }
 
-  std::string read_status() {
-    constexpr std::array<std::string_view, 6> statuses{
-        "resolved", "terminal", "cycle", "unresolved", "unsupported", "ambiguous"};
+  Builtin read_builtin() {
+    constexpr std::array<std::pair<std::string_view, Builtin>, 6> builtins{{
+        {"TRACE", Builtin::trace},
+        {"LIFECYCLE", Builtin::lifecycle},
+        {"LOCATE", Builtin::locate},
+        {"CALLS TO", Builtin::calls_to},
+        {"CALLS FROM", Builtin::calls_from},
+        {"DEFINITIONS", Builtin::definitions},
+    }};
     const auto token = lexer_.next();
     if (token.kind == Kind::text) {
-      auto status = unquote(token);
-      if (std::find(statuses.begin(), statuses.end(), status) != statuses.end()) {
-        return status;
+      const auto name = unquote(token);
+      const auto match = std::find_if(builtins.begin(), builtins.end(),
+                                      [&](const auto &entry) { return entry.first == name; });
+      if (match != builtins.end()) {
+        return match->second;
       }
     }
-    fail(token.offset, "expected 'resolved', 'terminal', 'cycle', 'unresolved', 'unsupported' or "
-                       "'ambiguous'");
+    fail(token.offset, "expected 'TRACE', 'LIFECYCLE', 'LOCATE', 'CALLS TO', 'CALLS FROM' or "
+                       "'DEFINITIONS'");
   }
 
   bool read_boolean() {
@@ -126,7 +134,7 @@ private:
     fail(token.offset, "expected TRUE or FALSE");
   }
 
-  void read_condition(TraceRule &rule) {
+  void read_condition(Rule &rule) {
     const auto field = lexer_.next();
     const bool hop = keyword(field, "HOP");
     if (hop || keyword(field, "FANOUT")) {
@@ -135,19 +143,39 @@ private:
       predicate = read_number(lexer_.next());
       return;
     }
-    const bool status = keyword(field, "STATUS");
-    if (!status && !keyword(field, "CROSSES_MODULE")) {
-      fail(field.offset, "expected HOP, FANOUT, STATUS or CROSSES_MODULE");
+    if (keyword(field, "BUILTIN")) {
+      require_unused(field, rule.builtin.has_value());
+      require_equal();
+      rule.builtin = read_builtin();
+      return;
     }
-    require_unused(field, status ? rule.status.has_value() : rule.crosses_module.has_value());
+    if (keyword(field, "CROSSES_MODULE")) {
+      require_unused(field, rule.crosses_module.has_value());
+      require_equal();
+      rule.crosses_module = read_boolean();
+      return;
+    }
+    constexpr std::array<std::pair<std::string_view, std::optional<std::string> Rule::*>, 4>
+        text_fields{{{"STATUS", &Rule::status},
+                     {"DEFINITION", &Rule::definition},
+                     {"FUNCTION", &Rule::function},
+                     {"CALLEE", &Rule::callee}}};
+    for (const auto &[name, member] : text_fields) {
+      if (keyword(field, name)) {
+        require_unused(field, (rule.*member).has_value());
+        require_equal();
+        rule.*member = read_text(name, 1024);
+        return;
+      }
+    }
+    fail(field.offset,
+         "expected BUILTIN, HOP, FANOUT, STATUS, CROSSES_MODULE, DEFINITION, FUNCTION or CALLEE");
+  }
+
+  void require_equal() {
     const auto op = lexer_.next();
     if (op.text != "=") {
       fail(op.offset, "expected '='");
-    }
-    if (status) {
-      rule.status = read_status();
-    } else {
-      rule.crosses_module = read_boolean();
     }
   }
 
@@ -174,13 +202,18 @@ bool RuleNumber::matches(std::size_t actual) const {
   return false;
 }
 
-bool TraceRule::matches(const RuleFacts &facts) const {
-  return (!hop || hop->matches(facts.hop)) && (!fanout || fanout->matches(facts.fanout)) &&
-         (!status || *status == facts.status) &&
+bool Rule::matches(const RuleFacts &facts) const {
+  return (!builtin || *builtin == facts.builtin) &&
+         (!hop || (facts.hop && hop->matches(*facts.hop))) &&
+         (!fanout || (facts.fanout && fanout->matches(*facts.fanout))) &&
+         (!status || *status == facts.status) && (!function || *function == facts.function) &&
+         (!callee || *callee == facts.callee) &&
+         (!definition ||
+          (facts.builtin == Builtin::definitions && *definition == facts.function)) &&
          (!crosses_module || crosses_module == facts.crosses_module);
 }
 
-std::vector<TraceRule> parse_rules(std::string_view source, std::string_view path) {
+std::vector<Rule> parse_rules(std::string_view source, std::string_view path) {
   return RuleParser(source, path).parse();
 }
 } // namespace sq

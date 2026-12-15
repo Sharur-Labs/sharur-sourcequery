@@ -309,7 +309,10 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
   if (bindings.count("limit") != 0) {
     sql += " LIMIT :limit";
   }
-  return TraceQuery{std::move(sql), std::move(bindings)};
+  const auto builtin = definitions ? Builtin::definitions
+                       : calls_from ? Builtin::calls_from
+                                    : Builtin::calls_to;
+  return TraceQuery{std::move(sql), std::move(bindings), builtin};
 }
 
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters) {
@@ -339,7 +342,7 @@ std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &
     throw QueryError("Expected " + std::string(syntax) + ".");
   }
 
-  return TraceQuery{trace_sql(bindings), std::move(bindings)};
+  return TraceQuery{trace_sql(bindings), std::move(bindings), Builtin::trace};
 }
 
 std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters) {
@@ -379,7 +382,7 @@ WHERE files.path = :path AND :line BETWEEN functions.line AND functions.end_line
 ORDER BY functions.line, functions.column, functions.end_line, functions.id,
          calls.column, calls.id, arguments.position, arguments.id
 )sql",
-                    std::move(bindings)};
+                    std::move(bindings), Builtin::locate};
 }
 
 // The one-shot CLI can answer reference questions before opening an index.

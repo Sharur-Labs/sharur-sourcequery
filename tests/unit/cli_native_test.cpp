@@ -340,6 +340,108 @@ TEST_F(NativeCliTest, ReloadRescansTheRootAndPreservesBindings) {
   EXPECT_LT(reload, second_callee);
 }
 
+TEST_F(NativeCliTest, RepositoryRulesLabelOnlyTheSelectedTraceTree) {
+  write("app.js", "import { preview } from './preview.js';\n"
+                  "function greet(label) { preview(label); }\n");
+  write("preview.js", "export function preview(label) { card(label); footer(label); }\n"
+                      "function card(label) { return label; }\n"
+                      "function footer(label) { return label; }\n");
+  write("a/route.sq", "-- Labels are ordered by file, then declaration.\n"
+                      "Rule 'branch' When HOP = 2 AND FANOUT >= 2 EMIT 'Two next steps';\n");
+  write("z.sq", "RULE 'local' WHEN CROSSES_MODULE = FALSE AND STATUS = 'terminal' "
+                "EMIT 'Same file';\n"
+                "RULE 'handoff' WHEN CROSSES_MODULE = TRUE EMIT 'Across files';\n");
+  write("build/ignored.sq", "RULE 'ignored' WHEN HOP >= 1 EMIT 'From the build folder';\n");
+  std::error_code symlink_error;
+  fs::create_symlink(root_ / "build/ignored.sq", root_ / "linked.sq", symlink_error);
+
+  const std::string query = "TRACE PARAMETER 'label' IN 'greet'";
+  const auto tree = invoke({"-q", query});
+  EXPECT_EQ(tree.status, 0) << tree.errors;
+  EXPECT_TRUE(tree.errors.empty());
+  EXPECT_NE(tree.output.find("label [handoff] Across files"), std::string::npos);
+  EXPECT_NE(tree.output.find("label [branch] Two next steps\n   │  label [local] Same file"),
+            std::string::npos);
+  EXPECT_EQ(tree.output.find("label [ignored]"), std::string::npos);
+
+  const auto classic = invoke({"--format", "classic", "-q", query});
+  EXPECT_EQ(classic.status, 0) << classic.errors;
+  EXPECT_NE(classic.output.find("app.js:2:25 label [handoff] Across files"), std::string::npos);
+  EXPECT_NE(classic.output.find("label [branch] Two next steps"), std::string::npos);
+
+  const auto filtered = invoke({"-q", query + " TO 'card'"});
+  EXPECT_EQ(filtered.status, 0) << filtered.errors;
+  EXPECT_NE(filtered.output.find("label [local] Same file"), std::string::npos);
+  EXPECT_EQ(filtered.output.find("label [branch]"), std::string::npos);
+  EXPECT_EQ(filtered.output.find("label [handoff]"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, RepositoryRulesAnnotateNativeCommandsInPacksAndJson) {
+  write("app.js", "function greet(label) { render(label); }\n");
+  write("rules.sq",
+        "RULE 'lifecycle' WHEN BUILTIN = 'LIFECYCLE' AND HOP = 0 EMIT 'Starting point';\n"
+        "RULE 'locate' WHEN BUILTIN = 'LOCATE' AND FUNCTION = 'greet' EMIT 'Look here';\n"
+        "RULE 'incoming' WHEN BUILTIN = 'CALLS TO' AND FUNCTION = 'greet' EMIT 'Caller';\n"
+        "RULE 'outgoing' WHEN BUILTIN = 'CALLS FROM' AND CALLEE = 'render' EMIT 'Target';\n"
+        "RULE 'definition' WHEN DEFINITION = 'greet' EMIT 'The entry point';\n"
+        "RULE 'trace' WHEN BUILTIN = 'TRACE' AND STATUS = 'unresolved' EMIT 'End of route';\n");
+  write("queries.sql", "LIFECYCLE FROM 'app.js' LINE 1 COLUMN 16 SYMBOL 'label';\n"
+                       "LOCATE 'app.js' LINE 1;\n"
+                       "CALLS TO 'render';\n"
+                       "CALLS FROM 'greet';\n"
+                       "DEFINITIONS 'greet';\n"
+                       "TRACE PARAMETER 'label' IN 'greet';\n"
+                       "SELECT 'greet' AS function_name, 'render' AS callee, 0 AS hop;\n");
+  const auto pack = (root_ / "queries.sql").string();
+  const auto result = invoke({"--pack", pack, "--jobs", "2", "--strict", "--status-json"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  EXPECT_NE(result.output.find("\"indexed_files\":1"), std::string::npos);
+  for (const auto *rule : {"lifecycle", "locate", "incoming", "outgoing", "definition", "trace"}) {
+    SCOPED_TRACE(rule);
+    const auto marker = "\"rule\":\"" + std::string(rule) + '"';
+    const auto match = result.output.find(marker);
+    ASSERT_NE(match, std::string::npos);
+    EXPECT_EQ(result.output.find(marker, match + 1), std::string::npos);
+  }
+  EXPECT_NE(result.output.find(R"("row":1,"path":"app.js","line":1,"column":1,"rule":"definition")"),
+            std::string::npos);
+  const auto normal = invoke({"--pack", pack});
+  EXPECT_EQ(normal.status, 0) << normal.errors;
+  EXPECT_NE(normal.output.find("app.js:1:1 label [definition] The entry point"), std::string::npos);
+  EXPECT_NE(normal.output.find("label [trace] End of route"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, RuleDiagnosticsAndReloadKeepRepositoryQueriesUsable) {
+  write("app.js", "function greet(label) { render(label); }\n");
+  write("active.sq", "RULE 'before' WHEN DEFINITION = 'greet' EMIT 'Original';\n");
+  write("broken.sq", "RULE 'partial' WHEN DEFINITION = 'greet' EMIT 'Discarded';\n"
+                     "RULE 'invalid' WHEN UNKNOWN = 2 EMIT 'Invalid';\n");
+  const std::string query = "DEFINITIONS :name;\n";
+  InputWithEdit script(
+      ".param name=greet\n" + query,
+      [&] {
+        fs::remove(root_ / "active.sq");
+        write("new.sq", "RULE 'after' WHEN DEFINITION = 'greet' EMIT 'It''s new\x1b';\n");
+      },
+      ".reload\n" + query);
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_NE(result.errors.find("warning: broken.sq:2:21:"), std::string::npos);
+  EXPECT_EQ(result.output.find("label [partial]"), std::string::npos);
+  const auto before = result.output.find("label [before] Original");
+  const auto reload = result.output.find("Index reloaded.");
+  const auto after = result.output.find("label [after] It's new\\x1b");
+  ASSERT_NE(before, std::string::npos);
+  ASSERT_NE(reload, std::string::npos);
+  ASSERT_NE(after, std::string::npos);
+  EXPECT_LT(before, reload);
+  EXPECT_LT(reload, after);
+  EXPECT_EQ(result.output.find("label [before]", before + 1), std::string::npos);
+}
+
 TEST_F(NativeCliTest, FailedReloadKeepsThePreviousIndexAvailable) {
   write("card.js", "function browse(label) { prepare(label); }\n");
   const std::string query = "SELECT name FROM functions WHERE name = :caller;\n";

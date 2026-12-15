@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -9,6 +10,10 @@ namespace sq {
 // Source lines, UTF-8 byte columns and positions are one-based.
 // Offsets are zero-based byte indices, and end offsets are exclusive.
 using Names = std::vector<std::string>;
+
+enum class Builtin : std::uint8_t {
+  none, trace, lifecycle, locate, calls_to, calls_from, definitions
+};
 
 struct CallSite {
   std::size_t offset, end_offset;

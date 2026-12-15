@@ -1,5 +1,7 @@
 #pragma once
 
+#include "model.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -9,8 +11,9 @@
 
 namespace sq {
 struct RuleFacts {
-  std::size_t hop, fanout;
-  std::string_view status;
+  Builtin builtin;
+  std::optional<std::size_t> hop, fanout;
+  std::string_view status, function, callee;
   std::optional<bool> crosses_module;
 };
 
@@ -22,15 +25,16 @@ struct RuleNumber {
   [[nodiscard]] bool matches(std::size_t actual) const;
 };
 
-struct TraceRule {
+struct Rule {
   std::string name, message;
+  std::optional<Builtin> builtin;
   std::optional<RuleNumber> hop, fanout;
-  std::optional<std::string> status;
+  std::optional<std::string> status, definition, function, callee;
   std::optional<bool> crosses_module;
 
   [[nodiscard]] bool matches(const RuleFacts &facts) const;
 };
 
 // Throws std::invalid_argument with the file location of malformed syntax.
-std::vector<TraceRule> parse_rules(std::string_view source, std::string_view path);
+std::vector<Rule> parse_rules(std::string_view source, std::string_view path);
 } // namespace sq
