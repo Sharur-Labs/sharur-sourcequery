@@ -27,7 +27,8 @@ Java package names come from source declarations.
 
 Resolution compares argument counts. Overloads still compatible by count
 produce `ambiguous`, and vararg elements have no individual parameter
-binding. Calls through value receivers, `super`, explicit method type
+binding. A qualified call is also ambiguous if the same type is indexed
+from multiple source roots and the caller has no local declaration to use. Calls through value receivers, `super`, explicit method type
 arguments and constructor invocations remain visible for navigation.
 Runtime dispatch, inheritance, wildcard imports, pattern-variable scopes,
 field value flow and compiler-generated members are outside the model.

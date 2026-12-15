@@ -21,17 +21,19 @@ public:
                                        const Call &call, const Names &names) const;
 
 private:
-  struct Target {
-    const SourceFile *file;
-    const Function *function;
-  };
-  using Methods = std::map<std::string, std::vector<Target>, std::less<>>;
+  using Methods = std::map<std::string, std::vector<const Function *>, std::less<>>;
+  using Declarations = std::map<const SourceFile *, Methods>;
 
-  [[nodiscard]] JavaResolution match(const SourceFile &source, const Methods &methods,
-                                     std::string_view name, std::size_t arity,
-                                     bool static_only) const;
+  [[nodiscard]] static JavaResolution match(const Methods &methods, std::string_view name,
+                                            std::size_t arity, bool static_only, bool same_file);
+  [[nodiscard]] static JavaResolution static_match(const Declarations &types,
+                                                   const SourceFile &source, std::string_view name,
+                                                   std::size_t arity);
 
-  std::map<std::string, Methods, std::less<>> types_;
+  [[nodiscard]] JavaResolution resolve_static(const SourceFile &source, std::string scope,
+                                              const Names &names, std::size_t arity) const;
+
+  std::map<std::string, Declarations, std::less<>> types_;
 };
 
 } // namespace sq
