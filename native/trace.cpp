@@ -53,20 +53,64 @@ std::int64_t read_integer(Token token, std::string_view clause, std::int64_t min
                    std::to_string(minimum) + " through " + std::to_string(maximum) + ".");
 }
 
-std::string trace_sql(const Bindings &bindings) {
-  constexpr std::string_view location =
-      "step.path || ':' || step.call_line || ':' || step_call.column || "
-      "'[argument ' || step.argument_position || ']'";
-  constexpr std::string_view callee_label =
-      "CASE WHEN length(step.callee) > 60 THEN substr(step.callee, 1, 59) || '…' "
-      "ELSE substr(step.callee, 1, 60) END";
+// A scoped trace can look up the file first, then its definitions and
+// parameters. Unary + leaves the exact text comparison in place and keeps
+// the parameter lookup on the function_id index when the name is common.
+constexpr std::string_view scoped_trace_origin = R"sql(
+    FROM files AS file
+    CROSS JOIN functions AS definition ON definition.file_id = file.id
+    CROSS JOIN parameters AS parameter ON parameter.function_id = definition.id
+    WHERE file.path = :path AND +parameter.name = :parameter)sql";
 
-  const bool filter_callee = bindings.count("callee") != 0;
-  std::string sql = "WITH RECURSIVE\n";
-  if (filter_callee) {
-    // Compute which parameters can reach the selected callee once. The path walk
-    // still preserves distinct routes and tests cycles against each route.
-    sql += R"sql(reachable(parameter_id) AS (
+constexpr std::string_view named_trace_origin = R"sql(
+    FROM functions AS definition
+    CROSS JOIN parameters AS parameter ON parameter.function_id = definition.id
+    CROSS JOIN files AS file ON file.id = definition.file_id
+    WHERE +parameter.name = :parameter)sql";
+
+constexpr std::string_view trace_origin = R"sql(
+    FROM parameters AS parameter
+    JOIN functions AS definition ON definition.id = parameter.function_id
+    JOIN files AS file ON file.id = definition.file_id
+    WHERE parameter.name = :parameter)sql";
+
+// Deduplicate the parameters reachable from the chosen file before working
+// backward from matches for TO. The filtered path walk then only visits
+// branches that could reach a match and still keeps distinct routes.
+constexpr std::string_view scoped_trace_reachability = R"sql(
+forward_parameters(parameter_id) AS (
+    SELECT id FROM origin
+    WHERE EXISTS (SELECT 1 FROM calls WHERE callee = :callee)
+    UNION
+    SELECT link.target_parameter_id
+    FROM forward_parameters AS forward
+    CROSS JOIN _flow_edges AS edge ON edge.parameter_id = forward.parameter_id
+    CROSS JOIN argument_links AS link ON link.argument_id = edge.argument_id
+    WHERE link.status = 'resolved'
+),
+forward_edges AS (
+    SELECT edge.parameter_id, argument.call_id,
+           CASE WHEN link.status = 'resolved' THEN link.target_parameter_id END AS target_parameter_id
+    FROM forward_parameters AS forward
+    CROSS JOIN _flow_edges AS edge ON edge.parameter_id = forward.parameter_id
+    CROSS JOIN arguments AS argument ON argument.id = edge.argument_id
+    CROSS JOIN argument_links AS link ON link.argument_id = edge.argument_id
+    LIMIT -1
+),
+reachable(parameter_id) AS (
+    SELECT edge.parameter_id
+    FROM forward_edges AS edge
+    CROSS JOIN calls AS site ON site.id = edge.call_id
+    WHERE site.callee = :callee
+    UNION
+    SELECT edge.parameter_id
+    FROM reachable
+    CROSS JOIN forward_edges AS edge ON edge.target_parameter_id = reachable.parameter_id
+),
+)sql";
+
+constexpr std::string_view trace_reachability = R"sql(
+reachable(parameter_id) AS (
     SELECT edge.parameter_id
     FROM calls AS site
     JOIN arguments AS argument ON argument.call_id = site.id
@@ -80,27 +124,43 @@ std::string trace_sql(const Bindings &bindings) {
     WHERE link.status = 'resolved'
 ),
 )sql";
+
+std::string trace_sql(const Bindings &bindings) {
+  constexpr std::string_view location =
+      "step.path || ':' || step.call_line || ':' || step_call.column || "
+      "'[argument ' || step.argument_position || ']'";
+  constexpr std::string_view callee_label =
+      "CASE WHEN length(step.callee) > 60 THEN substr(step.callee, 1, 59) || '…' "
+      "ELSE substr(step.callee, 1, 60) END";
+
+  const bool filter_callee = bindings.count("callee") != 0;
+  const bool scope_file = bindings.count("path") != 0;
+  const bool scope_function = bindings.count("function_name") != 0;
+  std::string_view origin = trace_origin;
+  if (scope_file) {
+    origin = scoped_trace_origin;
+  } else if (scope_function && !filter_callee) {
+    // An unfiltered named trace can seek the definition before its parameters.
+    origin = named_trace_origin;
   }
-  sql += R"sql(origin AS (
+  std::string sql = R"sql(WITH RECURSIVE
+origin AS (
     SELECT parameter.id, file.path, definition.name AS function_name,
            definition.line, definition.column, parameter.name AS parameter_name,
-           parameter.position
-    FROM parameters AS parameter
-    JOIN functions AS definition ON definition.id = parameter.function_id
-    JOIN files AS file ON file.id = definition.file_id
-    WHERE parameter.name = :parameter)sql";
-  if (bindings.count("function_name") != 0) {
+           parameter.position)sql";
+  sql += origin;
+  if (scope_function) {
     sql += " AND definition.name = :function_name";
   }
-  if (bindings.count("path") != 0) {
-    sql += " AND file.path = :path";
-  }
-  if (filter_callee) {
+  if (filter_callee && !scope_file) {
     sql += " AND parameter.id IN (SELECT parameter_id FROM reachable)";
   }
-  sql += R"sql(
-),
-walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs,
+  // Keep the origin lookup independent of the walk and its final projection.
+  sql += "\n    LIMIT -1\n),\n";
+  if (filter_callee) {
+    sql += scope_file ? scoped_trace_reachability : trace_reachability;
+  }
+  sql += R"sql(walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs,
      argument_path, parent_chain, callee_label) AS (
     SELECT origin.id, step.parameter_id, step.argument_id, 1,
            ',' || origin.id || ',', )sql";
@@ -110,7 +170,11 @@ walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs,
   sql += R"sql(
     FROM origin
     JOIN flows AS step ON step.parameter_id = origin.id
-    JOIN calls AS step_call ON step_call.id = step.call_id
+    JOIN calls AS step_call ON step_call.id = step.call_id)sql";
+  if (filter_callee && scope_file) {
+    sql += "\n    WHERE origin.id IN (SELECT parameter_id FROM reachable)";
+  }
+  sql += R"sql(
     UNION ALL
     SELECT walk.origin_id, step.parameter_id, step.argument_id, walk.hop + 1,
            walk.visited || step.parameter_id || ',', walk.breadcrumbs || ' -> ' || )sql";
@@ -134,8 +198,10 @@ walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs,
 )
 SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_function,
        origin.line AS origin_line, origin.parameter_name AS origin_parameter,
-       step.path, step.function_name, step.parameter, step.via, step.callee,
-       step.argument_position, step.argument, step.call_line,
+       step_file.path, step_definition.name AS function_name,
+       step_parameter.name AS parameter, edge.via, step_call.callee,
+       argument.position AS argument_position, argument.text AS argument,
+       step_call.line AS call_line,
        target_file.path AS target_path, target_function.name AS target_function,
        target.name AS target_parameter, target.line AS target_line,
        CASE
@@ -149,20 +215,26 @@ SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_func
        walk.breadcrumbs,
        origin.id, origin.line, origin.column, step_call.column, walk.argument_path, walk.parent_chain
 FROM walk
+CROSS JOIN arguments AS argument ON argument.id = walk.argument_id
+CROSS JOIN calls AS step_call ON step_call.id = argument.call_id
 CROSS JOIN origin ON origin.id = walk.origin_id
-CROSS JOIN flows AS step ON step.parameter_id = walk.parameter_id AND step.argument_id = walk.argument_id
-JOIN calls AS step_call ON step_call.id = step.call_id
-JOIN argument_links AS link ON link.argument_id = step.argument_id
+CROSS JOIN parameters AS step_parameter ON step_parameter.id = walk.parameter_id
+CROSS JOIN functions AS step_definition ON step_definition.id = step_parameter.function_id
+CROSS JOIN files AS step_file ON step_file.id = step_definition.file_id
+-- A composite-index lookup reads the single flow edge for this hop.
+CROSS JOIN _flow_edges AS edge INDEXED BY flows_by_parameter
+    ON edge.parameter_id = walk.parameter_id AND edge.argument_id = walk.argument_id
+CROSS JOIN argument_links AS link ON link.argument_id = walk.argument_id
 LEFT JOIN parameters AS target ON target.id = link.target_parameter_id
 LEFT JOIN functions AS target_function ON target_function.id = target.function_id
 LEFT JOIN files AS target_file ON target_file.id = target_function.file_id)sql";
   if (filter_callee) {
-    sql += " WHERE step.callee = :callee";
+    sql += " WHERE step_call.callee = :callee";
   }
   sql += R"sql(
 ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id, walk.hop,
-         step.path, step.call_line, step_call.column, step.argument_position, walk.breadcrumbs,
-         step.argument_id)sql";
+         step_file.path, step_call.line, step_call.column, argument.position, walk.breadcrumbs,
+         walk.argument_id)sql";
   return sql;
 }
 

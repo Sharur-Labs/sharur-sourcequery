@@ -181,7 +181,8 @@ TEST(NativeSql, DeepTraceStopsAtCycleAndContinuesOnOtherBranches) {
   for (int directory = 0; directory < 5; ++directory) {
     path += std::string(240, 'a') + '/';
   }
-  QueryEngine engine({sq::parse_file(path + "browse.py", source, "python")});
+  path += "browse.py";
+  QueryEngine engine({sq::parse_file(path, source, "python")});
 
   const auto result = engine.query("TRACE PARAMETER 'x' IN 'f0';");
   ASSERT_EQ(result.rows.size(), length + 1U);
@@ -201,11 +202,46 @@ TEST(NativeSql, DeepTraceStopsAtCycleAndContinuesOnOtherBranches) {
   EXPECT_EQ(filtered.rows.front(), result.rows.back());
   EXPECT_EQ(filtered.trace_rows.front().argument_path, result.trace_rows.back().argument_path);
 
-  const auto cycle = engine.query("TRACE PARAMETER 'x' IN 'f0' TO 'f0';");
+  const auto cycle = engine.query("TRACE PARAMETER 'x' IN 'f0' FILE :origin TO 'f0';",
+                                  {{"origin", path}});
   ASSERT_EQ(cycle.rows.size(), 1U);
   EXPECT_EQ(cycle.rows.front(), result.rows[length - 1]);
   EXPECT_TRUE(engine.query("TRACE PARAMETER 'x' IN 'f0' TO 'preview';").rows.empty());
   EXPECT_THROW(engine.query("SELECT zeroblob(5 * 1024 * 1024);"), QueryError);
+}
+
+TEST(NativeSql, ScopedTracePrunesBranchingPathsWithoutTheSelectedCallee) {
+  std::string source = R"py(from screen import forward
+
+def browse(label):
+    branch0(label)
+    forward(label, label)
+)py";
+  constexpr int layers = 20;
+  for (int index = 0; index < layers; ++index) {
+    const auto next = "branch" + std::to_string(index + 1) + "(text)\n";
+    source += "\ndef branch" + std::to_string(index) + "(text):\n    " + next + "    " + next;
+  }
+  const auto screen = R"py(def forward(title, subtitle):
+    show(title + subtitle)
+)py";
+  QueryEngine engine({sq::parse_file("app.py", source, "python"),
+                      sq::parse_file("screen.py", screen, "python"),
+                      sq::parse_file("other.py", "def browse(label):\n    show(label)\n"
+                                                "    preview(label)\n", "python")});
+
+  const auto scoped = engine.query("TRACE PARAMETER 'label' FILE 'app.py' TO 'show';");
+  ASSERT_EQ(scoped.rows.size(), 2U);
+  ASSERT_EQ(scoped.trace_rows.size(), 2U);
+  EXPECT_NE(scoped.trace_rows[0].argument_path, scoped.trace_rows[1].argument_path);
+  for (const auto &row : scoped.rows) {
+    EXPECT_EQ(std::get<std::int64_t>(row[0]), 2);
+    EXPECT_EQ(std::get<std::string>(row[1]), "app.py");
+    EXPECT_EQ(std::get<std::string>(row[5]), "screen.py");
+  }
+  EXPECT_TRUE(engine.query("TRACE PARAMETER 'label' IN 'browse' FILE 'app.py' TO 'preview';")
+                  .rows.empty());
+  EXPECT_TRUE(engine.query("TRACE PARAMETER 'label' FILE 'missing.py' TO 'show';").rows.empty());
 }
 
 TEST(NativeSql, CrossTraceUsesIndexedLookupsForManyOrigins) {
