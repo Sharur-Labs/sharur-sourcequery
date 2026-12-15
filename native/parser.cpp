@@ -20,6 +20,7 @@ const TSLanguage *tree_sitter_c_sharp();
 const TSLanguage *tree_sitter_rust();
 const TSLanguage *tree_sitter_go();
 const TSLanguage *tree_sitter_java();
+const TSLanguage *tree_sitter_ruby();
 }
 
 namespace sq {
@@ -30,7 +31,7 @@ struct Grammar {
   void (*extract)(SourceFile &, TSNode, std::string_view);
 };
 
-constexpr std::array<Grammar, 10> grammars{{
+constexpr std::array<Grammar, 11> grammars{{
     {"python", tree_sitter_python, extract_script},
     {"javascript", tree_sitter_javascript, extract_script},
     {"typescript", tree_sitter_typescript, extract_script},
@@ -41,6 +42,7 @@ constexpr std::array<Grammar, 10> grammars{{
     {"rust", tree_sitter_rust, extract_compiled},
     {"go", tree_sitter_go, extract_compiled},
     {"java", tree_sitter_java, extract_java},
+    {"ruby", tree_sitter_ruby, extract_ruby},
 }};
 
 const Grammar &grammar_for(std::string_view language) {
@@ -56,7 +58,7 @@ struct Extension {
   std::string_view language;
 };
 
-constexpr std::array<Extension, 28> extensions{{
+constexpr std::array<Extension, 29> extensions{{
     {"py", "python"},      {"pyw", "python"},     {"pyi", "python"},     {"js", "javascript"},
     {"jsx", "javascript"}, {"mjs", "javascript"}, {"cjs", "javascript"}, {"ts", "typescript"},
     {"mts", "typescript"}, {"cts", "typescript"}, {"tsx", "tsx"},        {"c", "c"},
@@ -64,6 +66,7 @@ constexpr std::array<Extension, 28> extensions{{
     {"cxx", "cpp"},        {"c++", "cpp"},        {"hh", "cpp"},         {"hpp", "cpp"},
     {"hxx", "cpp"},        {"h++", "cpp"},        {"ipp", "cpp"},        {"tpp", "cpp"},
     {"rs", "rust"},        {"go", "go"},         {"java", "java"},     {"cs", "csharp"},
+    {"rb", "ruby"},
 }};
 
 using Parser = std::unique_ptr<TSParser, decltype(&ts_parser_delete)>;

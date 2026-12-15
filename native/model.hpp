@@ -41,6 +41,7 @@ enum class BindingKind : std::uint8_t {
   keyword_only,
   variadic_positional,
   variadic_keyword,
+  unsupported,
 };
 
 struct Parameter {
@@ -94,10 +95,10 @@ struct Function {
   std::vector<Parameter> parameters;
   std::vector<Call> calls;
   std::vector<Assignment> assignments;
-  bool eligible = true;                  // false for methods and nested definitions
+  bool eligible = true;                  // false for definitions without a static target
   bool file_local = false;               // e.g. static in C
   bool static_member = false;            // statically dispatched type member
-  std::string scope;                     // :: separated lexical scope
+  std::string scope;                     // lexical scope or Ruby method owner
   Names exports;                         // JS/TS exported names including default
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
 };
