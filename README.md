@@ -5,6 +5,41 @@ definitions, inspect call sites and follow named parameters into call
 arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
 C++, Rust and Go.
 
+## Live demo
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Sharur-Labs/sharur-sourcequery/tree/sharur-sq/v02-integration?quickstart=1)
+
+The Codespace builds the v0.2 CLI and opens the editable forwarding tour.
+Once it finishes setting up, run this in the terminal. For a local v0.2
+checkout, [build from source](docs/install.md#build-from-source) first.
+
+```sh
+build/sourcequery examples/forwarding
+```
+
+Paste this at the `sourcequery>` prompt to follow `name` through two calls
+and the intervening aliases.
+
+```sql
+TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
+```
+
+```text
+compose.js:3:1 greet(name)
+└─ salutation.js:3 addSalutation(person) ← argument 1: recipient [resolved]
+   at compose.js:5:12  via recipient
+   └─ frame.js:1 frame(text) ← argument 1: message [terminal]
+      at salutation.js:5:12  via message
+```
+
+Change `'compose.js'` to `'preview.js'` to trace the other `greet` function,
+which calls `frame` directly. Type `.quit` to return to the terminal. Edit
+[the tour](examples/forwarding/tour.sql) and rerun it with this command.
+
+```sh
+build/sourcequery examples/forwarding --pack examples/forwarding/tour.sql
+```
+
 ## Quickstart
 
 For the Linux binary, see the [installation guide](docs/install.md).
@@ -66,20 +101,10 @@ build/sourcequery examples/lifecycle \
 
 ## Reading a trace
 
-The default tree groups each argument under its caller. On the forwarding
-example above, the two indented calls form a path across three files.
-
-```text
-compose.js:3:1 greet(name)
-└─ salutation.js:3 addSalutation(person) ← argument 1: recipient [resolved]
-   at compose.js:5:12  via recipient
-   └─ frame.js:1 frame(text) ← argument 1: message [terminal]
-      at salutation.js:5:12  via message
-```
-
-Use `.format classic` for the earlier display or `.format tree` to switch
-back. The one-shot CLI accepts `--format classic` and `--format tree`.
-SQL queries always return tables.
+The default tree groups each argument under its caller, as shown in the
+[live demo](#live-demo). Use `.format classic` for the earlier display or
+`.format tree` to switch back. The one-shot CLI accepts `--format classic`
+and `--format tree`. SQL queries always return tables.
 
 Use `LOCATE 'py/greetings.py' LINE 7;` in the greetings shell to see the
 enclosing function, the call on that line and its arguments. After editing
