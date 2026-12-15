@@ -16,6 +16,10 @@ BUILD := build
 OBJ   := $(BUILD)/obj
 BIN   := $(BUILD)/sourcequery
 PREFIX ?= /usr/local
+# Keep development and distribution links separate so an existing shared
+# build cannot be reused for a portable install or archive.
+PORTABLE_BIN := $(BUILD)/portable/sourcequery
+PORTABLE ?= $(if $(filter Linux,$(shell uname -s)),1,0)
 
 TERMINAL_OBJ := $(OBJ)/terminal/repl.o
 ifneq ($(OS),Windows_NT)
@@ -44,12 +48,17 @@ all: $(BIN) tests
 tests: unit smoke
 unit: $(UNIT_TEST)
 smoke: $(SMOKE_TEST)
-install: $(BIN)
+install: $(if $(filter 1,$(PORTABLE)),$(PORTABLE_BIN),$(BIN))
 	SOURCEQUERY_INSTALL_BINARY="$(abspath $<)" ./install.sh --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
 
 $(TERMINAL_OBJ): CPPFLAGS += -I. $(EDITLINE_CPPFLAGS)
 $(BIN): LDLIBS += $(SQLITE_LIBS) $(EDITLINE_LIBS) -pthread
-$(BIN): $(OBJ)/main.o $(TERMINAL_OBJ) $(NATIVE_OBJS) $(GRAMMAR_LIB)
+# Link the application libraries from archives, leaving glibc and its math
+# library dynamic. Explicit .a names prevent fallback to a shared library.
+$(PORTABLE_BIN): private LDLIBS += -static-libstdc++ -static-libgcc -L$(SQLITE_DIR) \
+  -l:libsqlite3.a -l:libedit.a -l:libtinfo.a -l:libbsd.a -l:libmd.a -pthread -ldl -lm
+$(BIN) $(PORTABLE_BIN): $(OBJ)/main.o $(TERMINAL_OBJ) $(NATIVE_OBJS) $(GRAMMAR_LIB)
+	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)

@@ -16,8 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install terminal editing headers
-        run: sudo apt-get update && sudo apt-get install -y libedit-dev
+      - name: Install build and static link dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libedit-dev libsqlite3-dev libncurses-dev libbsd-dev libmd-dev
 
       - name: Build the binary and the smoke tests
         run: make -j"$(nproc)" BUILD=build/custom smoke
@@ -42,3 +44,8 @@ jobs:
           utils/package_release.sh
           cd build
           sha256sum -c sourcequery-*.tar.gz.sha256
+
+      - name: Install the archive offline on a minimal Ubuntu image
+        run: |
+          docker run --rm --network none -i ubuntu:24.04 bash -c "$(cat tests/smoke/portable_install.sh)" \
+            < build/sourcequery-*.tar.gz
