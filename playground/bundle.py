@@ -29,12 +29,12 @@ project("forwarding", "Parameter forwarding", "JavaScript",
         "CALL TO 'frame';", "CALL FROM 'greet' FILE 'compose.js';")
 project("agenda", "Agenda labels", "JavaScript + rules",
         ["agenda.js", "caption.js", "board.js", "rules/navigation.sq"],
-        "Edit the message in navigation.sq and rerun the trace to see your label.",
+        "Open rules/navigation.sq to see which two handoffs trigger the sequence label.",
         "TRACE PARAMETER 'title' IN 'buildCard';", "DEFINITIONS 'buildCard';",
         "LIFECYCLE FROM 'agenda.js' LINE 4 COLUMN 27\n  TO 'board.js' LINE 1 COLUMN 26;",
         "CALLS FROM 'buildCard';", "LOCATE 'agenda.js' LINE 5;")
-project("lifecycle", "Return values", "JavaScript", ["app.js", "layout.js", "board.js"],
-        "Follow the value returned by caption into the two branches of publish.",
+project("lifecycle", "Return values", "JavaScript", ["app.js", "layout.js", "board.js", "rules/navigation.sq"],
+        "Find the assignment and return in layout.js that trigger the caption-return label.",
         "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25\n  TO 'board.js' LINE 1 COLUMN 22;",
         "CALLS FROM 'publish';", "DEFINITIONS 'caption';")
 project("java", "Imported formatter", "Java",

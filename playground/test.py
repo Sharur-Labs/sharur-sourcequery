@@ -118,6 +118,8 @@ def exercise(browser):
                 assert len(output.text_content().splitlines()) >= 3
             if i == 13 and j < 3:
                 expect(output).to_contain_text("not observed" if j == 1 else "reached")
+            if i == 2 and j == 0:
+                expect(output).to_contain_text("caption-return")
             count += 1
         if 6 <= i < 13:
             assert output.text_content().count("greetings.") == 1
@@ -125,6 +127,8 @@ def exercise(browser):
             preset.select_option(index=0)
             ready()
             expect(output).to_contain_text("caption-handoff")
+            expect(output).to_contain_text("caption-sequence")
+            expect(output).to_contain_text("agenda-title-input")
             page.locator('[title="rules/navigation.sq"]').click()
             source.fill(source.input_value().replace("This helper adds the agenda prefix", "Edited label"))
             run.click()

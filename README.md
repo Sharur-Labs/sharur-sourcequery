@@ -113,13 +113,14 @@ without a JVM, the .NET SDK or a running Rails application.
 ## Label query results with repository rules
 
 The [agenda tour](examples/agenda/README.md) follows a title through three
-JavaScript files. Its [rules](examples/agenda/rules/navigation.sq) add a
-label when the second handoff reaches the caption formatter.
+JavaScript files. This [rule](examples/agenda/rules/navigation.sq) labels the
+formatter when a call crosses files and the next handoff ends that branch.
 
 ```sql
-RULE 'caption-handoff'
-  WHEN BUILTIN = 'TRACE' AND HOP = 2 AND CALLEE = 'formatCaption'
-  EMIT 'This helper adds the agenda prefix';
+RULE 'caption-sequence'
+  WHEN BUILTIN = 'TRACE' AND PATH = 'agenda.js' AND CROSSES_MODULE = TRUE
+  THEN PATH = 'caption.js' AND STATUS = 'terminal'
+  EMIT 'The title crosses into the caption module and reaches the formatter';
 ```
 
 Sourcequery picks up `*.sq` files under the indexed directory on startup
@@ -130,9 +131,10 @@ sq examples/agenda -q :query --param query="TRACE PARAMETER 'title' IN 'buildCar
   --strict --status-json
 ```
 
-The second row gets a label at `caption.js:7:12`. Read the
-[rule grammar](docs/rules.md) for conditions on traces, lifecycle events,
-definitions, source locations and incoming or outgoing calls.
+The second row gets a label at `caption.js:7:12`. Each `THEN` follows one
+visible parent-to-child link. Try the [LIFECYCLE example](examples/lifecycle/tour.sql)
+to follow an assignment into a return. The [rule grammar](docs/rules.md)
+also covers named inputs, definitions, source locations and calls.
 
 ## Query the native engine from Python
 

@@ -318,6 +318,7 @@ TEST(SmokeExample, AgendaTourRunsInShellAndCi) {
   EXPECT_NE(trace.output.find("caption.js:1 formatCaption(text)"), std::string::npos)
       << trace.output;
   EXPECT_NE(trace.output.find("label [caption-handoff]"), std::string::npos) << trace.output;
+  EXPECT_NE(trace.output.find("label [caption-sequence]"), std::string::npos) << trace.output;
 
   const RunResult named = run({example, "-q", ":query", "--param",
                                "query=TRACE PARAMETER 'title' IN 'buildCard'",
@@ -333,8 +334,16 @@ TEST(SmokeExample, AgendaTourRunsInShellAndCi) {
                              R"("line":4,"column":8,"rule":"agenda-entry")"),
             std::string::npos)
       << pack.output;
-  EXPECT_NE(pack.output.find(R"("labels":[{"row":2,"path":"caption.js",)"
+  EXPECT_NE(pack.output.find(R"("labels":[{"row":1,"path":"agenda.js",)"
+                             R"("line":5,"column":21,"rule":"agenda-title-input")"),
+            std::string::npos)
+      << pack.output;
+  EXPECT_NE(pack.output.find(R"({"row":2,"path":"caption.js",)"
                              R"("line":7,"column":12,"rule":"caption-handoff")"),
+            std::string::npos)
+      << pack.output;
+  EXPECT_NE(pack.output.find(R"({"row":2,"path":"caption.js",)"
+                             R"("line":7,"column":12,"rule":"caption-sequence")"),
             std::string::npos)
       << pack.output;
 }

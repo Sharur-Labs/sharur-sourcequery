@@ -9,6 +9,10 @@ cd sourcequery-v*-linux-*
 version=$(sq --version)
 [[ $version == "sourcequery "* ]]
 sq examples/forwarding < examples/forwarding/tour.sql | grep -F frame.js >/dev/null
+sq examples/agenda -q "TRACE PARAMETER 'title' IN 'buildCard'" --strict --status-json |
+  grep -F '"rule":"caption-sequence"' >/dev/null
+sq examples/lifecycle --pack examples/lifecycle/tour.sql --strict --status-json |
+  grep -F '"rule":"caption-return"' >/dev/null
 
 # A failed upgrade must leave both the link and the working executable intact.
 if SOURCEQUERY_INSTALL_BINARY=/bin/false ./install.sh > /dev/null 2>failure.log; then
