@@ -28,8 +28,8 @@
 namespace sq {
 namespace {
 constexpr auto usage =
-    R"(Usage: sourcequery [PATH] [-q SQL ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
-                   [--param NAME=VALUE ...] [--format tree|classic]
+    R"(Usage: sq [PATH] [-q SQL ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
+          [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
   -q, --query SQL       Add one statement (repeatable)
@@ -906,7 +906,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.1\n";
+    output << "sourcequery 0.2\n";
     return 0;
   }
   try {

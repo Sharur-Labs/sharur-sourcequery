@@ -3,6 +3,7 @@
 # make smoke    build the smoke tests       build/tests/smoke/smoke_test (builds the binary too)
 # make tests    build all of the tests
 # make all      build the binary and all of the tests
+# make install  install the sq command under PREFIX (default /usr/local)
 #
 # The first test build downloads GoogleTest into build/.
 
@@ -14,6 +15,7 @@ CPPFLAGS += -D_GLIBCXX_ASSERTIONS
 BUILD := build
 OBJ   := $(BUILD)/obj
 BIN   := $(BUILD)/sourcequery
+PREFIX ?= /usr/local
 
 NATIVE_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard native/*.cpp))
 NATIVE_TEST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard tests/unit/*_native_test.cpp))
@@ -30,7 +32,7 @@ GTEST_STAMP   := $(GTEST_DIR)/.extracted
 GTEST_OBJS    := $(OBJ)/gtest/gtest-all.o $(OBJ)/gtest/gtest_main.o
 
 .DEFAULT_GOAL := $(BIN)
-.PHONY: all tests unit smoke
+.PHONY: all tests unit smoke install
 .DELETE_ON_ERROR:
 include utils/grammars.mk
 
@@ -38,6 +40,8 @@ all: $(BIN) tests
 tests: unit smoke
 unit: $(UNIT_TEST)
 smoke: $(SMOKE_TEST)
+install: $(BIN)
+	./install.sh --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
 
 $(BIN): LDLIBS += $(SQLITE_LIBS) -pthread
 $(BIN): $(OBJ)/main.o $(NATIVE_OBJS) $(GRAMMAR_LIB)

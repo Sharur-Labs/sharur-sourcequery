@@ -22,6 +22,13 @@ jobs:
       - name: Run smoke_test
         run: build/tests/smoke/smoke_test
 
+      - name: Install and run sq from a staged prefix
+        run: |
+          make install PREFIX=/usr DESTDIR="$RUNNER_TEMP/sourcequery"
+          export PATH="$RUNNER_TEMP/sourcequery/usr/bin:$PATH"
+          test "$(sq --version)" = "$(build/sourcequery --version)"
+          sq examples/forwarding < examples/forwarding/tour.sql | grep -F frame.js
+
       - name: Package and exercise the native CLI
         run: |
           # A local untracked source must never enter the release build.

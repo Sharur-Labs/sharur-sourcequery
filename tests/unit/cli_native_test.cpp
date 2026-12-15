@@ -109,7 +109,7 @@ TEST_F(NativeCliTest, HelpDocumentsVersionAndQueryOptions) {
 
   const auto version = invoke({"--version"});
   EXPECT_EQ(version.status, 0);
-  EXPECT_EQ(version.output, "sourcequery 0.1\n");
+  EXPECT_EQ(version.output, "sourcequery 0.2\n");
   EXPECT_TRUE(version.errors.empty());
 }
 
