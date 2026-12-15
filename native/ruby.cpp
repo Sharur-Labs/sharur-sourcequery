@@ -54,9 +54,14 @@ void method_scope(Function &function, TSNode node, const std::vector<TSNode> &an
         function.eligible = false;
         return;
       }
-      owner = name.compare(0, 2, "::") == 0 ? name.substr(2)
-              : owner.empty()               ? name
-                                            : owner + "::" + name;
+      if (name.compare(0, 2, "::") == 0) {
+        owner = name.substr(2);
+      } else {
+        if (!owner.empty()) {
+          owner += "::";
+        }
+        owner += name;
+      }
       singleton = false;
     } else if (kind(ancestor) == "singleton_class") {
       if (singleton || owner.empty() || kind(child(ancestor, "value")) != "self") {
@@ -358,9 +363,8 @@ void extract_body(Function &function, TSNode node, std::string_view source) {
     if (method(statement) || among(statement, {"class", "module", "singleton_class"})) {
       return false;
     }
-    if (kind(statement) == "call") {
-      extract_call(function, statement, source, ancestors);
-    } else if (kind(statement) == "super" && kind(syntax::parent(ancestors)) != "call") {
+    if (kind(statement) == "call" ||
+        (kind(statement) == "super" && kind(syntax::parent(ancestors)) != "call")) {
       extract_call(function, statement, source, ancestors);
     } else if (among(statement, {"assignment", "operator_assignment"})) {
       extract_assignment(function, statement, source, ancestors);
