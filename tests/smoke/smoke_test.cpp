@@ -53,10 +53,6 @@ RunResult run(std::initializer_list<std::string> args, const std::string &input 
   return result;
 }
 
-bool starts_with(const std::string &s, const std::string &prefix) {
-  return s.compare(0, prefix.size(), prefix) == 0;
-}
-
 class SmokeTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -64,18 +60,14 @@ protected:
     root_ = fs::temp_directory_path() / "sourcequery-tests" / info->test_suite_name() /
             info->name();
     src_ = root_ / "src";
-    out_ = root_ / "out.scf";
     fs::remove_all(root_);
     fs::create_directories(src_ / "sub");
-    std::ofstream(src_ / "main.cpp") << "int main() { return 0; }\n";
-    std::ofstream(src_ / "sub" / "helper.cpp") << "void helper() {}\n";
   }
 
   void TearDown() override { fs::remove_all(root_); }
 
   fs::path root_;
   fs::path src_;
-  fs::path out_;
 };
 
 TEST_F(SmokeTest, NoArgumentsReadsQueriesFromStdin) {
@@ -115,26 +107,6 @@ TEST_F(SmokeTest, FollowsAParameterThroughTwoFiles) {
   EXPECT_NE(r.output.find("send.cpp"), std::string::npos) << r.output;
 }
 
-TEST_F(SmokeTest, HostAndPortAreHonoured) {
-  const RunResult r = run({"--host", "0.0.0.0", "--port", "9000"});
-  EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_EQ(r.output, "Starting server at host: 0.0.0.0 at port: 9000\n");
-}
-
-TEST_F(SmokeTest, ScfModeRunsWithEveryOptionSet) {
-  const RunResult r = run({"-d", src_.string(), "-o", out_.string(), "-r", "2"});
-  EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_EQ(r.output, "Reading dir: " + src_.string() + " and outputting to: " +
-                          out_.string() + " with recursion depth: 2\n");
-}
-
-TEST_F(SmokeTest, ScfModeRunsWithOnlyAnInputDir) {
-  const RunResult r = run({"-d", src_.string()});
-  EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_EQ(r.output, "Reading dir: " + src_.string() +
-                          " and outputting to: (unset) with recursion depth: 0\n");
-}
-
 TEST_F(SmokeTest, UnknownArgumentIsRejected) {
   const RunResult r = run({"--bogus"});
   EXPECT_EQ(r.exit_status, 2) << r.output;
@@ -142,15 +114,9 @@ TEST_F(SmokeTest, UnknownArgumentIsRejected) {
 }
 
 TEST_F(SmokeTest, FlagWithoutAValueIsRejected) {
-  const RunResult r = run({"--port"});
-  EXPECT_EQ(r.exit_status, 1) << r.output;
-  EXPECT_TRUE(starts_with(r.output, "Error: ")) << r.output;
-}
-
-TEST_F(SmokeTest, ServerAndScfOptionsTogetherAreRejected) {
-  const RunResult r = run({"-d", src_.string(), "--port", "9000"});
-  EXPECT_EQ(r.exit_status, 1) << r.output;
-  EXPECT_EQ(r.output, "Error: Cannot use host and port arguments in ScfMode\n");
+  const RunResult r = run({"-p"});
+  EXPECT_EQ(r.exit_status, 2) << r.output;
+  EXPECT_NE(r.output.find("missing value for -p"), std::string::npos) << r.output;
 }
 
 } // namespace

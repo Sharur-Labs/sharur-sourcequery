@@ -1,5 +1,5 @@
 # make          build the binary            build/sourcequery
-# make unit     build the unit tests        build/tests/unit/{args,utils,native}_test
+# make unit     build the unit tests        build/tests/unit/native_test
 # make smoke    build the smoke tests       build/tests/smoke/smoke_test (builds the binary too)
 # make tests    build all of the tests
 # make all      build the binary and all of the tests
@@ -15,14 +15,10 @@ BUILD := build
 OBJ   := $(BUILD)/obj
 BIN   := $(BUILD)/sourcequery
 
-SRC_OBJS   := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard *.cpp))
-TEST_OBJS  := $(OBJ)/tests/unit/args_test.o $(OBJ)/tests/unit/utils_test.o \
-              $(OBJ)/tests/smoke/smoke_test.o
-UNIT_TESTS := $(BUILD)/tests/unit/args_test $(BUILD)/tests/unit/utils_test
 NATIVE_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard native/*.cpp))
 NATIVE_TEST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard tests/unit/*_native_test.cpp))
-TEST_OBJS += $(NATIVE_TEST_OBJS)
-UNIT_TESTS += $(BUILD)/tests/unit/native_test
+TEST_OBJS := $(NATIVE_TEST_OBJS) $(OBJ)/tests/smoke/smoke_test.o
+UNIT_TEST := $(BUILD)/tests/unit/native_test
 SMOKE_TEST := $(BUILD)/tests/smoke/smoke_test
 
 GTEST_VERSION := 1.17.0
@@ -40,23 +36,21 @@ include utils/grammars.mk
 
 all: $(BIN) tests
 tests: unit smoke
-unit: $(UNIT_TESTS)
+unit: $(UNIT_TEST)
 smoke: $(SMOKE_TEST)
 
 $(BIN): LDLIBS += $(SQLITE_LIBS) -pthread
-$(BIN): $(SRC_OBJS) $(NATIVE_OBJS) $(GRAMMAR_LIB)
+$(BIN): $(OBJ)/main.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-$(BUILD)/tests/unit/args_test: $(OBJ)/tests/unit/args_test.o $(OBJ)/args.o $(GTEST_OBJS)
-$(BUILD)/tests/unit/utils_test: $(OBJ)/tests/unit/utils_test.o $(OBJ)/utils.o $(OBJ)/scf.o $(GTEST_OBJS)
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
 $(OBJ)/native/pack.o: CXXFLAGS += -pthread
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): | $(GRAMMARS_READY)
-$(BUILD)/tests/unit/native_test: $(NATIVE_TEST_OBJS) $(NATIVE_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
-$(BUILD)/tests/unit/native_test: LDLIBS += $(SQLITE_LIBS)
+$(UNIT_TEST): $(NATIVE_TEST_OBJS) $(NATIVE_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
+$(UNIT_TEST): LDLIBS += $(SQLITE_LIBS)
 # The smoke tests run the real binary, so building them builds it as well.
 $(SMOKE_TEST): $(OBJ)/tests/smoke/smoke_test.o $(GTEST_OBJS) | $(BIN)
-$(UNIT_TESTS) $(SMOKE_TEST):
+$(UNIT_TEST) $(SMOKE_TEST):
 	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) -o $@
 
@@ -82,7 +76,7 @@ $(GTEST_TARBALL):
 	curl -fsSL -o $@ $(GTEST_URL)
 	echo '$(GTEST_SHA256)  $@' | sha256sum --check --quiet -
 
--include $(SRC_OBJS:.o=.d) $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+-include $(OBJ)/main.d $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
 # Compare navigation workflows on deterministic synthetic fixtures.
 BENCHMARK := $(BUILD)/benchmarks/parameter_navigation

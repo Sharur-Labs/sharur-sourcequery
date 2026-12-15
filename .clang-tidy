@@ -5,10 +5,10 @@
 # are commonly disabled because they are noisy or only about style:
 #   bugprone-easily-swappable-parameters            any two adjacent parameters of the same type
 #   cppcoreguidelines-avoid-magic-numbers,
-#   readability-magic-numbers                       ordinary constants such as the default port
+#   readability-magic-numbers                       ordinary constants such as byte counts
 #   cppcoreguidelines-pro-bounds-pointer-arithmetic argv[i], which argument parsing can't avoid
 #   misc-include-cleaner                            strict include-what-you-use; varies by version
-#   misc-no-recursion                               recursion such as walk_dir's is intended
+#   misc-no-recursion                               recursive syntax and tree traversal is intended
 #   modernize-use-trailing-return-type              style only
 #   readability-braces-around-statements            style only; one-line ifs omit braces here
 #   readability-identifier-length                   short names such as i and e

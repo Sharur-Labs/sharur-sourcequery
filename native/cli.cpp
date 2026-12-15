@@ -41,12 +41,10 @@ Query a local source directory. PATH defaults to the current directory.
                         Bind a named value (repeatable)
   --format tree|classic
                         Set TRACE output (default: tree)
-  --help                Show this help
+  -h, --help            Show this help
   --version             Show the program version
 
 Try -q "OVERVIEW" to summarize the index, or use .help in the shell.
-A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
-Use --help for the shell and --param NAME=VALUE for named bindings.
 Look up an API offline with -q "DANGEROUS 'strcpy'".
 )";
 constexpr auto shell_help = R"(End each statement with a semicolon.
