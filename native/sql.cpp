@@ -329,7 +329,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
       // have many shared prefixes and quadratic total path text.
       std::vector<std::uint32_t> path;
       std::string via;
-      for (const auto &use : function.parameter_uses) {
+      function.parameter_uses.for_each([&](const ParameterUse &use) {
         if (use.parameter >= function.parameters.size() ||
             use.argument > argument_count - prior_arguments) {
           throw QueryError("Invalid parameter use in the index.");
@@ -357,10 +357,10 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
         } else {
           insert(add_use.get(), parameter_id, std::monostate{}, use.line, use.column, via);
         }
-      }
+      });
       // The SQL table owns these facts. Lazy lifecycle construction only needs
       // the remaining syntax records.
-      std::vector<ParameterUse>().swap(function.parameter_uses);
+      function.parameter_uses = {};
       std::vector<ParameterAlias>().swap(function.parameter_use_aliases);
     }
     file.argument_source.reset();
