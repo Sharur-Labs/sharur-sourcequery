@@ -15,7 +15,6 @@ std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bi
 struct TraceQuery {
   std::string sql;
   Bindings bindings;
-  bool cross_trace;
 };
 
 std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters);

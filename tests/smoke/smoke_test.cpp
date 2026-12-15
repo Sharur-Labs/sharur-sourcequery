@@ -100,7 +100,7 @@ TEST_F(SmokeTest, FollowsAParameterThroughTwoFiles) {
   std::ofstream(src_ / "send.cpp") << "void send(int x) { int label = x; render(label); }\n";
   std::ofstream(src_ / "sub" / "render.cpp") << "void render(int text) { display(text); }\n";
   const RunResult r = run({"-p", "name=x", src_.string(), "-q",
-      "TRACE PARAMETER :name IN 'send' FILE 'send.cpp' TO 'display' DEPTH 2;"});
+      "TRACE PARAMETER :name IN 'send' FILE 'send.cpp' TO 'display';"});
   ASSERT_EQ(r.exit_status, 0) << r.output;
   EXPECT_NE(r.output.find("sub/render.cpp"), std::string::npos) << r.output;
   EXPECT_NE(r.output.find("display"), std::string::npos) << r.output;

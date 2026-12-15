@@ -1,3 +1,4 @@
+#include "parser.hpp"
 #include "sql.hpp"
 
 #include <gtest/gtest.h>
@@ -63,9 +64,7 @@ ORDER BY arguments.position;
                       {std::string("app.py"), std::string("display"), std::int64_t{2},
                        std::string("right"), std::string("resolved")}};
   EXPECT_EQ(result.rows, expected);
-  EXPECT_FALSE(result.cross_trace);
   EXPECT_FALSE(result.trace);
-  EXPECT_FALSE(result.trace_limited);
   EXPECT_TRUE(result.trace_rows.empty());
   EXPECT_NE(QueryEngine::schema().find("CREATE TABLE argument_links"), std::string::npos);
 }
@@ -83,24 +82,22 @@ TEST(NativeSql, PreservesSqlValuesAndNamedBindingTypes) {
   EXPECT_FALSE(result.truncated);
 }
 
-TEST(NativeSql, LocalTraceSupportsCaseCommentsBindingsAndFileSelection) {
+TEST(NativeSql, TraceSupportsCaseCommentsBindingsAndFileSelection) {
   QueryEngine engine(files());
   const auto result = engine.query("-- sample\nTrAcE PARAMETER :name IN 'present' FILE 'app.py' /* "
-                                   "exact */ TO 'display' LIMIT 1;",
+                                   "exact */ TO 'display';",
                                    {{"name", std::string("title")}});
 
-  const Names columns{"path",   "function_name",     "parameter", "via",
-                      "callee", "argument_position", "argument",  "call_line"};
-  const Rows expected{{std::string("app.py"), std::string("present"), std::string("title"),
-                       std::string("label"), std::string("display"), std::int64_t{1},
-                       std::string("label"), std::int64_t{4}}};
-  EXPECT_EQ(result.columns, columns);
-  EXPECT_EQ(result.rows, expected);
-  EXPECT_FALSE(result.cross_trace);
+  ASSERT_EQ(result.rows.size(), 2U);
+  EXPECT_EQ(std::get<std::int64_t>(result.rows[0][0]), 1);
+  EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "app.py");
+  EXPECT_EQ(std::get<std::string>(result.rows[0][4]), "title");
+  EXPECT_EQ(std::get<std::string>(result.rows[0][8]), "label");
+  EXPECT_EQ(std::get<std::string>(result.rows[0][9]), "display");
+  EXPECT_EQ(std::get<std::string>(result.rows[0][17]), "resolved");
   EXPECT_TRUE(result.trace);
-  EXPECT_TRUE(result.trace_limited);
   EXPECT_FALSE(result.truncated);
-  ASSERT_EQ(result.trace_rows.size(), 1U);
+  ASSERT_EQ(result.trace_rows.size(), 2U);
   const auto &route = result.trace_rows.front();
   EXPECT_GT(route.origin_id, 0);
   EXPECT_EQ(route.origin_line, 2);
@@ -114,9 +111,8 @@ TEST(NativeSql, LocalTraceSupportsCaseCommentsBindingsAndFileSelection) {
 
 TEST(NativeSql, CrossFileTraceKeepsDistinctBreadcrumbsForRepeatedArguments) {
   QueryEngine engine(files());
-  const auto result = engine.query("TRACE PARAMETER 'title' FILE 'app.py' TO 'print' DEPTH 2;");
+  const auto result = engine.query("TRACE PARAMETER 'title' FILE 'app.py' TO 'print';");
 
-  EXPECT_TRUE(result.cross_trace);
   ASSERT_EQ(result.rows.size(), 2U);
   EXPECT_EQ(std::get<std::int64_t>(result.rows[0][0]), 2);
   EXPECT_EQ(std::get<std::string>(result.rows[0][1]), "app.py");
@@ -125,12 +121,11 @@ TEST(NativeSql, CrossFileTraceKeepsDistinctBreadcrumbsForRepeatedArguments) {
             "app.py:4:5[argument 1] -> render.py:2:5[argument 1]");
   EXPECT_EQ(std::get<std::string>(result.rows[1].back()),
             "app.py:4:5[argument 2] -> render.py:2:5[argument 1]");
-  EXPECT_TRUE(engine.query("TRACE PARAMETER 'title' FILE 'render.py' DEPTH 2;").rows.empty());
+  EXPECT_TRUE(engine.query("TRACE PARAMETER 'title' FILE 'render.py';").rows.empty());
   EXPECT_TRUE(result.trace);
-  EXPECT_FALSE(result.trace_limited);
   ASSERT_EQ(result.trace_rows.size(), 2U);
   const auto roots = engine.query("TRACE PARAMETER 'title';");
-  ASSERT_EQ(roots.trace_rows.size(), 2U);
+  ASSERT_EQ(roots.trace_rows.size(), 4U);
   for (std::size_t index = 0; index < result.trace_rows.size(); ++index) {
     const auto &route = result.trace_rows[index];
     EXPECT_EQ(route.origin_id, roots.trace_rows[index].origin_id);
@@ -141,11 +136,6 @@ TEST(NativeSql, CrossFileTraceKeepsDistinctBreadcrumbsForRepeatedArguments) {
     EXPECT_EQ(route.parent_chain, "display");
   }
   EXPECT_NE(result.trace_rows[0].argument_path, result.trace_rows[1].argument_path);
-
-  const auto bounded = engine.query("TRACE PARAMETER 'title' DEPTH 1 LIMIT 1;");
-  ASSERT_EQ(bounded.rows.size(), 1U);
-  EXPECT_EQ(std::get<std::string>(bounded.rows[0][17]), "depth_limit");
-  EXPECT_FALSE(bounded.truncated);
 }
 
 TEST(NativeSql, TraceMetadataKeepsAncestorsForDownstreamMatches) {
@@ -166,87 +156,56 @@ TEST(NativeSql, TraceMetadataKeepsAncestorsForDownstreamMatches) {
                                   {},
                                   {}});
   QueryEngine engine(sources);
-  const auto result = engine.query("TRACE PARAMETER 'title' TO 'format' DEPTH 3;");
+  const auto result = engine.query("TRACE PARAMETER 'title' TO 'format';");
 
   ASSERT_EQ(result.rows.size(), 2U);
   ASSERT_EQ(result.trace_rows.size(), 2U);
   EXPECT_EQ(std::get<std::int64_t>(result.rows[0][0]), 3);
   EXPECT_EQ(result.trace_rows[0].parent_chain, std::string(59, 'd') + "… → print");
   EXPECT_NE(result.trace_rows[0].argument_path, result.trace_rows[1].argument_path);
-  const auto local = engine.query("TRACE PARAMETER 'title';");
-  ASSERT_EQ(local.rows.size(), 2U);
-  EXPECT_EQ(std::get<std::string>(local.rows[0][4]), long_alias);
+  const auto unfiltered = engine.query("TRACE PARAMETER 'title';");
+  ASSERT_EQ(unfiltered.rows.size(), 6U);
+  EXPECT_EQ(std::get<std::string>(unfiltered.rows[0][9]), long_alias);
 }
 
-TEST(NativeSql, TraceLimitProbeReportsActualOmissionsSeparately) {
-  QueryEngine engine(files());
-
-  const auto exact = engine.query("TRACE PARAMETER 'title' LIMIT 2");
-  EXPECT_EQ(exact.rows.size(), 2U);
-  EXPECT_EQ(exact.trace_rows.size(), 2U);
-  EXPECT_FALSE(exact.trace_limited);
-  EXPECT_FALSE(exact.truncated);
-
-  const auto omitted = engine.query("TRACE PARAMETER 'title' TO 'print' DEPTH 2 LIMIT 0");
-  EXPECT_TRUE(omitted.rows.empty());
-  EXPECT_TRUE(omitted.trace_rows.empty());
-  EXPECT_TRUE(omitted.trace_limited);
-  EXPECT_FALSE(omitted.truncated);
-
-  const auto empty = engine.query("TRACE PARAMETER 'missing' LIMIT 0");
-  EXPECT_TRUE(empty.rows.empty());
-  EXPECT_TRUE(empty.trace_limited);
-  EXPECT_EQ(empty.columns, exact.columns);
-}
-
-TEST(NativeSql, TraceLimitZeroSkipsAnExpensiveUnmatchedWalk) {
-  std::vector<Function> functions;
-  for (int level = 1; level <= 14; ++level) {
-    const int start_line = 4 * (level - 1) + 1;
-    std::vector<sq::Call> calls;
-    if (level < 14) {
-      for (int branch = 1; branch <= 3; ++branch) {
-        const int line = start_line + branch;
-        calls.push_back(
-            {"f" + std::to_string(level + 1),
-             line,
-             5,
-             {{"x", 1, line, 8, static_cast<sq::ByteOffset>(line * 10), {"x"}}}});
-      }
-    }
-    functions.push_back({"f" + std::to_string(level),
-                         start_line,
-                         1,
-                         start_line + 3,
-                         {{"x", 1, start_line, 8}},
-                         std::move(calls),
-                         {},
-                         true,
-                         false,
-                         {},
-                         {}});
+TEST(NativeSql, DeepTraceStopsAtCycleAndContinuesOnOtherBranches) {
+  constexpr int length = 128;
+  std::string source;
+  for (int index = 0; index < length; ++index) {
+    source += "def f" + std::to_string(index) + "(x):\n    f" +
+              std::to_string((index + 1) % length) + "(x)\n";
   }
-  // A matching callee elsewhere prevents the index from short-circuiting the old lookahead.
-  functions.push_back({"elsewhere",
-                       57,
-                       1,
-                       58,
-                       {{"x", 1, 57, 16}},
-                       {{"no_match", 58, 5, {{"x", 1, 58, 14, 580, {"x"}}}}},
-                       {},
-                       true,
-                       false,
-                       {},
-                       {}});
-  QueryEngine engine({{"browse.py", "python", std::move(functions), false, {}, {}}});
+  source += "    finish(x)\n\ndef finish(message):\n    pass\n"
+            "\ndef unrelated(x):\n    preview(x)\n";
+  std::string path;
+  for (int directory = 0; directory < 5; ++directory) {
+    path += std::string(240, 'a') + '/';
+  }
+  QueryEngine engine({sq::parse_file(path + "browse.py", source, "python")});
 
-  const auto result = engine.query("TRACE PARAMETER 'x' IN 'f1' TO 'no_match' DEPTH 13 LIMIT 0;");
-  EXPECT_TRUE(result.trace_limited);
-  EXPECT_TRUE(result.cross_trace);
-  EXPECT_EQ(result.columns.size(), 19U);
-  EXPECT_TRUE(result.rows.empty());
-  EXPECT_TRUE(result.trace_rows.empty());
+  const auto result = engine.query("TRACE PARAMETER 'x' IN 'f0';");
+  ASSERT_EQ(result.rows.size(), length + 1U);
+  ASSERT_EQ(result.trace_rows.size(), result.rows.size());
+  EXPECT_EQ(std::get<std::int64_t>(result.rows[length - 1][0]), length);
+  EXPECT_EQ(std::get<std::string>(result.rows[length - 1][17]), "cycle");
+  EXPECT_EQ(std::get<std::string>(result.rows[length][17]), "terminal");
+  std::size_t breadcrumb_bytes = 0;
+  for (const auto &row : result.rows) {
+    breadcrumb_bytes += std::get<std::string>(row.back()).size();
+  }
+  EXPECT_GT(breadcrumb_bytes, 8U * 1024 * 1024);
   EXPECT_FALSE(result.truncated);
+
+  const auto filtered = engine.query("TRACE PARAMETER 'x' IN 'f0' TO 'finish';");
+  ASSERT_EQ(filtered.rows.size(), 1U);
+  EXPECT_EQ(filtered.rows.front(), result.rows.back());
+  EXPECT_EQ(filtered.trace_rows.front().argument_path, result.trace_rows.back().argument_path);
+
+  const auto cycle = engine.query("TRACE PARAMETER 'x' IN 'f0' TO 'f0';");
+  ASSERT_EQ(cycle.rows.size(), 1U);
+  EXPECT_EQ(cycle.rows.front(), result.rows[length - 1]);
+  EXPECT_TRUE(engine.query("TRACE PARAMETER 'x' IN 'f0' TO 'preview';").rows.empty());
+  EXPECT_THROW(engine.query("SELECT zeroblob(5 * 1024 * 1024);"), QueryError);
 }
 
 TEST(NativeSql, CrossTraceUsesIndexedLookupsForManyOrigins) {
@@ -259,25 +218,14 @@ TEST(NativeSql, CrossTraceUsesIndexedLookupsForManyOrigins) {
   }
   QueryEngine engine(sources);
 
-  const auto result =
-      engine.query("TRACE PARAMETER 'title' IN 'present' TO 'print' DEPTH 4 LIMIT 10;");
-  EXPECT_EQ(result.rows.size(), 10U);
-  EXPECT_EQ(result.trace_rows.size(), 10U);
-  EXPECT_TRUE(result.trace_limited);
+  const auto result = engine.query("TRACE PARAMETER 'title' IN 'present' TO 'print';");
+  EXPECT_EQ(result.rows.size(), 6'002U);
+  EXPECT_EQ(result.trace_rows.size(), result.rows.size());
   EXPECT_FALSE(result.truncated);
 
-  const auto explicit_limit =
-      engine.query("TRACE PARAMETER 'title' IN 'present' TO 'print' DEPTH 4 LIMIT 1000;");
-  EXPECT_EQ(explicit_limit.rows.size(), 1'000U);
-  EXPECT_EQ(explicit_limit.trace_rows.size(), 1'000U);
-  EXPECT_TRUE(explicit_limit.trace_limited);
-  EXPECT_FALSE(explicit_limit.truncated);
-
-  const auto budget = engine.query("TRACE PARAMETER 'title' IN 'present' TO 'print' DEPTH 4;");
-  EXPECT_EQ(budget.rows.size(), 1'000U);
-  EXPECT_EQ(budget.trace_rows.size(), 1'000U);
-  EXPECT_FALSE(budget.trace_limited);
-  EXPECT_TRUE(budget.truncated);
+  const auto sql = engine.query("SELECT path FROM flows WHERE parameter = 'title' LIMIT 10;");
+  EXPECT_EQ(sql.rows.size(), 10U);
+  EXPECT_FALSE(sql.truncated);
 }
 
 TEST(NativeSql, RejectsWritesBindingErrorsAndMultipleStatementsAndRecovers) {
@@ -292,11 +240,8 @@ TEST(NativeSql, RejectsWritesBindingErrorsAndMultipleStatementsAndRecovers) {
            "SELECT :missing",
            "SELECT ?",
            "TRACE PARAMETER :missing",
-           "TRACE PARAMETER 'title' DEPTH 0",
-           "TRACE PARAMETER 'title' DEPTH 17",
-           "TRACE PARAMETER 'title' DEPTH -1",
-           "TRACE PARAMETER 'title' LIMIT 1 DEPTH 2",
-           "TRACE PARAMETER 'title' LIMIT 9223372036854775808",
+           "TRACE PARAMETER 'title' DEPTH 1",
+           "TRACE PARAMETER 'title' LIMIT 1",
        }) {
     SCOPED_TRACE(sql);
     EXPECT_THROW(engine.query(sql), QueryError);
@@ -368,7 +313,7 @@ TEST(NativeSql, LocatesContainingFunctionsAndExplicitCallsWithArguments) {
   };
   EXPECT_EQ(result.columns, columns);
   EXPECT_EQ(result.rows, expected);
-  EXPECT_FALSE(result.cross_trace);
+  EXPECT_FALSE(result.trace);
 
   const auto bound = engine.query("LOCATE :path LINE 4", {{"path", path}});
   EXPECT_EQ(bound.rows, expected);

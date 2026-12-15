@@ -40,13 +40,13 @@ Run several checks against one index with a query pack.
 build/sourcequery examples/greetings --pack examples/greetings/ci.sql --jobs 2
 ```
 
-Supply `DEPTH` to follow a parameter across resolved calls. This trace
+`TRACE` follows a parameter across resolved calls. This trace
 starts at `greet(name)` in `compose.js`, follows `addSalutation(person)` in
 `salutation.js`, and ends at `frame(text)` in `frame.js`.
 
 ```sh
 build/sourcequery examples/forwarding \
-  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
+  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js'"
 ```
 
 See the [query guide](docs/querying.md) for navigation commands, named bindings,
@@ -95,8 +95,8 @@ untrusted data to places where the program uses it. Sourcequery lets you
 choose a parameter to follow and see which call arguments reference it,
 including through local assignments.
 
-`TRACE` follows local assignments in source order and can continue through
-modeled calls when you supply `DEPTH`. It can miss paths or show paths that
+`TRACE` follows local assignments in source order and continues through
+modeled calls. It can miss paths or show paths that
 never run. Assessing a potential vulnerability requires checking the wider
 program behavior and whether the path can execute.
 
