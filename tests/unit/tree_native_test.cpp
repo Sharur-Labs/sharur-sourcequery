@@ -9,16 +9,15 @@
 namespace {
 using Int = std::int64_t;
 
-std::string render(const sq::Result &result) {
+std::string render(const sq::Result &result, sq::QueryEngine *engine = nullptr) {
   std::ostringstream output;
-  sq::print_tree(output, result);
+  sq::print_tree(output, result, {}, engine);
   return output.str();
 }
 
 sq::Result cross_result() {
   sq::Result result;
   result.trace = true;
-  result.cross_trace = true;
   result.columns = {"origin_path", "origin_function", "origin_parameter",  "path",
                     "callee",      "call_line",       "argument_position", "argument",
                     "via",         "target_path",     "target_function",   "target_parameter",
@@ -27,24 +26,24 @@ sq::Result cross_result() {
 }
 
 TEST(NativeTree, LocalOriginsAndSameLineCallsRemainDistinct) {
-  sq::Result result;
-  result.trace = true;
-  result.columns = {"path",   "function_name",     "parameter", "via",
-                    "callee", "argument_position", "argument",  "call_line"};
+  auto result = cross_result();
   result.rows = {
-      {"catalog.py", "browse", "label", "caption", "display", Int{1}, "caption", Int{5}},
-      {"catalog.py", "browse", "label", "", "display", Int{1}, "label", Int{5}},
-      {"catalog.py", "browse", "label", "", "display", Int{1}, "label", Int{11}},
+      {"catalog.py", "browse", "label", "catalog.py", "display", Int{5}, Int{1}, "caption",
+       "caption", {}, {}, {}, {}, "unresolved"},
+      {"catalog.py", "browse", "label", "catalog.py", "display", Int{5}, Int{1}, "label",
+       "", {}, {}, {}, {}, "unresolved"},
+      {"catalog.py", "browse", "label", "catalog.py", "display", Int{11}, Int{1}, "label",
+       "", {}, {}, {}, {}, "unresolved"},
   };
   result.trace_rows = {{1, 3, 1, 5, "12", ""}, {1, 3, 1, 23, "13", ""}, {2, 10, 1, 5, "14", ""}};
 
   EXPECT_EQ(render(result), R"(catalog.py:3:1 browse(label)
-├─ display ← argument 1: caption
+├─ display ← argument 1: caption [unresolved]
 │  at catalog.py:5:5  via caption
-└─ display ← argument 1: label
+└─ display ← argument 1: label [unresolved]
    at catalog.py:5:23
 catalog.py:10:1 browse(label)
-└─ display ← argument 1: label
+└─ display ← argument 1: label [unresolved]
    at catalog.py:11:5
 )");
 }
@@ -142,29 +141,102 @@ def handle(a, b):
     paint(a+b)
 )";
   sq::QueryEngine engine({sq::parse_file("app.py", source, "python")});
-  const auto result = engine.query("TRACE PARAMETER 'x' IN 'greet' TO 'paint' DEPTH 3");
+  const auto result = engine.query("TRACE PARAMETER 'x' IN 'greet' TO 'paint'");
 
   EXPECT_EQ(render(result), R"(app.py:1:1 greet(x)
+   parameter x at app.py:1:11
 ├─ … [earlier hops omitted] handle
 │  └─ paint ← argument 1: a+b [unresolved]
 │     at app.py:5:5
+│     argument at app.py:5:11
 │     path app.py:2:5[argument 1] -> app.py:5:5[argument 1]
 └─ … [earlier hops omitted] handle
    └─ paint ← argument 1: a+b [unresolved]
       at app.py:5:5
+      argument at app.py:5:11
       path app.py:2:5[argument 2] -> app.py:5:5[argument 1]
 )");
 }
 
-TEST(NativeTree, EmptyLimitedAndTruncatedResultsUseDifferentNotices) {
-  sq::Result result;
+TEST(NativeTree, ShowsIncomingArgumentsOnceAboveOutgoingBranches) {
+  const auto source = R"(function compose(field) {
+    show("title", field.value);
+    show("subtitle", "Preview");
+}
+function show(kind, text) {
+    draw(text);
+    log(text);
+}
+)";
+  sq::QueryEngine engine({sq::parse_file("app.js", source, "javascript")});
+  const auto result = engine.query("TRACE PARAMETER 'text' IN 'show'");
+  EXPECT_EQ(result.rows.size(), 2U);
+  EXPECT_EQ(render(result, &engine), R"(app.js:5:1 show(text)
+   parameter text at app.js:5:21
+   from compose argument 2: field.value at app.js:2:19
+   from compose argument 2: "Preview" at app.js:3:22
+├─ draw ← argument 1: text [unresolved]
+│  at app.js:6:5
+│  argument at app.js:6:10
+└─ log ← argument 1: text [unresolved]
+   at app.js:7:5
+   argument at app.js:7:9
+)");
+}
+
+TEST(NativeTree, ShowsDeclarationsAssignmentsAndArgumentsOnSeparateLines) {
+  const auto source = R"(def compose(
+    item
+):
+    first = item
+    second = first
+    heading(
+        second
+    )
+
+def heading(
+    value
+):
+    return value
+)";
+  sq::QueryEngine engine({sq::parse_file("layout.py", source, "python")});
+  const auto result = engine.query("TRACE PARAMETER 'item' IN 'compose'");
+  EXPECT_EQ(render(result), R"(layout.py:1:1 compose(item)
+   parameter item at layout.py:2:5
+└─ layout.py:11 heading(value) ← argument 1: second [terminal]
+   at layout.py:6:5  via first -> second
+   assigned first at layout.py:4:5
+   assigned second at layout.py:5:5
+   argument at layout.py:7:9 → parameter value at layout.py:11:5
+)");
+}
+
+TEST(NativeTree, KeepsIndexedExpressionsAndDoesNotInventMissingTargets) {
+  const auto source = R"(void show(const char **names) { print_label(names[1]); })";
+  sq::QueryEngine engine({sq::parse_file("menu.cpp", source, "cpp")});
+  const auto tree = render(engine.query("TRACE PARAMETER 'names' IN 'show'"));
+  EXPECT_NE(tree.find("parameter names at menu.cpp:1:24"), std::string::npos) << tree;
+  EXPECT_NE(tree.find("argument 1: names[1] [unresolved]"), std::string::npos) << tree;
+  EXPECT_NE(tree.find("argument at menu.cpp:1:45\n"), std::string::npos) << tree;
+  EXPECT_EQ(tree.find("→ parameter"), std::string::npos) << tree;
+}
+
+TEST(NativeTree, RendersDeepBranches) {
+  constexpr int length = 128;
+  std::string source;
+  for (int index = 0; index < length; ++index) {
+    source += "def f" + std::to_string(index) + "(x):\n    f" +
+              std::to_string(index + 1) + "(x)\n";
+  }
+  sq::QueryEngine engine({sq::parse_file("browse.py", source, "python")});
+  const auto tree = render(engine.query("TRACE PARAMETER 'x' IN 'f0'"));
+  EXPECT_EQ(tree.find("browse.py:1:1 f0(x)\n"), 0U);
+  EXPECT_NE(tree.find(std::string(3 * (length - 1), ' ') +
+                      "└─ f128 ← argument 1: x [unresolved]"), std::string::npos);
+}
+
+TEST(NativeTree, EmptyTracePrintsNotice) {
+  const auto result = cross_result();
   EXPECT_EQ(render(result), "No matching hops.\n");
-
-  result.trace_limited = true;
-  EXPECT_EQ(render(result), "Trace limited by LIMIT.\n");
-
-  result.trace_limited = false;
-  result.truncated = true;
-  EXPECT_TRUE(render(result).empty());
 }
 } // namespace

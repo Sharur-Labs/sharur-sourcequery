@@ -1,0 +1,4 @@
+RULE 'caption-return'
+  WHEN BUILTIN = 'LIFECYCLE' AND PATH = 'layout.js' AND KIND = 'assignment'
+  THEN PATH = 'layout.js' AND KIND = 'return'
+  EMIT 'The caption helper returns the value through a local alias';

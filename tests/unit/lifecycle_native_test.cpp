@@ -23,6 +23,22 @@ bool saw(const sq::LifecycleResult &result, std::string_view kind, std::string_v
   });
 }
 
+TEST(NativeLifecycle, FindsAnchorsAcrossUnsortedAndRepeatedPaths) {
+  const auto first = sq::parse_file("repeat.js", "function first(name) { sink(name); }",
+                                    "javascript");
+  const auto middle = sq::parse_file("other.js", "function first(name) { sink(name); }",
+                                     "javascript");
+  const auto last = sq::parse_file("repeat.js", "function later(item) { sink(item); }",
+                                   "javascript");
+  const sq::LifecycleIndex index({first, middle, last});
+  auto repeated = formal(first, 0, 0);
+  repeated.symbol.clear();
+  EXPECT_THROW(static_cast<void>(index.walk(repeated, {})), std::invalid_argument);
+  EXPECT_TRUE(index.walk(formal(first, 0, 0), argument(first, 0, 0, "name")).reached);
+  EXPECT_TRUE(index.walk(formal(last, 0, 0), argument(last, 0, 0, "item")).reached);
+  EXPECT_FALSE(index.walk(formal(first, 0, 0), argument(middle, 0, 0, "name")).reached);
+}
+
 TEST(NativeLifecycle, SiblingBranchesKeepTheirOwnValuesAndJoinAfterTheIf) {
   const auto source = sq::parse_file("label.js", R"(function flow(guest, alternate, compact) {
   let shown = guest;
@@ -243,6 +259,29 @@ function page(name, other) {
   EXPECT_FALSE(index.walk(name, argument(source, 2, 2, "label(other)")).reached);
   EXPECT_FALSE(index.walk(name, argument(source, 2, 4, "label(name) + \"!\"")).reached);
   EXPECT_TRUE(index.walk(name, formal(source, 1, 0)).reached);
+}
+
+TEST(NativeLifecycle, MatchesNestedCallSpansAfterArgumentPreviewsAreShortened) {
+  const auto long_call = "label(/*" + std::string(200, 'x') + "*/ name)";
+  auto source = sq::parse_file("labels.js", "function label(text) { return text; }\n"
+                                           "function first(value) { return value; }\n"
+                                           "function second(value) { return value; }\n"
+                                           "function page(name) { first(" + long_call +
+                                           "); second(" + long_call + " + 'text'); }\n",
+                               "javascript");
+  ASSERT_FALSE(source.has_errors);
+  auto &calls = source.functions.at(3).calls;
+  ASSERT_EQ(calls.size(), 4U);
+  for (std::size_t i : {0U, 2U}) {
+    auto &argument = calls[i].arguments.at(0);
+    argument.original_text_length = static_cast<sq::ByteOffset>(argument.text.size());
+    // One prefix ends inside the nested call and one coincides with its exact span.
+    argument.text.resize(i == 0 ? sq::lifecycle_preview_bytes + 1 : long_call.size());
+  }
+
+  const sq::LifecycleIndex index({source});
+  EXPECT_TRUE(index.walk(formal(source, 3, 0), formal(source, 1, 0)).reached);
+  EXPECT_FALSE(index.walk(formal(source, 3, 0), formal(source, 2, 0)).reached);
 }
 
 TEST(NativeLifecycle, AConstantNestedResultDoesNotForwardItsInput) {

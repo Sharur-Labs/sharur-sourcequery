@@ -1,0 +1,16 @@
+RULE 'agenda-entry'
+  WHEN DEFINITION = 'buildCard'
+  EMIT 'Start here to see how an agenda title becomes a card';
+
+RULE 'caption-handoff'
+  WHEN BUILTIN = 'TRACE' AND HOP = 2 AND CALLEE = 'formatCaption'
+  EMIT 'This helper adds the agenda prefix';
+
+RULE 'caption-sequence'
+  WHEN BUILTIN = 'TRACE' AND PATH = 'agenda.js' AND CROSSES_MODULE = TRUE
+  THEN PATH = 'caption.js' AND STATUS = 'terminal'
+  EMIT 'The title crosses into the caption module and reaches the formatter';
+
+RULE 'agenda-title-input'
+  WHEN INPUT = 'title' AND FUNCTION = 'buildCard' AND PATH = 'agenda.js'
+  EMIT 'This parameter supplies the title shown on the agenda card';

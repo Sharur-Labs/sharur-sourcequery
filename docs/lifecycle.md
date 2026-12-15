@@ -35,9 +35,8 @@ Paths and symbols accept single-quoted strings or named text bindings.
 Use `SYMBOL` to disambiguate events at the same position. Missing and ambiguous
 anchors produce query errors. Omit `TO` to see reachable events from the
 selected origin. The default depth is 32 steps. You can choose 1 through 64.
-Each event, including an assignment or a return, costs a step. A `TRACE`
-depth counts calls, so the two commands can take different depths to
-reach the same location.
+Each event, including an assignment or a return, costs a step. The separate
+`TRACE` command follows parameter handoffs without a depth clause.
 
 ## Reading the results
 
@@ -57,7 +56,7 @@ reach the same location.
 The analysis uses syntax and a bounded model of calls and assignments.
 A path indicates a possible relationship. Runtime dispatch, complex mutation,
 unsupported expressions and partial parses can hide relationships. An empty
-search is not proof of absence. Check `OVERVIEW` and the index warnings.
+search is not proof of absence. Check `OVERVIEW SUMMARY` and the index warnings.
 The shell limits displayed results to 1,000 rows and 8 MiB. Deep recursion,
 large branching paths and work limits can also stop a walk earlier.
 

@@ -1,24 +1,39 @@
 #pragma once
 
+#include "identifiers.hpp"
+#include "varint.hpp"
+
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sq {
 // Source lines, UTF-8 byte columns and positions are one-based.
 // Offsets are zero-based byte indices, and end offsets are exclusive.
 using Names = std::vector<std::string>;
+// Tree-sitter reports byte positions as unsigned 32-bit offsets.
+using ByteOffset = std::uint32_t;
+
+enum class Builtin : std::uint8_t {
+  none, trace, lifecycle, locate, calls_to, calls_from, definitions
+};
 
 struct CallSite {
-  std::size_t offset, end_offset;
+  ByteOffset offset, end_offset;
 };
 
 struct BranchArm {
-  std::size_t control_offset, offset, end_offset;
+  ByteOffset control_offset, offset, end_offset;
   int line, column;
-  std::string label;
-  std::size_t exhaustive_arms = 0;
+  std::uint32_t exhaustive_arms = 0;
+  std::string_view label; // Static spelling chosen by the syntax extractor.
 };
 
 using BranchPath = std::vector<BranchArm>;
@@ -26,56 +41,142 @@ using BranchPath = std::vector<BranchArm>;
 // Empty defaults on the added collections preserve existing partial aggregate
 // initializers under -Wmissing-field-initializers.
 
+enum class BindingKind : std::uint8_t {
+  positional,
+  positional_only,
+  keyword,
+  keyword_only,
+  variadic_positional,
+  variadic_keyword,
+  unsupported,
+};
+
+inline constexpr std::size_t lifecycle_preview_bytes = 160;
+
 struct Parameter {
   std::string name;
   int position = 0, line = 0, column = 0;
-  std::string kind =
-      "positional"; // positional_only, keyword_only, variadic_positional, variadic_keyword
+  BindingKind kind = BindingKind::positional;
 };
 struct Argument {
   std::string text;
   int position = 0, line = 0, column = 0;
-  std::size_t offset = 0;
-  Names identifiers;
-  std::string kind = "positional"; // keyword, variadic_positional, variadic_keyword
-  std::string keyword;
+  ByteOffset offset = 0;
+  Identifiers identifiers;
+  BindingKind kind = BindingKind::positional;
+  // A named argument keyword is part of the owned argument text. Store byte offsets so
+  // moving the record cannot invalidate the name.
+  ByteOffset keyword_offset = 0, keyword_length = 0;
+  // Nonzero when this record keeps only the prefix needed by lifecycle previews
+  // and named-argument binding. The source snapshot or SQL holds the full text.
+  ByteOffset original_text_length = 0;
 };
+
+[[nodiscard]] inline std::string_view argument_keyword(const Argument &argument) {
+  return std::string_view(argument.text).substr(argument.keyword_offset, argument.keyword_length);
+}
+
 struct Call {
   std::string callee;
   int line = 0, column = 0;
   std::vector<Argument> arguments;
   bool supported = true; // false for dynamic calls or locally shadowed callees
-  std::size_t offset = 0, end_offset = 0;
+  ByteOffset offset = 0, end_offset = 0;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Assignment {
   std::string name;
-  Names identifiers;
-  std::size_t offset = 0,
-              scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
+  Identifiers identifiers;
+  ByteOffset offset = 0,
+             scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
   int line = 0, column = 0;
   std::optional<CallSite> result_call = std::nullopt;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
 };
 struct ReturnValue {
   int line, column;
-  std::size_t offset;
-  Names identifiers;
+  ByteOffset offset;
+  Identifiers identifiers;
   std::optional<CallSite> result_call;
   BranchPath branches;
-  std::size_t end_offset = 0;
+  ByteOffset end_offset = 0;
 };
+// Each alias step refers to an assignment in its own function. A one-based
+// parent index shares the prefix across uses without copying path strings.
+struct ParameterAlias {
+  std::uint32_t assignment, previous;
+};
+struct ParameterUse {
+  std::uint32_t parameter; // zero-based index within the enclosing function
+  int line, column;
+  // One-based indices within the function. Zero means no argument or alias.
+  std::uint32_t argument, alias;
+};
+
+// These facts are appended during extraction, then read sequentially once to
+// populate the SQL index. Small values take one byte each.
+class ParameterUses {
+public:
+  void push_back(const ParameterUse &use) {
+    std::array<char, field_count * detail::max_varint_bytes> record{};
+    auto *end = detail::encode_varint(record.data(), use.parameter);
+    end = detail::encode_varint(end, static_cast<std::uint32_t>(use.line));
+    end = detail::encode_varint(end, static_cast<std::uint32_t>(use.column));
+    end = detail::encode_varint(end, use.argument);
+    end = detail::encode_varint(end, use.alias);
+    bytes_.insert(bytes_.end(), record.data(), end);
+  }
+
+  [[nodiscard]] std::size_t size() const {
+    // Only the small-index backend check needs a count. Each field has one
+    // terminating byte, so counting those avoids a counter per function.
+    const auto fields = std::count_if(bytes_.begin(), bytes_.end(), [](char byte) {
+      return static_cast<unsigned char>(byte) < detail::varint_continuation;
+    });
+    return static_cast<std::size_t>(fields) / field_count;
+  }
+
+  void shrink_to_fit() { bytes_.shrink_to_fit(); }
+
+  template <typename Visitor> void for_each(Visitor visit) const {
+    const auto *cursor = bytes_.data();
+    const auto *end = cursor + bytes_.size();
+    while (cursor != end) {
+      visit(ParameterUse{detail::decode_varint(cursor), decode_position(cursor),
+                         decode_position(cursor), detail::decode_varint(cursor),
+                         detail::decode_varint(cursor)});
+    }
+  }
+
+private:
+  static constexpr std::size_t field_count = 5;
+
+  static int decode_position(const char *&cursor) {
+    static_assert(std::numeric_limits<int>::digits <= 31);
+    const auto value = detail::decode_varint(cursor);
+    if (value <= static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+      return static_cast<int>(value);
+    }
+    return -1 - static_cast<int>(std::numeric_limits<std::uint32_t>::max() - value);
+  }
+
+  std::vector<char> bytes_;
+};
+
 struct Function {
   std::string name;
   int line = 0, column = 0, end_line = 0;
   std::vector<Parameter> parameters;
   std::vector<Call> calls;
   std::vector<Assignment> assignments;
-  bool eligible = true;                  // false for methods and nested definitions
+  bool eligible = true;                  // false for definitions without a static target
   bool file_local = false;               // e.g. static in C
-  std::string scope;                     // :: separated C++ or Rust scope
+  bool static_member = false;            // statically dispatched type member
+  std::string scope;                     // lexical scope or Ruby method owner
   Names exports;                         // JS/TS exported names including default
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
+  ParameterUses parameter_uses = {}; // NOLINT(readability-redundant-member-init)
+  std::vector<ParameterAlias> parameter_use_aliases = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding
@@ -85,6 +186,9 @@ struct SourceFile {
   std::vector<Function> functions;
   bool has_errors = false;
   std::vector<Import> imports;
-  std::string package; // Go package name
+  std::string package; // Go or Java package name
+  // For cropped arguments, use their offsets and original lengths to read the
+  // full expression until it has been inserted into SQL.
+  std::shared_ptr<const std::string> argument_source = nullptr;
 };
 } // namespace sq
