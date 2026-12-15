@@ -456,9 +456,9 @@ std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
   return queries;
 }
 
-std::string display_cell(const Value &value) {
+std::string display_cell(const Value &value, std::size_t text_limit = detail::display_text_limit) {
   if (const auto *text = std::get_if<std::string>(&value)) {
-    return detail::display_text(*text);
+    return detail::display_text(*text, text_limit);
   }
   if (const auto *integer = std::get_if<std::int64_t>(&value)) {
     return std::to_string(*integer);
@@ -495,23 +495,28 @@ void print_table(std::ostream &output, const Result &result) {
   for (const auto &column : result.columns) {
     display.front().push_back(detail::display_text(column));
   }
+  const auto text_limit = result.full_text ? std::numeric_limits<std::size_t>::max()
+                                           : detail::display_text_limit;
   for (const auto &row : result.rows) {
     auto &cells = display.emplace_back();
     for (const auto &value : row) {
-      cells.push_back(display_cell(value));
+      cells.push_back(display_cell(value, text_limit));
     }
   }
   std::vector<std::size_t> widths(result.columns.size());
   for (const auto &row : display) {
     for (std::size_t col = 0; col < row.size(); ++col) {
-      widths[col] = std::max(widths[col], display_width(row[col]));
+      const auto width = std::min(display_width(row[col]), detail::display_text_limit);
+      widths[col] = std::max(widths[col], width);
     }
   }
   const auto write_row = [&](const Names &row) {
     for (std::size_t col = 0; col < row.size(); ++col) {
       output << row[col];
       if (col + 1 != row.size()) {
-        output << std::string(widths[col] - display_width(row[col]) + 2, ' ');
+        // A long value can extend past the column without padding every other row to match it.
+        const auto width = std::min(display_width(row[col]), widths[col]);
+        output << std::string(widths[col] - width + 2, ' ');
       }
     }
     output << '\n';

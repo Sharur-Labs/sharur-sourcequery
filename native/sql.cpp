@@ -696,7 +696,9 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return lifetime_->run(*walk);
   }
   if (auto navigation = compile_navigation(sql, parameters)) {
-    return run_query(db_, navigation->sql, navigation->bindings);
+    auto result = run_query(db_, navigation->sql, navigation->bindings);
+    result.full_text = navigation->full_text;
+    return result;
   }
   if (auto trace = compile_trace(sql, parameters)) {
     TraceRun run{trace->cross_trace, std::nullopt};

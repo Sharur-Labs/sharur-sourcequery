@@ -294,6 +294,30 @@ TEST_F(NativeCliTest, NavigationWorksInOneShotAndPipedModes) {
   EXPECT_NE(help.output.find("OVERVIEW SUMMARY"), std::string::npos);
 }
 
+TEST_F(NativeCliTest, OverviewPreservesLongSignaturesAndPaths) {
+  const auto directory = std::string(125, 'd');
+  const auto function = "translateUserMessage" + std::string(105, 'x') + "End";
+  const std::string parameters =
+      "(language, region, inputMessage, defaultLanguage, defaultText, savedTranslation, "
+      "customDescription, optionalCode, fallbackName)";
+  write(directory + "/before\xe2\x80\xae" "after.js",
+        "function " + function + parameters + " { display(fallbackName); }\n");
+  write("short.js", "function greet() {}\n");
+
+  const auto overview = invoke({"-q", "OVERVIEW"});
+  ASSERT_EQ(overview.status, 0) << overview.errors;
+  EXPECT_NE(overview.output.find(directory + "/before\\u202eafter.js"), std::string::npos);
+  EXPECT_NE(overview.output.find(function), std::string::npos);
+  EXPECT_NE(overview.output.find(parameters + '\n'), std::string::npos);
+  EXPECT_NE(overview.output.find("short.js"), std::string::npos);
+  EXPECT_EQ(overview.output.find("…"), std::string::npos);
+
+  const auto sql = invoke({"-q", "SELECT path, name FROM files JOIN functions ON file_id = files.id"});
+  ASSERT_EQ(sql.status, 0) << sql.errors;
+  EXPECT_NE(sql.output.find("…"), std::string::npos);
+  EXPECT_EQ(sql.output.find(function), std::string::npos);
+}
+
 TEST_F(NativeCliTest, DecodesScalarsAndPreservesTextBindings) {
   const auto result =
       invoke({"--param", "label=\"caf\\u00e9\\n\"", "--param", "amount=1.25e1", "--param",
