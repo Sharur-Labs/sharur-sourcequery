@@ -12,6 +12,8 @@ namespace sq {
 namespace {
 constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
+constexpr std::string_view overview_syntax =
+    "OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]";
 constexpr std::string_view locate_syntax = "LOCATE value LINE n";
 
 enum class Kind : std::uint8_t { end, word, text, binding, integer, punctuation };
@@ -293,9 +295,77 @@ JOIN functions AS definition ON definition.id = call.function_id
 JOIN files AS file ON file.id = definition.file_id
 WHERE )sql";
 
-constexpr auto overview_sql = R"sql(
+constexpr auto overview_summary_sql = R"sql(
 SELECT language, files, definitions, call_sites, files_with_parse_errors
 FROM language_totals ORDER BY language)sql";
+
+std::string read_navigation_path(Token token, const Bindings &parameters, std::string_view command) {
+  auto path = read_text(token, parameters, command);
+  if (path.empty() || path.find('\0') != std::string::npos) {
+    throw QueryError(std::string(command) + " requires a nonempty path without null bytes.");
+  }
+  return path;
+}
+
+TraceQuery compile_overview(Lexer &lexer, const Bindings &parameters) {
+  constexpr std::string_view command = "OVERVIEW";
+  auto token = lexer.next();
+  const bool summary = keyword(token, "SUMMARY");
+  Bindings bindings;
+  if (summary) {
+    token = lexer.next();
+  } else {
+    if (keyword(token, "LANGUAGE")) {
+      bindings.emplace("language", read_text(lexer.next(), parameters, command));
+      token = lexer.next();
+    }
+    if (keyword(token, "FILE")) {
+      bindings.emplace("path", read_navigation_path(lexer.next(), parameters, command));
+      token = lexer.next();
+    }
+    if (keyword(token, "LIMIT")) {
+      constexpr auto max = std::numeric_limits<std::int64_t>::max();
+      bindings.emplace("limit", read_integer(lexer.next(), "LIMIT", 0, max, command));
+      token = lexer.next();
+      if (keyword(token, "OFFSET")) {
+        bindings.emplace("offset", read_integer(lexer.next(), "OFFSET", 0, max, command));
+        token = lexer.next();
+      }
+    }
+  }
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  if (token.kind != Kind::end) {
+    throw QueryError("Expected " + std::string(overview_syntax) + " or OVERVIEW SUMMARY.");
+  }
+  if (summary) {
+    return {overview_summary_sql, {}, false};
+  }
+
+  std::string sql = R"sql(
+SELECT file.path, file.language, definition.line, definition.column, definition.name AS function_name,
+       CASE WHEN definition.id IS NOT NULL THEN
+           '(' || COALESCE((SELECT group_concat(name, ', ')
+                            FROM (SELECT name FROM parameters
+                                  WHERE function_id = definition.id ORDER BY position)), '') || ')'
+       END AS parameters
+FROM files AS file
+LEFT JOIN functions AS definition ON definition.file_id = file.id)sql";
+  const bool match_language = bindings.count("language") != 0;
+  if (match_language) {
+    sql += " WHERE file.language = :language";
+  }
+  if (bindings.count("path") != 0) {
+    sql += match_language ? " AND file.path = :path" : " WHERE file.path = :path";
+  }
+  add_order_and_limit(sql, bindings,
+                      " ORDER BY file.path, definition.line, definition.column, definition.id");
+  if (bindings.count("offset") != 0) {
+    sql += " OFFSET :offset";
+  }
+  return {std::move(sql), std::move(bindings), false};
+}
 
 } // namespace
 
@@ -362,21 +432,14 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
   Lexer lexer(input);
   const auto first = lexer.next();
   if (keyword(first, "OVERVIEW")) {
-    auto token = lexer.next();
-    if (token.kind == Kind::punctuation && token.text == ";") {
-      token = lexer.next();
-    }
-    if (token.kind != Kind::end) {
-      throw QueryError("Expected OVERVIEW with no clauses.");
-    }
-    return TraceQuery{overview_sql, {}, false};
+    return compile_overview(lexer, parameters);
   }
 
   const bool definitions = keyword(first, "DEFINITIONS");
   std::string_view command = "DEFINITIONS";
   bool calls_from = false;
   if (!definitions) {
-    if (!keyword(first, "CALLS")) {
+    if (!keyword(first, "CALLS") && !keyword(first, "CALL")) {
       return std::nullopt;
     }
     const auto direction = lexer.next();
@@ -390,11 +453,7 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
   Bindings bindings{{"name", read_text(lexer.next(), parameters, command)}};
   auto token = lexer.next();
   if (keyword(token, "FILE")) {
-    auto path = read_text(lexer.next(), parameters, command);
-    if (path.empty() || path.find('\0') != std::string::npos) {
-      throw QueryError(std::string(command) + " requires a nonempty path without null bytes.");
-    }
-    bindings.emplace("path", std::move(path));
+    bindings.emplace("path", read_navigation_path(lexer.next(), parameters, command));
     token = lexer.next();
   }
   if (keyword(token, "LIMIT")) {
