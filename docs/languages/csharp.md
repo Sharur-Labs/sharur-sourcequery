@@ -34,5 +34,6 @@ type. Explicitly typed creation can resolve to a single declared constructor.
   bodies, accessors, operators and implicit constructors are outside the
   extraction scope.
 - Parameter flow models source-level argument expressions and simple local
-  assignments. It does not follow writes through `ref` and `out` parameters
-  or expand `params` arguments.
+  assignments. Passing a simple variable as `out` clears its previous source
+  after the call. Values written through `ref` or `out` and expanded `params`
+  arguments are outside the flow model.

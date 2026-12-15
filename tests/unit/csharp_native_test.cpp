@@ -110,4 +110,33 @@ class Widget {
   ASSERT_NE(result[3].target, nullptr);
   EXPECT_EQ(result[3].target->name, "name");
 }
+TEST(NativeCSharp, DoesNotFollowShadowedTypesOrTreatOutAsAnInput) {
+  const std::vector<sq::SourceFile> files{sq::parse_file("App.cs", R"(namespace Demo;
+class Other {
+  public void Send(string text) {}
+}
+class Sender {
+  public static void Send(string text) {}
+}
+class App {
+  private Other Sender = new Other();
+  void Run(string label) {
+    Sender.Send(label);
+    Assign(out label);
+    Assign(out var temporary);
+    Write(label);
+  }
+  static void Assign(out string value) { value = "new"; }
+  static void Write(string message) {}
+}
+)", "csharp")};
+  ASSERT_FALSE(files.front().has_errors);
+  const auto result = sq::links(files);
+  ASSERT_EQ(result.size(), 4U);
+  EXPECT_EQ(result[0].status, "unsupported");
+  EXPECT_EQ(result[1].status, "resolved");
+  const auto flows = sq::flows(files.front().functions[2]);
+  ASSERT_EQ(flows.size(), 1U);
+  EXPECT_EQ(flows.front().argument, result[0].argument);
+}
 } // namespace

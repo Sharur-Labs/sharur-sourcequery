@@ -2,6 +2,7 @@
 #include "extract.hpp"
 
 #include <cctype>
+#include <cstdint>
 #include <set>
 
 namespace sq {
@@ -10,6 +11,8 @@ using lifecycle_syntax::among;
 using lifecycle_syntax::child;
 using lifecycle_syntax::kind;
 using Nodes = std::vector<TSNode>;
+using Values = std::set<std::string>;
+using TypeBindings = std::map<ByteOffset, Values>;
 
 int line(TSNode node) { return static_cast<int>(ts_node_start_point(node).row) + 1; }
 int column(TSNode node) { return static_cast<int>(ts_node_start_point(node).column) + 1; }
@@ -55,7 +58,7 @@ std::string_view trim(std::string_view value) {
 
 Names parts(std::string_view value) {
   Names names;
-  do {
+  while (true) {
     const auto dot = value.find('.');
     const auto name = unescaped(trim(value.substr(0, dot)));
     if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char ch) {
@@ -68,7 +71,7 @@ Names parts(std::string_view value) {
       break;
     }
     value.remove_prefix(dot + 1);
-  } while (true);
+  }
   return names;
 }
 
@@ -101,11 +104,14 @@ public:
 
   void extract(SourceFile &file, TSNode root) const {
     std::string file_namespace;
+    TypeBindings type_bindings;
     syntax::walk(root, [&](TSNode node, const Nodes &ancestors) {
       if (kind(node) == "file_scoped_namespace_declaration") {
         join(file_namespace, parts(text(child(node, "name"))));
+      } else if (type_declaration(node)) {
+        type_bindings.emplace(start(node), members(child(node, "body")));
       } else if (declaration(node)) {
-        if (auto function = definition(node, ancestors, file_namespace)) {
+        if (auto function = definition(node, ancestors, file_namespace, type_bindings)) {
           file.functions.push_back(std::move(*function));
         }
       }
@@ -120,33 +126,54 @@ private:
 
   [[nodiscard]] std::string_view name(TSNode node) const { return unescaped(text(node)); }
 
-  [[nodiscard]] bool modifier(TSNode node, std::string_view spelling) const {
+  [[nodiscard]] bool has_token(TSNode node, std::string_view spelling) const {
     syntax::Cursor cursor(node);
-    if (cursor.first_child()) {
-      do {
-        const auto item = cursor.node();
-        if (kind(item) == "modifier" && text(item) == spelling) {
-          return true;
-        }
-      } while (cursor.next_sibling());
+    for (bool found = cursor.first_child(); found; found = cursor.next_sibling()) {
+      const auto item = cursor.node();
+      if (kind(item) == spelling || (kind(item) == "modifier" && text(item) == spelling)) {
+        return true;
+      }
     }
     return false;
   }
 
+  [[nodiscard]] Values members(TSNode body) const {
+    Values result;
+    for (uint32_t index = 0; index < ts_node_named_child_count(body); ++index) {
+      const auto member = ts_node_named_child(body, index);
+      if (among(member, {"property_declaration", "event_declaration"})) {
+        result.emplace(name(child(member, "name")));
+      } else if (among(member, {"field_declaration", "event_field_declaration"})) {
+        syntax::walk(member, [&](TSNode node, const Nodes &) {
+          if (kind(node) == "variable_declarator") {
+            result.emplace(name(child(node, "name")));
+          }
+          return among(node, {"field_declaration", "event_field_declaration",
+                              "variable_declaration"});
+        });
+      }
+    }
+    return result;
+  }
+
   [[nodiscard]] std::optional<Function> definition(TSNode node, const Nodes &ancestors,
-                                                   std::string scope) const {
+                                                   std::string scope,
+                                                   const TypeBindings &type_bindings) const {
     const auto identifier = child(node, "name");
     const auto body = child(node, "body");
     if (!present(identifier) || !present(body)) {
       return std::nullopt;
     }
     bool has_type = false;
+    Values values;
     for (const auto ancestor : ancestors) {
       if (kind(ancestor) == "namespace_declaration") {
         join(scope, parts(text(child(ancestor, "name"))));
       } else if (type_declaration(ancestor)) {
         join(scope, {std::string(name(child(ancestor, "name")))});
         has_type = true;
+        const auto &members = type_bindings.at(start(ancestor));
+        values.insert(members.begin(), members.end());
       }
     }
     Function function;
@@ -155,22 +182,21 @@ private:
     function.column = column(node);
     function.end_line = static_cast<int>(ts_node_end_point(node).row) + 1;
     function.scope = std::move(scope);
-    function.static_member = modifier(node, "static");
+    function.static_member = has_token(node, "static");
     function.file_local = kind(node) == "local_function_statement";
-    function.eligible = has_type && !function.file_local && !modifier(node, "virtual") &&
-                        !modifier(node, "override");
+    function.eligible =
+        has_type && !function.file_local && !has_token(node, "virtual") &&
+        !has_token(node, "override") && !has_token(node, "explicit_interface_specifier") &&
+        !present(child(node, "type_parameters"));
     parameters(function, child(node, "parameters"));
-    collect(function, body);
+    collect(function, body, std::move(values));
     return function;
   }
 
   void parameters(Function &function, TSNode list) const {
     syntax::Cursor cursor(list);
-    if (!cursor.first_child()) {
-      return;
-    }
     int position = 0;
-    do {
+    for (bool found = cursor.first_child(); found; found = cursor.next_sibling()) {
       const auto item = cursor.node();
       const bool variadic = cursor.field_name() == "name";
       const auto identifier = variadic ? item : child(item, "name");
@@ -179,7 +205,7 @@ private:
             {std::string(name(identifier)), ++position, line(identifier), column(identifier),
              variadic ? BindingKind::variadic_positional : BindingKind::positional});
       }
-    } while (cursor.next_sibling());
+    }
   }
 
   [[nodiscard]] Names identifiers(TSNode value) const {
@@ -207,10 +233,13 @@ private:
     return names;
   }
 
-  [[nodiscard]] Call make_call(TSNode node, const Nodes &ancestors,
-                               const std::set<std::string> &values) const {
+  void collect_call(Function &function, TSNode node, const Nodes &ancestors,
+                    const Values &values) const {
     const bool constructor = kind(node) == "object_creation_expression";
     const auto callee = child(node, constructor ? "type" : "function");
+    if (!present(callee)) {
+      return;
+    }
     const auto spelling =
         constructor ? source_.substr(start(node), end(callee) - start(node)) : text(callee);
     Call call{std::string(spelling), line(node), column(node), {}};
@@ -222,10 +251,8 @@ private:
     while (kind(qualifier) == "member_access_expression") {
       qualifier = child(qualifier, "expression");
     }
-    call.supported = present(callee) &&
-                     (among(qualifier, {"identifier", "generic_name", "qualified_name",
-                                        "alias_qualified_name", "this"}) ||
-                      text(qualifier) == "this");
+    call.supported = among(qualifier, {"identifier", "generic_name", "qualified_name",
+                                       "alias_qualified_name", "this"});
     if (!constructor && kind(qualifier) == "identifier" &&
         values.count(std::string(name(qualifier))) != 0) {
       call.supported = false;
@@ -240,9 +267,15 @@ private:
       }
       const auto keyword = child(arg, "name");
       const auto value = expression_child(arg, keyword);
+      const bool is_out = has_token(arg, "out");
       auto &argument = call.arguments.emplace_back(
           Argument{std::string(text(arg)), ++position, line(arg), column(arg), start(arg),
-                   identifiers(value)});
+                   is_out ? Names{} : identifiers(value)});
+      if (is_out && kind(value) == "identifier") {
+        function.assignments.push_back(
+            {std::string(name(value)), {}, end(node), 0, line(value), column(value),
+             std::nullopt, call.branches});
+      }
       if (present(keyword)) {
         const auto key = name(keyword);
         argument.kind = BindingKind::keyword;
@@ -250,25 +283,23 @@ private:
         argument.keyword_offset = end(keyword) - start(arg) - argument.keyword_length;
       }
     }
-    return call;
+    function.calls.push_back(std::move(call));
   }
 
-  [[nodiscard]] std::set<std::string> bindings(const Function &function, TSNode body) const {
-    std::set<std::string> result;
+  void local_bindings(const Function &function, TSNode body, Values &values) const {
     for (const auto &parameter : function.parameters) {
-      result.insert(parameter.name);
+      values.insert(parameter.name);
     }
     syntax::walk(body, [&](TSNode node, const Nodes &) {
       if (among(node, {"variable_declarator", "local_function_statement",
                        "declaration_expression", "declaration_pattern"})) {
         const auto n = name(child(node, "name"));
         if (!n.empty()) {
-          result.emplace(n);
+          values.emplace(n);
         }
       }
       return !declaration(node) && !among(node, {"lambda_expression", "anonymous_method_expression"});
     });
-    return result;
   }
 
   void assign(Function &function, TSNode node, const Nodes &ancestors) const {
@@ -299,29 +330,25 @@ private:
          column(target), result_call(value), lifecycle_syntax::branches(node, ancestors)});
   }
 
-  void add_return(Function &function, TSNode node, const Nodes &ancestors) const {
-    lifecycle_syntax::returned_expressions(expression_child(node), [&](TSNode value) {
+  void add_return(Function &function, TSNode root, const Nodes &ancestors) const {
+    lifecycle_syntax::returned_expressions(expression_child(root), [&](TSNode value) {
       if (present(value)) {
         function.returns.push_back({line(value), column(value), start(value), identifiers(value),
                                     result_call(value),
-                                    lifecycle_syntax::branches_below(node, value, ancestors),
+                                    lifecycle_syntax::branches_below(root, value, ancestors),
                                     end(value)});
       }
     });
   }
 
-  void collect(Function &function, TSNode body) const {
-    const auto values = bindings(function, body);
+  void collect(Function &function, TSNode body, Values values) const {
+    local_bindings(function, body, values);
     syntax::walk(body, [&](TSNode node, const Nodes &ancestors) {
       if (declaration(node) || among(node, {"lambda_expression", "anonymous_method_expression"})) {
         return false;
       }
       if (callable_value(node)) {
-        const auto callee = child(node, kind(node) == "object_creation_expression" ? "type"
-                                                                                    : "function");
-        if (present(callee)) {
-          function.calls.push_back(make_call(node, ancestors, values));
-        }
+        collect_call(function, node, ancestors, values);
       } else if (among(node, {"variable_declarator", "assignment_expression"})) {
         assign(function, node, ancestors);
       } else if (among(node, {"return_statement", "arrow_expression_clause"})) {
@@ -334,7 +361,7 @@ private:
   std::string_view source_;
 };
 
-enum class Receiver { implicit, instance, qualified, constructor };
+enum class Receiver : std::uint8_t { implicit, instance, qualified, constructor };
 
 CSharpCallResolution select(const std::vector<const Function *> &matches, Receiver receiver,
                             bool in_static_method) {
