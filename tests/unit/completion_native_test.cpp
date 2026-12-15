@@ -48,7 +48,8 @@ TEST(NativeCompletion, UsesCurrentStatementAndLeavesCommentsAlone) {
 TEST(NativeCompletion, CompletesContextualNamesAndQuotesValues) {
   QueryEngine engine({sq::parse_file("src/renderer's;demo.js",
                                     "function greet(person) { screen.draw(person); }", "javascript"),
-                      sq::parse_file("src/math.py", "def calculate(value):\n    return value\n", "python")});
+                      sq::parse_file("src/math.py", "def calculate(value):\n    return value\n",
+                                     "python")});
   EXPECT_EQ(replacements("TRACE PARAMETER pe", &engine), Names{"'person'"});
   EXPECT_EQ(replacements("TRACE PARAMETER 'person' IN gr", &engine), Names{"'greet'"});
   EXPECT_EQ(replacements("CALL FROM gr", &engine), Names{"'greet'"});
@@ -57,6 +58,8 @@ TEST(NativeCompletion, CompletesContextualNamesAndQuotesValues) {
   EXPECT_EQ(replacements("OVERVIEW LANGUAGE j", &engine), Names{"'javascript'"});
   EXPECT_TRUE(replacements("DEFINITIONS Gr", &engine).empty());
   EXPECT_EQ(replacements("LOCATE 'src/renderer''", &engine), Names{"'src/renderer''s;demo.js'"});
+  EXPECT_EQ(replacements("LOCATE 'per", &engine), Names{"'person'"});
+  EXPECT_EQ(replacements("LOCATE ':per", &engine), Names{"':person'"});
 
   std::string line = "LOCATE 'src/renZZZ' LINE 1;";
   const auto result = sq::complete(line, line.find("ZZZ"), &engine);
@@ -105,13 +108,20 @@ TEST(NativeCompletion, CapsResultsAndSeeksPastRepeatedNames) {
   for (int i = 0; i < 100; ++i) {
     source += "draw" + std::to_string(100 + i) + "();\n";
   }
-  source += "}\n";
+  source += "print();\n}\n";
   QueryEngine engine({sq::parse_file("draw.js", source, "javascript")});
   auto reader = engine.reader();
-  const auto matches = replacements("CALLS TO dra", reader.get());
-  ASSERT_EQ(matches.size(), 32U);
-  EXPECT_EQ(matches.front(), "'draw'");
-  EXPECT_EQ(matches[1], "'draw100'");
-  EXPECT_EQ(replacements("CALLS TO draw199", reader.get()), Names{"'draw199'"});
+  const std::string_view broad = "CALLS TO ";
+  const auto matches = sq::complete(broad, broad.size(), reader.get());
+  ASSERT_EQ(matches.suggestions.size(), 32U);
+  EXPECT_TRUE(matches.incomplete);
+  EXPECT_EQ(matches.suggestions.front().replacement, "'draw'");
+  EXPECT_EQ(matches.suggestions[1].replacement, "'draw100'");
+
+  const std::string_view narrow = "CALLS TO pr";
+  const auto exact = sq::complete(narrow, narrow.size(), reader.get());
+  ASSERT_EQ(exact.suggestions.size(), 1U);
+  EXPECT_FALSE(exact.incomplete);
+  EXPECT_EQ(exact.suggestions.front().replacement, "'print'");
 }
 } // namespace

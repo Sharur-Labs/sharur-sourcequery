@@ -37,6 +37,7 @@ struct QueryError : std::runtime_error {
 };
 namespace detail {
 enum class CompletionName;
+struct CompletionMatches;
 }
 struct CompletionResult;
 class QueryEngine {
@@ -58,7 +59,8 @@ public:
 private:
   friend CompletionResult complete(std::string_view, std::size_t, const QueryEngine *,
                                    const Bindings &);
-  [[nodiscard]] Names completion_names(detail::CompletionName kind, std::string_view prefix) const;
+  [[nodiscard]] detail::CompletionMatches completion_names(detail::CompletionName kind,
+                                                            std::string_view prefix) const;
   static constexpr int max_sql_bytes = 100'000;
   struct Lifetime;
   std::shared_ptr<Lifetime> lifetime_;

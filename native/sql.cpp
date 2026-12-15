@@ -688,7 +688,8 @@ QueryEngine::~QueryEngine() { sqlite3_close(db_); }
 
 std::string QueryEngine::schema() { return index_schema; }
 
-Names QueryEngine::completion_names(detail::CompletionName kind, std::string_view prefix) const {
+detail::CompletionMatches QueryEngine::completion_names(detail::CompletionName kind,
+                                                        std::string_view prefix) const {
   using detail::CompletionName;
   std::string_view sql;
   switch (kind) {
@@ -713,12 +714,12 @@ Names QueryEngine::completion_names(detail::CompletionName kind, std::string_vie
   const auto deadline = Clock::now() + std::chrono::milliseconds(10);
   auto statement = prepare(db_, sql);
   std::string lower(prefix);
-  Names names;
+  detail::CompletionMatches matches;
   for (int seek = 0; seek < 64 && Clock::now() < deadline; ++seek) {
     bind_value(statement.get(), 1, std::string_view(lower));
     const auto step = sqlite3_step(statement.get());
     if (step == SQLITE_DONE) {
-      break;
+      return matches;
     }
     if (step != SQLITE_ROW) {
       fail(db_, step);
@@ -730,10 +731,10 @@ Names QueryEngine::completion_names(detail::CompletionName kind, std::string_vie
     const auto size = static_cast<std::size_t>(sqlite3_column_bytes(statement.get(), 0));
     const std::string_view name(data, size);
     if (name.substr(0, prefix.size()) != prefix) {
-      break;
+      return matches;
     }
     if (!name.empty() && name.size() <= 1024) {
-      names.emplace_back(name);
+      matches.names.emplace_back(name);
     }
     // Start the next indexed seek just past this name, skipping duplicates
     // without walking all of their rows. BINARY collation compares the full key.
@@ -741,7 +742,8 @@ Names QueryEngine::completion_names(detail::CompletionName kind, std::string_vie
     lower += '\0';
     check(db_, sqlite3_reset(statement.get()));
   }
-  return names;
+  matches.incomplete = true;
+  return matches;
 }
 
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
