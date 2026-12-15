@@ -23,7 +23,7 @@ TEST(ScriptNative, PythonRetainsArgumentKindsAndByteLocations) {
   ASSERT_EQ(arguments.size(), 5U);
   EXPECT_EQ(arguments[1].offset, source.rfind("caption"));
   EXPECT_EQ(arguments[1].column, 16);
-  EXPECT_EQ(arguments[2].keyword(), "color");
+  EXPECT_EQ(sq::argument_keyword(arguments[2]), "color");
   EXPECT_EQ(arguments[2].identifiers, (sq::Names{"accent"}));
   EXPECT_EQ(arguments[3].kind, sq::BindingKind::variadic_positional);
   EXPECT_EQ(arguments[4].kind, sq::BindingKind::variadic_keyword);

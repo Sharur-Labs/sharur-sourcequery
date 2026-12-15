@@ -53,11 +53,12 @@ struct Argument {
   // A Python keyword is part of the owned argument text. Store byte offsets so
   // moving the record cannot invalidate the name.
   ByteOffset keyword_offset = 0, keyword_length = 0;
-
-  [[nodiscard]] std::string_view keyword() const {
-    return std::string_view(text).substr(keyword_offset, keyword_length);
-  }
 };
+
+[[nodiscard]] inline std::string_view argument_keyword(const Argument &argument) {
+  return std::string_view(argument.text).substr(argument.keyword_offset, argument.keyword_length);
+}
+
 struct Call {
   std::string callee;
   int line = 0, column = 0;

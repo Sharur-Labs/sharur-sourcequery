@@ -637,7 +637,7 @@ public:
     for (const auto &argument : call.arguments) {
       const Parameter *parameter = nullptr;
       if (python_ && argument.kind == BindingKind::keyword) {
-        parameter = find(keywords_, argument.keyword());
+        parameter = find(keywords_, argument_keyword(argument));
       } else if (argument.kind == BindingKind::variadic_positional) {
         expanded = true;
       } else if (argument.kind == BindingKind::positional && !expanded) {
