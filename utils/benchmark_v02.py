@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Compare Sourcequery binaries on a deterministic code-navigation corpus.
+r"""Compare Sourcequery binaries on a deterministic code-navigation corpus.
 
 Example:
-    python3 utils/benchmark_v02.py --baseline /tmp/sq-baseline --candidate build/sq
+    python3 utils/benchmark_v02.py --baseline /tmp/sq-v01 --baseline-checkout /path/to/v01 \
+        --candidate /tmp/sq-v02 --candidate-checkout /path/to/v02 --release-checks
 
 Fresh index measurements start before launching the process. For the other
 workloads, the shell signals that its index is ready and only then receives
 the benchmark commands. Each workload has its own process and peak RSS.
 The benchmark requires Linux wait4 for per-process RSS in KiB. It does not
 clear filesystem caches, and it alternates binary order to limit cache bias.
+The mixed-language fixture has at most 16 call hops. The v0.1 benchmark
+uses TRACE with DEPTH 16 and the v0.2 benchmark uses bare TRACE.
 """
 
 import argparse
@@ -236,7 +239,7 @@ SHELL_COMMANDS = """\
 """
 
 
-def workload_scripts(groups, repeats):
+def workload_scripts(groups, repeats, trace_suffix):
     sql = []
     trace = []
     navigation = []
@@ -246,7 +249,7 @@ def workload_scripts(groups, repeats):
         entry = function_name(extension, group, 0)
         following = function_name(extension, group, 1)
         sql.append(f".param entry={entry}\n.param following={following}\n{SQL_BATCH}")
-        trace.append(f"TRACE PARAMETER 'payload' IN '{entry}' DEPTH 12 LIMIT 128;\n")
+        trace.append(f"TRACE PARAMETER 'payload' IN '{entry}'{trace_suffix};\n")
         navigation.append(NAVIGATION_BATCH.format(
             entry=entry, following=following, path=f"catalog_{group:04}/render.{extension}",
             first_line=3 if extension == "go" else 1,
@@ -281,6 +284,17 @@ def compare(name, baseline, candidate):
         raise RuntimeError(f"{name} output differs:\n" + "\n".join(islice(diff, 40)))
 
 
+def compare_workload(name, baseline, candidate):
+    if name == "warm shell":
+        # The v0.2 flows view also constrains the function via the parameter.
+        candidate = candidate.replace(
+            "JOIN functions ON functions.id = parameters.function_id\n"
+            "              AND functions.id = calls.function_id\n",
+            "JOIN functions ON functions.id = calls.function_id\n",
+        )
+    compare(name, baseline, candidate)
+
+
 def check_small_corpus(binary, root):
     output = run_cli(binary, [root, "-q", """
         SELECT files.language, count(DISTINCT files.id) AS files, count(functions.id) AS definitions
@@ -297,7 +311,7 @@ def check_small_corpus(binary, root):
     return output
 
 
-def check_examples(binary, checkout):
+def check_example_queries(binary, checkout, trace_suffix):
     greetings = checkout / "examples" / "greetings"
     forwarding = checkout / "examples" / "forwarding"
     lifecycle = checkout / "examples" / "lifecycle"
@@ -307,11 +321,10 @@ def check_examples(binary, checkout):
         WHERE functions.name = 'greet';
     """])
     require(output.splitlines()[-1].strip() == "8", "expected greet definitions in eight example languages")
-    for example in (greetings, forwarding, lifecycle):
-        tour = example / "tour.sql"
-        require(run_cli(binary, [example], script=tour.read_text(encoding="utf-8")), f"{tour} produced no output")
     navigation = run_cli(binary, [greetings], script=(greetings / "navigation.sql").read_text(encoding="utf-8"))
-    lifecycle_output = run_cli(binary, [lifecycle], script=(lifecycle / "tour.sql").read_text(encoding="utf-8"))
+    lifecycle_output = run_cli(binary, [
+        lifecycle, "-q", "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22",
+    ])
     statuses = run_cli(binary, [
         greetings, "--pack", greetings / "ci.sql", "--jobs", "2", "--strict", "--status-json",
     ])
@@ -321,25 +334,36 @@ def check_examples(binary, checkout):
     return {
         trace_format: run_cli(binary, [
             forwarding, "--format", trace_format,
-            "-q", "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2",
+            "-q", f"TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js'{trace_suffix}",
         ])
         for trace_format in ("tree", "classic")
     } | {"navigation": navigation, "lifecycle": lifecycle_output, "query pack": statuses}
 
 
-def check_uncapped_trace(binary, root):
+def check_example_tours(binary, checkout):
+    for name in ("greetings", "forwarding", "lifecycle"):
+        example = checkout / "examples" / name
+        tour = example / "tour.sql"
+        require(run_cli(binary, [example], script=tour.read_text(encoding="utf-8")), f"{tour} produced no output")
+
+
+TRACE_DEPTH = 24
+TRACE_WIDTH = 1_050
+CHAIN_QUERY = "TRACE PARAMETER 'value' IN 'chain_0'"
+WIDE_QUERY = "TRACE PARAMETER 'value' IN 'preview'"
+
+
+def make_uncapped_fixture(root):
     root.mkdir()
-    depth = 24
     chain = [
         f"function chain_{i}(value) {{ return chain_{i + 1}(value); }}"
-        for i in range(depth)
+        for i in range(TRACE_DEPTH)
     ]
-    chain.append(f"function chain_{depth}(value) {{ return value; }}")
+    chain.append(f"function chain_{TRACE_DEPTH}(value) {{ return value; }}")
     (root / "chain.js").write_text("\n".join(chain) + "\n", encoding="utf-8")
-    width = 1_050
     (root / "wide.js").write_text(
         "function stamp(value) { return value; }\n"
-        "function preview(value) {\n" + "  stamp(value);\n" * width + "}\n",
+        "function preview(value) {\n" + "  stamp(value);\n" * TRACE_WIDTH + "}\n",
         encoding="utf-8",
     )
     (root / "cycle.js").write_text(
@@ -347,24 +371,46 @@ def check_uncapped_trace(binary, root):
         "function repeat(value) { return greet(value); }\n",
         encoding="utf-8",
     )
-    chain_query = "TRACE PARAMETER 'value' IN 'chain_0'"
-    wide_query = "TRACE PARAMETER 'value' IN 'preview'"
-    deep = run_cli(binary, [root, "-q", chain_query])
-    require(f"chain_{depth}(value)" in deep and "[terminal]" in deep, "default TRACE did not reach the terminal stage past hop 16")
-    bounded = run_cli(binary, [root, "-q", chain_query + " DEPTH 2"])
-    require("chain_2(value)" in bounded and "chain_3(value)" not in bounded, "explicit DEPTH 2 did not bound the trace")
-    wide = run_cli(binary, [root, "-q", wide_query])
-    require(wide.count("stamp(value)") == width, f"default TRACE did not show all {width} calls")
-    empty = run_cli(binary, [root, "-q", wide_query + " LIMIT 0"])
-    require("stamp(value)" not in empty, "explicit LIMIT 0 showed calls")
-    limited = subprocess.run(
-        [binary, root, "-q", wide_query + " LIMIT 3"], capture_output=True, text=True,
-        encoding="utf-8", timeout=60, check=True,
+
+
+def check_trace_rejection(binary, root, clause):
+    result = subprocess.run(
+        [binary, root, "-q", f"{CHAIN_QUERY} {clause}"], capture_output=True,
+        text=True, encoding="utf-8", timeout=60, check=False,
     )
-    require(limited.stdout.count("stamp(value)") == 3, "explicit LIMIT 3 did not select three calls")
+    require(
+        result.returncode == 1 and not result.stdout and "Expected TRACE PARAMETER" in result.stderr,
+        f"{clause} did not produce a TRACE syntax error: exit={result.returncode}, "
+        f"stdout={result.stdout[:200]!r}, stderr={result.stderr!r}",
+    )
+
+
+def check_trace_depth(binary, root):
+    deep = run_cli(binary, [root, "-q", CHAIN_QUERY])
+    require(
+        f"chain_{TRACE_DEPTH}(value) ← argument 1: value [terminal]" in deep,
+        f"TRACE did not reach the terminal call at hop {TRACE_DEPTH}",
+    )
+
+
+def check_trace_width(binary, root):
+    wide = run_cli(binary, [root, "-q", WIDE_QUERY])
+    require(
+        wide.count("stamp(value) ← argument 1: value [terminal]") == TRACE_WIDTH,
+        f"TRACE did not show all {TRACE_WIDTH} calls",
+    )
+
+
+def check_trace_cycle(binary, root):
     cyclic = run_cli(binary, [root, "-q", "TRACE PARAMETER 'value' IN 'greet'"])
     require("[cycle]" in cyclic and cyclic.count("repeat(value)") == 1, "default TRACE did not terminate the cycle")
-    print(f"Release TRACE checks passed ({depth} hops, {width:,} calls, explicit bounds and cycles).")
+
+
+def trace_suffix(binary):
+    version = run_cli(binary, ["--version"]).strip()
+    match = re.fullmatch(r"(?:sourcequery|sq) (0\.[12])(?:\.\d+)?", version)
+    require(match, f"unrecognized Sourcequery version for {binary}: {version!r}")
+    return " DEPTH 16" if match[1] == "0.1" else ""
 
 
 def positive(value):
@@ -393,7 +439,7 @@ def main():
     parser.add_argument("--repeats", type=positive, default=32, help="batches per warm workload (default: 32)")
     parser.add_argument("--timeout", type=positive, default=180, help="seconds per benchmark process")
     parser.add_argument("--json", type=Path, help="save per-round timings, RSS and output hashes")
-    parser.add_argument("--release-checks", action="store_true", help="check candidate's uncapped TRACE behavior")
+    parser.add_argument("--release-checks", action="store_true", help="check v0.2 TRACE syntax, long paths and wide results")
     args = parser.parse_args()
     if args.release_checks and args.candidate is None:
         parser.error("--release-checks requires --candidate")
@@ -404,9 +450,10 @@ def main():
     for binary in binaries.values():
         require(os.access(binary, os.X_OK) and binary.is_file(), f"not an executable file: {binary}")
 
-    scripts = workload_scripts(args.groups, args.repeats)
-    samples = {workload: {label: [] for label in binaries} for workload in scripts}
-    reference = {workload: {} for workload in scripts}
+    suffixes = {label: trace_suffix(binary) for label, binary in binaries.items()}
+    scripts = {label: workload_scripts(args.groups, args.repeats, suffix) for label, suffix in suffixes.items()}
+    samples = {workload: {label: [] for label in binaries} for workload in scripts["baseline"]}
+    reference = {workload: {} for workload in samples}
     failures = {}
     with TemporaryDirectory(prefix="sq-benchmark-") as directory:
         root = Path(directory)
@@ -414,22 +461,32 @@ def main():
         make_corpus(small, 1)
         mixed_baseline = verify(failures, "baseline mixed-language fixture", check_small_corpus, binaries["baseline"], small)
         baseline_examples = verify(
-            failures, "baseline examples", check_examples, binaries["baseline"], args.baseline_checkout,
+            failures, "baseline example queries", check_example_queries, binaries["baseline"],
+            args.baseline_checkout, suffixes["baseline"],
         )
+        verify(failures, "baseline example tours", check_example_tours, binaries["baseline"], args.baseline_checkout)
         if "candidate" in binaries:
             mixed_candidate = verify(failures, "candidate mixed-language fixture", check_small_corpus, binaries["candidate"], small)
             if mixed_baseline is not None and mixed_candidate is not None:
                 verify(failures, "mixed-language fixture parity", compare, "mixed-language SQL", mixed_baseline, mixed_candidate)
             candidate_examples = verify(
-                failures, "candidate with v0.1 examples", check_examples, binaries["candidate"], args.baseline_checkout,
+                failures, "candidate example queries", check_example_queries, binaries["candidate"],
+                args.baseline_checkout, suffixes["candidate"],
             )
             if baseline_examples is not None and candidate_examples is not None:
                 for name, output in candidate_examples.items():
-                    verify(failures, f"v0.1 examples ({name})", compare, name, baseline_examples[name], output)
+                    verify(failures, f"example queries ({name})", compare, name, baseline_examples[name], output)
             if args.candidate_checkout is not None:
-                verify(failures, "candidate examples", check_examples, binaries["candidate"], args.candidate_checkout)
+                verify(failures, "candidate example tours", check_example_tours, binaries["candidate"], args.candidate_checkout)
         if args.release_checks:
-            verify(failures, "uncapped TRACE", check_uncapped_trace, binaries["candidate"], root / "uncapped")
+            candidate = binaries["candidate"]
+            uncapped = root / "uncapped"
+            make_uncapped_fixture(uncapped)
+            verify(failures, "TRACE DEPTH rejection", check_trace_rejection, candidate, uncapped, "DEPTH 2")
+            verify(failures, "TRACE LIMIT rejection", check_trace_rejection, candidate, uncapped, "LIMIT 1")
+            verify(failures, "TRACE depth", check_trace_depth, candidate, uncapped)
+            verify(failures, "TRACE width", check_trace_width, candidate, uncapped)
+            verify(failures, "TRACE cycles", check_trace_cycle, candidate, uncapped)
 
         corpus = root / "corpus"
         make_corpus(corpus, args.groups)
@@ -438,10 +495,10 @@ def main():
         print(f"{args.rounds} round(s), {args.repeats} batches per warm workload. Filesystem caches are retained.", flush=True)
         for round_number in range(args.rounds):
             order = list(binaries) if round_number % 2 == 0 else list(reversed(binaries))
-            for workload, script in scripts.items():
+            for workload in samples:
                 for label in order:
                     sample = verify(
-                        failures, f"{workload} ({label})", measure, binaries[label], corpus, script,
+                        failures, f"{workload} ({label})", measure, binaries[label], corpus, scripts[label][workload],
                         warm=workload != "cold index", timeout=args.timeout,
                     )
                     if sample is None:
@@ -461,7 +518,7 @@ def main():
     for workload, by_build in samples.items():
         outputs = reference[workload]
         if "baseline" in outputs and "candidate" in outputs:
-            verify(failures, f"{workload} parity", compare, workload, outputs["baseline"], outputs["candidate"])
+            verify(failures, f"{workload} parity", compare_workload, workload, outputs["baseline"], outputs["candidate"])
         baseline_seconds = median(sample.seconds for sample in by_build["baseline"]) if by_build["baseline"] else None
         data["workloads"][workload] = {"builds": {}}
         for label, measurements in by_build.items():
