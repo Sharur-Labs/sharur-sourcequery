@@ -44,7 +44,8 @@ Build with a C compiler, a C++17 compiler, GNU make, SQLite and libedit developm
 headers and libraries, `curl`, `sha256sum` and `tar`. On Debian or Ubuntu,
 install `build-essential`, `libsqlite3-dev`, `libedit-dev`, `libncurses-dev`,
 `libbsd-dev`, `libmd-dev`, `curl`, `ca-certificates`, `coreutils` and `tar`.
-The first build downloads and verifies the pinned
+Use a libedit release that provides `el_replacestr`, such as the version in
+Debian 12 or Ubuntu 24.04. The first build downloads and verifies the pinned
 Tree-sitter sources. Run
 `make tests` to build the GoogleTest suites, then `utils/run_unit.sh` and
 `utils/run_smoke.sh` to run them.
