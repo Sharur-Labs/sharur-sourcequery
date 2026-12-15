@@ -8,7 +8,7 @@ PYTHON_BUILD := $(BUILD)/python/$(PYTHON_ABI)
 
 .PHONY: python python-library python-extension
 python: python-library
-	cp $(PYTHON_BUILD)/$(PYTHON_MODULE) sourcequery/$(PYTHON_MODULE)
+	cp $(PYTHON_BUILD)/$(PYTHON_MODULE) python/sourcequery/$(PYTHON_MODULE)
 
 python-library: | $(GRAMMARS_READY)
 	$(MAKE) BUILD='$(PYTHON_BUILD)' DEPS='$(DEPS)' python-extension
