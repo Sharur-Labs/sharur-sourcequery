@@ -35,9 +35,8 @@ Paths and symbols accept single-quoted strings or named text bindings.
 Use `SYMBOL` to disambiguate events at the same position. Missing and ambiguous
 anchors produce query errors. Omit `TO` to see reachable events from the
 selected origin. The default depth is 32 steps. You can choose 1 through 64.
-Each event, including an assignment or a return, costs a step. A `TRACE`
-depth counts calls, so the two commands can take different depths to
-reach the same location.
+Each event, including an assignment or a return, costs a step. The separate
+`TRACE` command follows parameter handoffs without a depth clause.
 
 ## Reading the results
 

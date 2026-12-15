@@ -17,6 +17,11 @@ paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
+The CLI also reads [repository rules](rules.md) from `*.sq` files under the
+index root. For a remote repository, check it out first and run `sq` against
+the working tree. The same discovery step runs in CI, in the shell and
+with `-q`.
+
 ## Run a statement from a parameter
 
 Use `-q :NAME` when a `--param NAME=VALUE` argument supplies the complete
@@ -72,8 +77,8 @@ build/sourcequery examples/greetings --pack examples/greetings/ci.sql \
 discovery warnings and whether coverage is complete. Each following record
 has `type: "query"`, a stable `id`, a 1-based `index`, `source` and
 `line` when read from a pack, a `status`, and a row count. Query errors
-include error text and a null row count. The output contains statuses and
-counts. Human tables remain the default without `--status-json`, and
+include error text and a null row count. Matches from repository rules add a
+`labels` array to the query record. Human tables remain the default without `--status-json`, and
 diagnostics go to stderr in both modes.
 
 Place a `-- id: name` comment before a statement to give it a stable ID
@@ -206,8 +211,8 @@ build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 `frame.js`. In the last statement of the tour, `TO 'frame'` selects the
 second hop.
 
-Use `--format classic` to print one record per hop, including breadcrumbs with the earlier call locations and argument
-positions, such as `compose.js:5:12[argument 1]`. Use `.format classic`
+Use `--format classic` to print one record per hop, including breadcrumbs
+with the earlier call locations and argument positions, such as `compose.js:5:12[argument 1]`. Use `.format classic`
 or `.format tree` to switch the trace display in a running shell. SQL
 queries use tables in either mode.
 
@@ -272,8 +277,9 @@ IDs apply to a single index. Lines, byte columns and parameter or argument
 positions start at 1. An argument's `offset` starts at byte 0 of the file.
 `flows` has one row per parameter and matching argument. `via` is empty for
 direct references and lists recognized aliases separated by ` -> ` for
-indirect references. When several paths exist, the tracer reports a shortest
-one, breaking ties by reference order in the expression.
+indirect references. When several local aliases connect the same parameter
+and argument, `via` shows a shortest chain, breaking ties by reference order
+in the expression. Distinct call paths remain separate in `TRACE`.
 
 `argument_links` records call-argument resolution before the trace checks
 for cycles. Its target ID is set for `resolved` links and joins to
@@ -286,7 +292,8 @@ virtual machine instructions. SQL values and encoded rows are limited to
 report truncation on standard error. Add `WHERE`, `ORDER BY` and `LIMIT`
 to narrow large SQL results.
 
-`TRACE` returns all matching paths. Use `IN` and `FILE` to choose the
+`TRACE` returns all matching paths. A highly branching graph can require
+substantial memory and time. Use `IN` and `FILE` to choose the
 origin, or `TO` to show selected calls along the paths. The shell
 abbreviates long display fields with `…` and escapes control characters.
 

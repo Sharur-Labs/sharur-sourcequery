@@ -83,6 +83,44 @@ sq examples/forwarding \
 See the [query guide](docs/querying.md) for navigation commands, named bindings,
 schema joins, and the scope and stop statuses of parameter tracing.
 
+## Label query results with repository rules
+
+The [agenda tour](examples/agenda/README.md) follows a title through three
+JavaScript files. Its [rules](examples/agenda/rules/navigation.sq) add a
+label when the second handoff reaches the caption formatter.
+
+```sql
+RULE 'caption-handoff'
+  WHEN BUILTIN = 'TRACE' AND HOP = 2 AND CALLEE = 'formatCaption'
+  EMIT 'This helper adds the agenda prefix';
+```
+
+Sourcequery picks up `*.sq` files under the indexed directory on startup
+and on `.reload`. Try the same query in the shell or pass it to `sq` in CI.
+
+```sh
+sq examples/agenda -q :query --param query="TRACE PARAMETER 'title' IN 'buildCard'" \
+  --strict --status-json
+```
+
+The second row gets a label at `caption.js:7:12`. Read the
+[rule grammar](docs/rules.md) for conditions on traces, lifecycle events,
+definitions, source locations and incoming or outgoing calls.
+
+## Query the native engine from Python
+
+From a source checkout with the [build dependencies](docs/python.md)
+installed, run `python -m pip install .` in a virtual environment.
+Open the index once and reuse it for multiple statements.
+
+```python
+from sourcequery import Index
+
+with Index("examples/agenda") as index:
+    print(index.query("DEFINITIONS :name", {"name": "buildCard"}).rows)
+    print(index.query("CALLS FROM 'buildCard'").rows)
+```
+
 ## Follow a returned value
 
 Open the [lifecycle example](docs/lifecycle.md) to follow a parameter into

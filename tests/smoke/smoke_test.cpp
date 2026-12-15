@@ -131,6 +131,12 @@ TEST(SmokeExample, AgendaTourRunsInShellAndCi) {
       << trace.output;
   EXPECT_NE(trace.output.find("label [caption-handoff]"), std::string::npos) << trace.output;
 
+  const RunResult named = run({example, "-q", ":query", "--param",
+                               "query=TRACE PARAMETER 'title' IN 'buildCard'",
+                               "--strict", "--status-json"});
+  ASSERT_EQ(named.exit_status, 0) << named.output;
+  EXPECT_NE(named.output.find(R"("rule":"caption-handoff")"), std::string::npos) << named.output;
+
   const RunResult pack =
       run({example, "--pack", tour_path, "--jobs", "2", "--strict", "--status-json"});
   ASSERT_EQ(pack.exit_status, 0) << pack.output;
