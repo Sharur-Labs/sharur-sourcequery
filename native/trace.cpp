@@ -22,6 +22,13 @@ using query_syntax::Lexer;
 using query_syntax::Token;
 using query_syntax::unquote;
 
+bool at_statement_end(Lexer &lexer, Token token) {
+  if (token.kind == Kind::punctuation && token.text == ";") {
+    token = lexer.next();
+  }
+  return token.kind == Kind::end;
+}
+
 std::string read_text(Token token, const Bindings &parameters, std::string_view command = "TRACE") {
   if (token.kind == Kind::text) {
     return unquote(token);
@@ -460,10 +467,7 @@ TraceQuery compile_overview(Lexer &lexer, const Bindings &parameters) {
       }
     }
   }
-  if (token.kind == Kind::punctuation && token.text == ";") {
-    token = lexer.next();
-  }
-  if (token.kind != Kind::end) {
+  if (!at_statement_end(lexer, token)) {
     throw QueryError("Expected " + std::string(overview_syntax) + " or OVERVIEW SUMMARY.");
   }
   if (summary) {
@@ -548,10 +552,7 @@ std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bi
     request.depth = static_cast<std::size_t>(read_integer(lexer.next(), "DEPTH", 1, 64, command));
     next = lexer.next();
   }
-  if (next.kind == Kind::punctuation && next.text == ";") {
-    next = lexer.next();
-  }
-  if (next.kind != Kind::end) {
+  if (!at_statement_end(lexer, next)) {
     throw QueryError("Unexpected input after LIFECYCLE. Use .help to see the supported clauses.");
   }
   return request;
@@ -591,10 +592,7 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
                               command));
     token = lexer.next();
   }
-  if (token.kind == Kind::punctuation && token.text == ";") {
-    token = lexer.next();
-  }
-  if (token.kind != Kind::end) {
+  if (!at_statement_end(lexer, token)) {
     throw QueryError("Expected " + std::string(command) + " value [FILE value] [LIMIT n].");
   }
 
@@ -653,10 +651,7 @@ std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &
     }
   }
 
-  if (token.kind == Kind::punctuation && token.text == ";") {
-    token = lexer.next();
-  }
-  if (token.kind != Kind::end) {
+  if (!at_statement_end(lexer, token)) {
     throw QueryError("Expected " + std::string(syntax) + ".");
   }
 
@@ -673,10 +668,7 @@ std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings 
   auto value = read_text(value_token, parameters, "LOCATE");
   auto token = lexer.next();
   if (!keyword(token, "LINE")) {
-    if (token.kind == Kind::punctuation && token.text == ";") {
-      token = lexer.next();
-    }
-    if (token.kind != Kind::end) {
+    if (!at_statement_end(lexer, token)) {
       throw QueryError("Expected " + std::string(locate_syntax) + ".");
     }
     if (value_token.kind == Kind::text && !value.empty() && value.front() == ':') {
@@ -694,11 +686,7 @@ std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings 
   Bindings bindings{{"path", std::move(value)}};
   bindings.emplace("line", read_integer(lexer.next(), "LINE", 1,
                                         std::numeric_limits<std::int64_t>::max(), "LOCATE"));
-  token = lexer.next();
-  if (token.kind == Kind::punctuation && token.text == ";") {
-    token = lexer.next();
-  }
-  if (token.kind != Kind::end) {
+  if (!at_statement_end(lexer, lexer.next())) {
     throw QueryError("Expected " + std::string(locate_syntax) + ".");
   }
 
@@ -732,11 +720,7 @@ std::optional<Result> QueryEngine::reference(std::string_view input, const Bindi
     return std::nullopt;
   }
   const auto name = read_text(lexer.next(), parameters, "DANGEROUS");
-  auto token = lexer.next();
-  if (token.kind == Kind::punctuation && token.text == ";") {
-    token = lexer.next();
-  }
-  if (token.kind != Kind::end || name.empty() || name.size() > 256 ||
+  if (!at_statement_end(lexer, lexer.next()) || name.empty() || name.size() > 256 ||
       name.find_first_not_of(" \t\n\r\f\v") == std::string::npos ||
       name.find('\0') != std::string::npos) {
     throw QueryError("DANGEROUS expects one API name of 1 to 256 bytes, e.g. DANGEROUS 'strcpy'.");
