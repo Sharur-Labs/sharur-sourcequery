@@ -21,7 +21,7 @@ namespace {
 using Origins = std::map<int, std::size_t>;
 
 struct Alias {
-  std::string_view name;
+  const Assignment *assignment;
   std::size_t previous;
   std::size_t length;
 };
@@ -41,7 +41,7 @@ public:
     }
   }
 
-  Origins origins(const Names &names, std::size_t offset, std::string_view target = {}) {
+  Origins origins(const Names &names, std::size_t offset, const Assignment *target = nullptr) {
     Origins result;
     for (const auto &name : names) {
       const auto *binding = lookup(name, offset);
@@ -50,8 +50,9 @@ public:
       }
       for (const auto &[position, alias] : binding->origins) {
         const std::string_view previous_name =
-            alias == 0 ? parameters_.at(position)->name : aliases_[alias].name;
-        const bool renamed = !target.empty() && target != previous_name;
+            alias == 0 ? parameters_.at(position)->name : aliases_[alias].assignment->name;
+        const bool renamed = target != nullptr && !target->name.empty() &&
+                             target->name != previous_name;
         const auto length = aliases_[alias].length + static_cast<std::size_t>(renamed);
         const auto old = result.find(position);
         if (old != result.end() && aliases_[old->second].length <= length) {
@@ -87,11 +88,21 @@ public:
     Names via;
     via.reserve(aliases_[alias].length);
     while (alias != 0) {
-      via.emplace_back(aliases_[alias].name);
+      via.push_back(aliases_[alias].assignment->name);
       alias = aliases_[alias].previous;
     }
     std::reverse(via.begin(), via.end());
     return via;
+  }
+
+  void save_aliases(Function &function, std::uint32_t last) const {
+    function.parameter_use_aliases.reserve(last);
+    for (std::size_t id = 1; id <= last; ++id) {
+      const auto &alias = aliases_[id];
+      const auto index = alias.assignment - function.assignments.data();
+      function.parameter_use_aliases.push_back(
+          {static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(alias.previous)});
+    }
   }
 
   const Binding *lookup(std::string_view name, std::size_t offset) {
@@ -113,7 +124,7 @@ private:
 
   std::unordered_map<int, const Parameter *> parameters_;
   std::unordered_map<std::string_view, std::vector<Binding>> bindings_;
-  std::vector<Alias> aliases_{{{}, 0, 0}};
+  std::vector<Alias> aliases_{{nullptr, 0, 0}};
 };
 
 class AssignmentWalk {
@@ -123,6 +134,11 @@ public:
       : bindings(function.parameters) {
     assignments_.reserve(function.assignments.size() + shadow_declarations.size());
     for (const auto &shadow : shadow_declarations) {
+      // Shadow declarations hide names but cannot supply a value. Alias steps
+      // must always refer to the function's own assignments.
+      if (!shadow.identifiers.empty()) {
+        throw std::invalid_argument("Shadow declarations cannot have value references.");
+      }
       assignments_.push_back(&shadow);
     }
     for (const auto &assignment : function.assignments) {
@@ -140,7 +156,7 @@ public:
       std::vector<std::pair<const Assignment *, Origins>> updates;
       while (next_ < assignments_.size() && assignments_[next_]->offset == assignment_offset) {
         const auto *assignment = assignments_[next_++];
-        auto origins = bindings.origins(assignment->identifiers, assignment_offset, assignment->name);
+        auto origins = bindings.origins(assignment->identifiers, assignment_offset, assignment);
         updates.emplace_back(assignment, std::move(origins));
       }
       for (auto &[assignment, origins] : updates) {
@@ -864,7 +880,7 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
     std::uint32_t prior_arguments;
   };
   std::vector<EnclosingCall> enclosing_calls;
-  std::vector<std::uint32_t> saved_aliases;
+  std::uint32_t last_alias = 0;
   std::size_t next_call = 0;
   // The parser limits source files to fewer than INT_MAX bytes, and each
   // recorded argument occupies source bytes in the file.
@@ -905,21 +921,11 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
     }
     const auto append = [&](int position, std::size_t alias) {
       const auto index = walk.bindings.parameter(position) - function.parameters.data();
-      std::uint32_t alias_index = 0;
-      if (alias != 0) {
-        if (alias >= saved_aliases.size()) {
-          saved_aliases.resize(alias + 1);
-        }
-        auto &saved = saved_aliases[alias];
-        if (saved == 0) {
-          if (function.parameter_use_aliases.size() >= std::numeric_limits<std::uint32_t>::max()) {
-            throw std::length_error("Too many parameter-use alias paths in one function.");
-          }
-          function.parameter_use_aliases.push_back(walk.bindings.alias_names(alias));
-          saved = static_cast<std::uint32_t>(function.parameter_use_aliases.size());
-        }
-        alias_index = saved;
+      if (alias > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::length_error("Too many parameter-use alias paths in one function.");
       }
+      const auto alias_index = static_cast<std::uint32_t>(alias);
+      last_alias = std::max(last_alias, alias_index);
       function.parameter_uses.push_back({static_cast<std::uint32_t>(index), reference.line,
                                          reference.column, site, alias_index});
     };
@@ -932,6 +938,7 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
       }
     }
   }
+  walk.bindings.save_aliases(function, last_alias);
 }
 
 void visit_links(const std::vector<SourceFile> &files,

@@ -339,18 +339,32 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
         const auto parameter_id = first_parameter_id + (flow.parameter - parameters);
         insert(add_flow.get(), parameter_id, argument_ids.at(flow.argument), alias_path(flow.via));
       }
-      Names aliases;
-      aliases.reserve(function.parameter_use_aliases.size());
-      for (const auto &via : function.parameter_use_aliases) {
-        aliases.push_back(alias_path(via));
-      }
+      // Materialize one path at a time. A long series of assignments can
+      // have many shared prefixes and quadratic total path text.
+      std::vector<std::uint32_t> path;
+      std::string via;
       for (const auto &use : function.parameter_uses) {
         if (use.parameter >= function.parameters.size() ||
             use.argument > argument_count - prior_arguments) {
           throw QueryError("Invalid parameter use in the index.");
         }
         const auto parameter_id = first_parameter_id + use.parameter;
-        const std::string_view via = use.alias == 0 ? std::string_view{} : aliases.at(use.alias - 1);
+        path.clear();
+        for (auto id = use.alias; id != 0;) {
+          const auto &step = function.parameter_use_aliases.at(id - 1);
+          if (step.previous >= id) {
+            throw QueryError("Invalid parameter alias in the index.");
+          }
+          path.push_back(step.assignment);
+          id = step.previous;
+        }
+        via.clear();
+        for (auto item = path.rbegin(); item != path.rend(); ++item) {
+          if (!via.empty()) {
+            via += " -> ";
+          }
+          via += function.assignments.at(*item).name;
+        }
         if (use.argument != 0) {
           insert(add_use.get(), parameter_id, prior_arguments + use.argument, use.line, use.column,
                  via);
@@ -361,7 +375,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
       // The SQL table owns these facts. Lazy lifecycle construction only needs
       // the remaining syntax records.
       std::vector<ParameterUse>().swap(function.parameter_uses);
-      std::vector<Names>().swap(function.parameter_use_aliases);
+      std::vector<ParameterAlias>().swap(function.parameter_use_aliases);
     }
   }
 
