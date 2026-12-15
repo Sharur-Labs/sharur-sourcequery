@@ -104,6 +104,21 @@ TEST_F(SmokeTest, QueryPackReportsErrorsAndRunsLaterQueries) {
   EXPECT_NE(r.output.find("recovered"), std::string::npos) << r.output;
 }
 
+TEST_F(SmokeTest, LocatesParameterUsesWithLiteralAndBoundNames) {
+  std::ofstream(src_ / "send.cpp")
+      << "void send(int label) {\n  ready(label);\n  int alias = label;\n  prepare(alias);\n}\n";
+  const auto quoted = run({src_.string(), "-q", "LOCATE ':label'"});
+  const auto bound = run({src_.string(), "-p", "name=label", "-q", "LOCATE :name"});
+  EXPECT_EQ(quoted.exit_status, 0) << quoted.output;
+  EXPECT_EQ(bound.exit_status, 0) << bound.output;
+  EXPECT_EQ(bound.output, quoted.output);
+  EXPECT_NE(quoted.output.find("argument_position"), std::string::npos) << quoted.output;
+  EXPECT_NE(quoted.output.find("send.cpp"), std::string::npos) << quoted.output;
+  EXPECT_NE(quoted.output.find("ready"), std::string::npos) << quoted.output;
+  EXPECT_NE(quoted.output.find("prepare"), std::string::npos) << quoted.output;
+  EXPECT_NE(quoted.output.find("alias"), std::string::npos) << quoted.output;
+}
+
 TEST_F(SmokeTest, FollowsAParameterThroughTwoFiles) {
   std::ofstream(src_ / "send.cpp") << "void send(int x) { int label = x; render(label); }\n";
   std::ofstream(src_ / "sub" / "render.cpp") << "void render(int text) { display(text); }\n";

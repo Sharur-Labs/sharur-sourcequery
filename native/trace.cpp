@@ -14,7 +14,7 @@ constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]";
 constexpr std::string_view overview_syntax =
     "OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]";
-constexpr std::string_view locate_syntax = "LOCATE value LINE n";
+constexpr std::string_view locate_syntax = "LOCATE value or LOCATE value LINE n";
 
 enum class Kind : std::uint8_t { end, word, text, binding, integer, punctuation };
 
@@ -533,17 +533,43 @@ std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings 
     return std::nullopt;
   }
 
-  auto path = read_text(lexer.next(), parameters, "LOCATE");
-  if (path.empty() || path.find('\0') != std::string::npos) {
+  const auto value_token = lexer.next();
+  auto value = read_text(value_token, parameters, "LOCATE");
+  auto token = lexer.next();
+  if (!keyword(token, "LINE")) {
+    if (token.kind == Kind::punctuation && token.text == ";") {
+      token = lexer.next();
+    }
+    if (token.kind != Kind::end) {
+      throw QueryError("Expected " + std::string(locate_syntax) + ".");
+    }
+    if (value_token.kind == Kind::text && !value.empty() && value.front() == ':') {
+      value.erase(0, 1);
+    }
+    if (value.empty() || value.find('\0') != std::string::npos) {
+      throw QueryError("LOCATE requires a nonempty parameter name without null bytes.");
+    }
+    return TraceQuery{R"sql(
+SELECT files.path, use.line, use.column, functions.name AS function_name,
+       parameters.name AS parameter, calls.callee, arguments.position AS argument_position, use.via
+FROM parameters
+JOIN parameter_uses AS use ON use.parameter_id = parameters.id
+JOIN functions ON functions.id = parameters.function_id
+JOIN files ON files.id = functions.file_id
+LEFT JOIN arguments ON arguments.id = use.argument_id
+LEFT JOIN calls ON calls.id = arguments.call_id
+WHERE parameters.name = :parameter
+ORDER BY files.path, use.line, use.column, functions.id, parameters.position
+)sql",
+                      {{"parameter", std::move(value)}}, false};
+  }
+  if (value.empty() || value.find('\0') != std::string::npos) {
     throw QueryError("LOCATE requires a nonempty path without null bytes.");
   }
-  Bindings bindings{{"path", std::move(path)}};
-  if (!keyword(lexer.next(), "LINE")) {
-    throw QueryError("Expected " + std::string(locate_syntax) + ".");
-  }
+  Bindings bindings{{"path", std::move(value)}};
   bindings.emplace("line", read_integer(lexer.next(), "LINE", 1,
                                         std::numeric_limits<std::int64_t>::max(), "LOCATE"));
-  auto token = lexer.next();
+  token = lexer.next();
   if (token.kind == Kind::punctuation && token.text == ";") {
     token = lexer.next();
   }
