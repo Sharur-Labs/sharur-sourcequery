@@ -12,6 +12,8 @@ struct CompletionResult {
   std::size_t replace_begin;
   std::size_t replace_end;
   std::vector<CompletionSuggestion> suggestions;
+  // Use the list for display when a lookup or result limit could hide matches.
+  bool incomplete = false;
 };
 
 // The cursor and replacement range are UTF-8 byte offsets. Pass any pending
@@ -24,5 +26,9 @@ struct CompletionResult {
 
 namespace detail {
 enum class CompletionName { function, parameter, file, callee, language };
+struct CompletionMatches {
+  Names names;
+  bool incomplete = false;
+};
 }
 } // namespace sq

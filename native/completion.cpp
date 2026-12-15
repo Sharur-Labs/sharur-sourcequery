@@ -118,7 +118,7 @@ Input scan(std::string_view line, std::size_t cursor) {
   return input;
 }
 
-enum class Slot { none, number, text, function, parameter, file, callee, language };
+enum class Slot { none, number, text, function, parameter, file, callee, language, location };
 
 struct Part {
   std::string_view word;
@@ -156,7 +156,7 @@ constexpr Syntax syntax[] = {
      {"COLUMN", Slot::number},
      {"SYMBOL", Slot::text, true},
      {"DEPTH", Slot::number, true}},
-    {{"LOCATE", Slot::file}, {"LINE", Slot::number}},
+    {{"LOCATE", Slot::location}, {"LINE", Slot::number}},
     {{"OVERVIEW"}, {"SUMMARY"}},
     {{"OVERVIEW"}, {"LANGUAGE", Slot::language, true}, {"FILE", Slot::file, true}},
     {{"OVERVIEW"},
@@ -213,9 +213,13 @@ void match(Syntax parts, const std::vector<Token> &tokens, Context &context) {
 }
 
 void add(CompletionResult &result, std::string replacement, std::string display) {
-  if (result.suggestions.size() < max_suggestions &&
-      std::none_of(result.suggestions.begin(), result.suggestions.end(),
-                   [&](const auto &item) { return item.replacement == replacement; })) {
+  if (std::any_of(result.suggestions.begin(), result.suggestions.end(),
+                  [&](const auto &item) { return item.replacement == replacement; })) {
+    return;
+  }
+  if (result.suggestions.size() == max_suggestions) {
+    result.incomplete = true;
+  } else {
     result.suggestions.push_back({std::move(replacement), std::move(display)});
   }
 }
@@ -241,6 +245,7 @@ void add_bindings(CompletionResult &result, const Bindings &bindings, std::strin
       add(result, name, name);
     }
   }
+  result.incomplete |= i != bindings.end() && starts_with(i->first, prefix);
 }
 
 std::string unquote_prefix(Token token, std::string_view prefix) {
@@ -287,12 +292,20 @@ std::optional<CompletionName> indexed_name(Slot slot) {
     return std::nullopt;
   }
 }
+
+void add_indexed(CompletionResult &result, std::string_view name, std::string_view marker = {}) {
+  if (detail::safe_terminal_text(name)) {
+    const auto value = std::string(marker) + std::string(name);
+    add(result, quote(value), value);
+  }
+}
 } // namespace
 
 CompletionResult complete(std::string_view line, std::size_t cursor, const QueryEngine *engine,
                           const Bindings &bindings) {
   cursor = std::min(cursor, line.size());
-  if (line.size() > 100'000 || (cursor < line.size() && (line[cursor] & 0xc0) == 0x80)) {
+  if (line.size() > QueryEngine::max_sql_bytes ||
+      (cursor < line.size() && (line[cursor] & 0xc0) == 0x80)) {
     return {cursor, cursor, {}};
   }
   const auto input = scan(line, cursor);
@@ -325,18 +338,43 @@ CompletionResult complete(std::string_view line, std::size_t cursor, const Query
   }
   if (context.slot != Slot::none && context.slot != Slot::number && starts_with(prefix, ":")) {
     add_bindings(result, bindings, prefix.substr(1), true);
-  } else if (const auto kind = indexed_name(context.slot);
-             engine != nullptr && kind &&
+  } else if (engine != nullptr &&
              (input.active.quote == '\0' || input.active.quote == '\'')) {
     const auto value = unquote_prefix(input.active, prefix);
     try {
-      for (const auto &name : engine->completion_names(*kind, value)) {
-        if (detail::safe_terminal_text(name)) {
-          add(result, quote(name), name);
+      if (const auto kind = indexed_name(context.slot)) {
+        const auto matches = engine->completion_names(*kind, value);
+        result.incomplete |= matches.incomplete;
+        for (const auto &name : matches.names) {
+          add_indexed(result, name);
+        }
+      } else if (context.slot == Slot::location) {
+        const bool marked_parameter = starts_with(value, ":");
+        const auto parameter_prefix = std::string_view(value).substr(marked_parameter ? 1 : 0);
+        const auto parameters = engine->completion_names(CompletionName::parameter, parameter_prefix);
+        result.incomplete |= parameters.incomplete;
+        if (marked_parameter) {
+          for (const auto &name : parameters.names) {
+            add_indexed(result, name, ":");
+          }
+        } else {
+          const auto paths = engine->completion_names(CompletionName::file, value);
+          result.incomplete |= paths.incomplete;
+          // Both interpretations are useful before LINE. Alternate candidates
+          // so a long list of one kind does not crowd out the other.
+          for (std::size_t i = 0; i < std::max(paths.names.size(), parameters.names.size()); ++i) {
+            if (i < paths.names.size()) {
+              add_indexed(result, paths.names[i]);
+            }
+            if (i < parameters.names.size()) {
+              add_indexed(result, parameters.names[i]);
+            }
+          }
         }
       }
     } catch (const QueryError &) {
       // Index metadata is optional while editing. The prompt stays usable.
+      result.incomplete = true;
     }
   }
   return result;
