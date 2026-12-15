@@ -63,6 +63,11 @@ mkdir -p -- "$bindir" "$libexecdir"
 temp=$(mktemp -- "$libexecdir/.sourcequery.XXXXXXXX")
 trap 'rm -f -- "$temp"' EXIT
 install -m 755 -- "$binary" "$temp"
+# Test the staged executable on this host before replacing a working install.
+# Keep the loader's diagnostic visible (missing library, incompatible ABI, etc.).
+if ! "$temp" --version >/dev/null; then
+  fail "Cannot run the new sq on this host. Check the architecture and glibc version. No existing command was replaced."
+fi
 mv -fT -- "$temp" "$libexecdir/sourcequery"
 
 if ! installed_link; then

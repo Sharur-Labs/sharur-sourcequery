@@ -3,9 +3,12 @@
 ## Linux binary
 
 Download the archive and its matching checksum from the same GitHub release.
-The x86-64 build targets Linux with glibc 2.38 or newer, a compatible
-libstdc++ (GLIBCXX_3.4.32), libgcc, SQLite 3 (`libsqlite3.so.0`) and libedit
-(`libedit.so.2`, provided by `libedit2` on Debian and Ubuntu).
+The x86-64 release targets Linux with glibc. Check the archive's
+`GLIBC_MINIMUM` against the version printed by `getconf GNU_LIBC_VERSION`.
+The CLI includes
+SQLite, libedit, its terminal support libraries and the GCC C++ runtime.
+You can install offline without installing those libraries on the host.
+The installer uses Bash and GNU coreutils.
 Verify and unpack the files in the same directory.
 
 ```sh
@@ -24,7 +27,10 @@ directory on your PATH. If another application provides `sq`, put your
 chosen directory first or run Sourcequery by its absolute path. The
 installer preserves an existing unrelated command at the destination.
 To upgrade an installed copy, run the new release's installer with the
-same options.
+same options. The installer runs the staged binary with `--version` before
+replacing the previous executable. If an older installation reports a missing
+`libedit.so.2` or `libsqlite3.so.0`, install the new archive over it using the
+original prefix. Use `command -v sq` to check which copy your shell finds.
 
 Run `sq PATH` from any working directory or use `sq` to open the current
 directory. The executable embeds the language parsers and requires no
@@ -36,8 +42,9 @@ to source files in the README refer to the source checkout.
 
 Build with a C compiler, a C++17 compiler, GNU make, SQLite and libedit development
 headers and libraries, `curl`, `sha256sum` and `tar`. On Debian or Ubuntu,
-install `build-essential`, `libsqlite3-dev`, `libedit-dev`, `curl`, `ca-certificates`,
-`coreutils` and `tar`. The first build downloads and verifies the pinned
+install `build-essential`, `libsqlite3-dev`, `libedit-dev`, `libncurses-dev`,
+`libbsd-dev`, `libmd-dev`, `curl`, `ca-certificates`, `coreutils` and `tar`.
+The first build downloads and verifies the pinned
 Tree-sitter sources. Run
 `make tests` to build the GoogleTest suites, then `utils/run_unit.sh` and
 `utils/run_smoke.sh` to run them.
@@ -50,14 +57,20 @@ sq --version
 
 Use `make install PREFIX="$HOME/.local"` for a per-user install. Package
 maintainers can stage with `make install PREFIX=/usr DESTDIR=/absolute/staging/path`.
-The `make` build itself creates `build/sourcequery` for direct use.
+The `make` build creates `build/sourcequery` for development with shared
+libraries. On Linux, `make install` links a separate `build/portable/sourcequery`
+with static application dependencies. Use `make install PORTABLE=0` to install
+the development binary on systems that provide the matching shared libraries.
 
-To prepare a Linux package from a clean checkout after testing, run
+## Packaging a Linux release
+
+On Debian or Ubuntu, run the tests and then use
 `utils/package_release.sh`. The script builds the committed revision from a clean
 source archive, installs to a temporary staging directory, runs an example
 through `sq` and writes the tarball and checksum in
-`build/`. The binary uses the host's C++ runtime, glibc, SQLite and BSD-licensed libedit.
-Packaging needs Git and network access for the pinned grammar sources.
-Use absolute paths in custom `SQLITE_DIR`, `EDITLINE_CPPFLAGS` and
-`EDITLINE_LIBS` values. The archive's `REVISION`
-file records the exact Git commit used to build it.
+`build/`. Packaging needs Git, binutils, the static archives provided by the
+development packages above, their copyright notices under `/usr/share/doc`
+and network access for the pinned grammar sources. The script checks the
+ELF dependencies and includes the library notices in `licenses/`. Build on
+the oldest glibc version you want to support. The archive's `REVISION` file
+records the exact Git commit used to build it.
