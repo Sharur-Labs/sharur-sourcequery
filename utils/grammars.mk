@@ -21,6 +21,7 @@ $(OBJ)/deps/$(1)-%.o: $(GRAMMARS_READY)
 endef
 $(eval $(call grammar,c,c))
 $(eval $(call grammar,cpp,cpp,scanner))
+$(eval $(call grammar,csharp,c-sharp,scanner))
 $(eval $(call grammar,go,go))
 $(eval $(call grammar,rust,rust,scanner))
 $(eval $(call grammar,python,python,scanner))

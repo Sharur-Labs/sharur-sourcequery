@@ -11,6 +11,7 @@
 namespace sq {
 void extract_script(SourceFile &file, TSNode root, std::string_view source);
 void extract_compiled(SourceFile &file, TSNode root, std::string_view source);
+void extract_csharp(SourceFile &file, TSNode root, std::string_view source);
 
 namespace syntax {
 
