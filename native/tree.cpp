@@ -298,7 +298,7 @@ public:
         show_labels_(!rules.empty() && result.builtin == Builtin::trace),
         fields_(result.columns), labels_(result, fields_, rules) {}
 
-  void print(const std::vector<Node> &nodes) {
+  void print(const std::vector<Node> &nodes, QueryEngine *engine) {
     for (const auto root_index : nodes.front().children) {
       const auto &root = nodes[root_index];
       const auto &row = result_->rows[root.first_row];
@@ -308,6 +308,22 @@ public:
       function(*output_, fields_.text(row, "origin_function"),
                fields_.text(row, "origin_parameter"));
       *output_ << '\n';
+      if (trace.origin_parameter_line > 0) {
+        *output_ << "   parameter " << detail::display_text(fields_.text(row, "origin_parameter"))
+                 << " at ";
+        location(*output_, fields_.text(row, "origin_path"), trace.origin_parameter_line,
+                 trace.origin_parameter_column);
+        *output_ << '\n';
+      }
+      if (engine != nullptr) {
+        for (const auto &site : engine->trace_callers(trace.origin_id)) {
+          *output_ << "   from " << detail::display_text(site.function_name) << " argument "
+                   << site.argument_position << ": " << detail::display_text(site.argument_preview)
+                   << " at ";
+          location(*output_, site.path, site.argument_line, site.argument_column);
+          *output_ << '\n';
+        }
+      }
       children(nodes, root_index);
     }
   }
@@ -369,6 +385,39 @@ private:
     *output_ << '\n';
   }
 
+  void provenance(const Row &row, const TraceRow &trace, std::string_view indent) const {
+    const auto path = fields_.text(row, "path");
+    auto aliases = fields_.text(row, "via");
+    constexpr std::string_view separator = " -> ";
+    for (const auto &site : trace.alias_sites) {
+      if (aliases.empty()) {
+        break;
+      }
+      const auto end = aliases.find(separator);
+      if (site.line > 0) {
+        *output_ << indent << "assigned " << detail::display_text(aliases.substr(0, end)) << " at ";
+        location(*output_, path, site.line, site.column);
+        *output_ << '\n';
+      }
+      if (end == std::string_view::npos) {
+        break;
+      }
+      aliases.remove_prefix(end + separator.size());
+    }
+
+    if (trace.argument_line > 0) {
+      *output_ << indent << "argument at ";
+      location(*output_, path, trace.argument_line, trace.argument_column);
+      const auto target = fields_.text(row, "target_parameter");
+      if (!target.empty() && trace.target_parameter_column > 0) {
+        *output_ << " → parameter " << detail::display_text(target) << " at ";
+        location(*output_, fields_.text(row, "target_path"), fields_.number(row, "target_line"),
+                 trace.target_parameter_column);
+      }
+      *output_ << '\n';
+    }
+  }
+
   void call(std::size_t row_index, std::string_view indent, bool parent_omitted) {
     const auto &row = result_->rows[row_index];
     const auto target = fields_.text(row, "target_function");
@@ -397,6 +446,7 @@ private:
       *output_ << "  via " << detail::display_text(via);
     }
     *output_ << '\n';
+    provenance(row, metadata(*result_, row_index), indent);
     const auto breadcrumbs = fields_.text(row, "breadcrumbs");
     if (parent_omitted && !breadcrumbs.empty()) {
       constexpr std::size_t path_display_limit = 240;
@@ -444,8 +494,9 @@ void print_rule_label(std::ostream &output, const RuleLabel &label) {
          << detail::display_text(label.message);
 }
 
-void print_tree(std::ostream &output, const Result &result, const std::vector<Rule> &rules) {
-  TreePrinter(output, result, rules).print(build_tree(result));
+void print_tree(std::ostream &output, const Result &result, const std::vector<Rule> &rules,
+                QueryEngine *engine) {
+  TreePrinter(output, result, rules).print(build_tree(result), engine);
   if (result.rows.empty() && !result.truncated) {
     output << "No matching hops.\n";
   }

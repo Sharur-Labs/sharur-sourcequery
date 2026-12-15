@@ -284,7 +284,23 @@ def compare(name, baseline, candidate):
         raise RuntimeError(f"{name} output differs:\n" + "\n".join(islice(diff, 40)))
 
 
+def compare_trace(name, baseline, candidate):
+    # Earlier binaries omit source annotations. Keep all original tree lines,
+    # raw timings, hashes and within-build repeatability checks intact.
+    if re.search(r"^   parameter ", candidate, re.MULTILINE) and not re.search(
+        r"^   parameter ", baseline, re.MULTILINE
+    ):
+        candidate = re.sub(
+            r"^[│ ]{3,}(?:(?:parameter|assigned|from) .+ at |argument at )"
+            r".+:\d+:\d+(?: → parameter .+ at .+:\d+:\d+)?\n",
+            "", candidate, flags=re.MULTILINE,
+        )
+    compare(name, baseline, candidate)
+
+
 def compare_workload(name, baseline, candidate):
+    if name == "warm TRACE":
+        return compare_trace(name, baseline, candidate)
     if name == "warm shell":
         # v0.1.1 added a table to .schema. Compare the common schema with v0.1.
         if "CREATE TABLE parameter_uses (" not in baseline:
@@ -492,7 +508,8 @@ def main():
             )
             if baseline_examples is not None and candidate_examples is not None:
                 for name, output in candidate_examples.items():
-                    verify(failures, f"example queries ({name})", compare, name, baseline_examples[name], output)
+                    check = compare_trace if name == "tree" else compare
+                    verify(failures, f"example queries ({name})", check, name, baseline_examples[name], output)
             if args.candidate_checkout is not None:
                 verify(failures, "candidate example tours", check_example_tours, binaries["candidate"], args.candidate_checkout)
         if args.release_checks:
