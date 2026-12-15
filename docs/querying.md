@@ -17,6 +17,13 @@ paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
+In an interactive terminal, press Tab to complete query keywords and dot
+commands. Try `LOC` for `LOCATE`, `OVERVIEW S` for `OVERVIEW SUMMARY` or
+`CALLS TO ` to see callee names from the current index. Text values such as
+relative paths and function names are inserted with single quotes. Type `:` in
+a text value position to complete a named text binding. Type a longer prefix to
+narrow the suggestions on a large index.
+
 ## Run a query pack
 
 Use `--pack FILE` to run a UTF-8 script and label each result with its

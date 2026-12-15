@@ -1,5 +1,6 @@
 #include "sql.hpp"
 
+#include "completion.hpp"
 #include "flow.hpp"
 #include "trace.hpp"
 
@@ -686,6 +687,62 @@ std::unique_ptr<QueryEngine> QueryEngine::reader() const {
 QueryEngine::~QueryEngine() { sqlite3_close(db_); }
 
 std::string QueryEngine::schema() { return index_schema; }
+
+Names QueryEngine::completion_names(detail::CompletionName kind, std::string_view prefix) const {
+  using detail::CompletionName;
+  std::string_view sql;
+  switch (kind) {
+  case CompletionName::function:
+    sql = "SELECT name FROM functions WHERE name >= ?1 ORDER BY name LIMIT 1";
+    break;
+  case CompletionName::parameter:
+    sql = "SELECT name FROM parameters WHERE name >= ?1 ORDER BY name LIMIT 1";
+    break;
+  case CompletionName::file:
+    sql = "SELECT path FROM files WHERE path >= ?1 ORDER BY path LIMIT 1";
+    break;
+  case CompletionName::callee:
+    sql = "SELECT callee FROM calls WHERE callee >= ?1 ORDER BY callee LIMIT 1";
+    break;
+  case CompletionName::language:
+    sql = "SELECT language FROM language_totals WHERE language >= ?1 ORDER BY language LIMIT 1";
+    break;
+  }
+
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(10);
+  auto statement = prepare(db_, sql);
+  std::string lower(prefix);
+  Names names;
+  for (int seek = 0; seek < 64 && Clock::now() < deadline; ++seek) {
+    bind_value(statement.get(), 1, std::string_view(lower));
+    const auto step = sqlite3_step(statement.get());
+    if (step == SQLITE_DONE) {
+      break;
+    }
+    if (step != SQLITE_ROW) {
+      fail(db_, step);
+    }
+    const auto *data = reinterpret_cast<const char *>(sqlite3_column_text(statement.get(), 0));
+    if (data == nullptr) {
+      fail(db_, SQLITE_NOMEM);
+    }
+    const auto size = static_cast<std::size_t>(sqlite3_column_bytes(statement.get(), 0));
+    const std::string_view name(data, size);
+    if (name.substr(0, prefix.size()) != prefix) {
+      break;
+    }
+    if (!name.empty() && name.size() <= 1024) {
+      names.emplace_back(name);
+    }
+    // Start the next indexed seek just past this name, skipping duplicates
+    // without walking all of their rows. BINARY collation compares the full key.
+    lower.assign(name);
+    lower += '\0';
+    check(db_, sqlite3_reset(statement.get()));
+  }
+  return names;
+}
 
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto lookup = reference(sql, parameters)) {
