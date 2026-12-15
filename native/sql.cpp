@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -224,6 +225,48 @@ std::string alias_path(const Names &names) {
   return path;
 }
 
+struct ParameterRows {
+  const Parameter *begin;
+  std::size_t size;
+  std::int64_t first_id;
+};
+
+bool contains_parameter(const ParameterRows &span, const Parameter *parameter) {
+  const std::less<> before;
+  return !before(parameter, span.begin) && before(parameter, span.begin + span.size);
+}
+
+const ParameterRows &parameter_rows(const std::vector<ParameterRows> &rows,
+                                     const Parameter *target) {
+  const auto next = std::upper_bound(rows.begin(), rows.end(), target,
+                                    [](const Parameter *parameter, const ParameterRows &span) {
+                                      return std::less<>{}(parameter, span.begin);
+                                    });
+  if (next == rows.begin() || !contains_parameter(*(next - 1), target)) {
+    throw QueryError("Missing target parameter in the index.");
+  }
+  return *(next - 1);
+}
+
+void retain_argument_prefix(Argument &argument) {
+  // Keep one byte after the preview limit so lifecycle can distinguish
+  // truncated previews from complete expressions, and retain the full keyword.
+  const auto keyword_end = static_cast<std::size_t>(argument.keyword_offset) +
+                           argument.keyword_length;
+  auto keep = std::max(lifecycle_preview_bytes + 1, keyword_end);
+  if (argument.text.size() <= keep) {
+    return;
+  }
+  while (keep < argument.text.size() &&
+         (static_cast<unsigned char>(argument.text[keep]) & 0xc0) == 0x80) {
+    ++keep;
+  }
+  if (keep < argument.text.size()) {
+    argument.original_text_length = static_cast<ByteOffset>(argument.text.size());
+    argument.text = argument.text.substr(0, keep);
+  }
+}
+
 void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
   struct Counts {
     std::int64_t files = 0, definitions = 0, calls = 0, partial = 0;
@@ -246,9 +289,12 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
                                    "column, via) VALUES (?, ?, ?, ?, ?)");
   const auto add_link = prepare(
       db, "INSERT INTO argument_links(argument_id, target_parameter_id, status) VALUES (?, ?, ?)");
-  std::unordered_map<const Parameter *, std::int64_t> parameter_ids;
+  // Parameters belonging to one function occupy consecutive rows. Retain one
+  // row range per function for cross-file targets, including sparse positions.
+  std::vector<ParameterRows> parameter_ids;
   // Only local flows need reverse lookup. Cross-file links are streamed in
   // insertion order, so no repository-wide map or vector of links is needed.
+  std::int64_t parameter_count = 0;
   std::int64_t argument_count = 0;
 
   for (auto &file : files) {
@@ -262,15 +308,23 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
       count.calls += static_cast<std::int64_t>(function.calls.size());
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
                                       function.column, function.end_line);
+      const auto first_parameter_id = parameter_count + 1;
       for (const auto &parameter : function.parameters) {
         const auto id = insert(add_parameter.get(), function_id, parameter.name, parameter.position,
                                parameter.line, parameter.column);
-        parameter_ids.emplace(&parameter, id);
+        if (id != ++parameter_count) {
+          throw QueryError("Unexpected parameter index order.");
+        }
       }
-      for (const auto &call : function.calls) {
+      const auto *const parameters = function.parameters.data();
+      if (!function.parameters.empty()) {
+        parameter_ids.push_back({parameters, function.parameters.size(), first_parameter_id});
+      }
+      const auto prior_arguments = argument_count;
+      for (auto &call : function.calls) {
         const auto call_id =
             insert(add_call.get(), function_id, call.callee, call.line, call.column);
-        for (const auto &argument : call.arguments) {
+        for (auto &argument : call.arguments) {
           const auto id =
               insert(add_argument.get(), call_id, argument.text, argument.position, argument.line,
                      argument.column, static_cast<std::int64_t>(argument.offset));
@@ -278,19 +332,28 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
             throw QueryError("Unexpected argument index order.");
           }
           argument_ids.emplace(&argument, id);
+          retain_argument_prefix(argument);
         }
       }
       for (const auto &flow : flows(function)) {
-        insert(add_flow.get(), parameter_ids.at(flow.parameter), argument_ids.at(flow.argument),
-               alias_path(flow.via));
+        const auto parameter_id = first_parameter_id + (flow.parameter - parameters);
+        insert(add_flow.get(), parameter_id, argument_ids.at(flow.argument), alias_path(flow.via));
+      }
+      Names aliases;
+      aliases.reserve(function.parameter_use_aliases.size());
+      for (const auto &via : function.parameter_use_aliases) {
+        aliases.push_back(alias_path(via));
       }
       for (const auto &use : function.parameter_uses) {
-        const auto parameter_id = parameter_ids.at(&function.parameters.at(use.parameter));
-        const auto via = alias_path(use.via);
-        if (use.argument) {
-          const auto &argument =
-              function.calls.at(use.argument->call).arguments.at(use.argument->argument);
-          insert(add_use.get(), parameter_id, argument_ids.at(&argument), use.line, use.column, via);
+        if (use.parameter >= function.parameters.size() ||
+            use.argument > argument_count - prior_arguments) {
+          throw QueryError("Invalid parameter use in the index.");
+        }
+        const auto parameter_id = first_parameter_id + use.parameter;
+        const std::string_view via = use.alias == 0 ? std::string_view{} : aliases.at(use.alias - 1);
+        if (use.argument != 0) {
+          insert(add_use.get(), parameter_id, prior_arguments + use.argument, use.line, use.column,
+                 via);
         } else {
           insert(add_use.get(), parameter_id, std::monostate{}, use.line, use.column, via);
         }
@@ -298,6 +361,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
       // The SQL table owns these facts. Lazy lifecycle construction only needs
       // the remaining syntax records.
       std::vector<ParameterUse>().swap(function.parameter_uses);
+      std::vector<Names>().swap(function.parameter_use_aliases);
     }
   }
 
@@ -306,11 +370,20 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
     insert(add_totals.get(), language, count.files, count.definitions, count.calls, count.partial);
   }
 
+  std::sort(parameter_ids.begin(), parameter_ids.end(),
+            [](const ParameterRows &left, const ParameterRows &right) {
+              return std::less<>{}(left.begin, right.begin);
+            });
   std::int64_t argument_id = 0;
+  const ParameterRows *target_rows = nullptr;
   visit_links(files, [&](const Link &link) {
     ++argument_id;
     if (link.target != nullptr) {
-      insert(add_link.get(), argument_id, parameter_ids.at(link.target), link.status);
+      if (target_rows == nullptr || !contains_parameter(*target_rows, link.target)) {
+        target_rows = &parameter_rows(parameter_ids, link.target);
+      }
+      const auto target_id = target_rows->first_id + (link.target - target_rows->begin);
+      insert(add_link.get(), argument_id, target_id, link.status);
     } else {
       insert(add_link.get(), argument_id, std::monostate{}, link.status);
     }

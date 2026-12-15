@@ -92,11 +92,10 @@ struct Definition {
 };
 
 std::string snippet(std::string_view text) {
-  constexpr std::size_t max_preview = 160;
-  if (text.size() <= max_preview) {
+  if (text.size() <= lifecycle_preview_bytes) {
     return std::string(text);
   }
-  auto end = max_preview;
+  auto end = lifecycle_preview_bytes;
   while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) {
     --end;
   }
@@ -122,7 +121,7 @@ std::string references(const Names &names) {
       detail += ", ";
     }
     detail += name;
-    if (detail.size() > 160) {
+    if (detail.size() > lifecycle_preview_bytes) {
       break;
     }
   }
@@ -142,7 +141,7 @@ class Graph {
   std::vector<Definition> definitions;
   std::vector<Edge> edges;
   std::vector<Receiver> receivers;
-  std::vector<Id> anchors;
+  std::unordered_map<std::string_view, std::vector<Id>> anchors;
 
 public:
   Id add_point(Id function, Kind kind, int line, int column, std::string_view symbol,
@@ -150,9 +149,6 @@ public:
     const auto id = index_of(points.size());
     points.push_back({function, text.intern(symbol), text.intern(detail), text.intern(branches),
                       line, column, position, kind});
-    if (kind != Kind::join && line > 0 && column > 0) {
-      anchors.push_back(id);
-    }
     return id;
   }
 
@@ -182,9 +178,34 @@ public:
     receivers.push_back({call});
   }
 
-  [[nodiscard]] std::tuple<std::string_view, int, int> coordinate(Id id) const {
+  [[nodiscard]] std::pair<int, int> coordinate(Id id) const {
     const auto &point = points[id];
-    return {text.get(definitions[point.function].path), point.line, point.column};
+    return {point.line, point.column};
+  }
+
+  void index_anchors(std::string_view path, std::size_t first) {
+    if (first == points.size()) {
+      return;
+    }
+    const auto [position, inserted] = anchors.try_emplace(path);
+    auto &file = position->second;
+    if (inserted) {
+      file.reserve(points.size() - first);
+    }
+    for (auto id = first; id < points.size(); ++id) {
+      const auto &point = points[id];
+      if (point.kind != Kind::join && point.line > 0 && point.column > 0) {
+        file.push_back(static_cast<Id>(id));
+      }
+    }
+  }
+
+  void order_anchors() {
+    for (auto &file : anchors) {
+      auto &ids = file.second;
+      const auto less = [&](Id lhs, Id rhs) { return coordinate(lhs) < coordinate(rhs); };
+      std::sort(ids.begin(), ids.end(), less);
+    }
   }
 
   [[nodiscard]] LifecyclePoint display(Id id) const {
@@ -205,19 +226,23 @@ public:
     if (anchor.path.empty() || anchor.line <= 0 || anchor.column <= 0) {
       throw std::invalid_argument("Lifecycle anchors require a path, line, and byte column.");
     }
-    const auto target = std::make_tuple(std::string_view(anchor.path), anchor.line, anchor.column);
-    const auto begin = std::lower_bound(anchors.begin(), anchors.end(), target,
-                                        [&](Id id, const auto &at) { return coordinate(id) < at; });
+    const auto file = anchors.find(anchor.path);
     Id result = none;
-    for (auto next = begin; next != anchors.end() && coordinate(*next) == target; ++next) {
-      if ((!allow_inactive && !points[*next].active) ||
-          (!anchor.symbol.empty() && text.get(points[*next].symbol) != anchor.symbol)) {
-        continue;
+    if (file != anchors.end()) {
+      const auto target = std::make_pair(anchor.line, anchor.column);
+      const auto &ids = file->second;
+      const auto begin = std::lower_bound(ids.begin(), ids.end(), target,
+                                          [&](Id id, const auto &at) { return coordinate(id) < at; });
+      for (auto next = begin; next != ids.end() && coordinate(*next) == target; ++next) {
+        if ((!allow_inactive && !points[*next].active) ||
+            (!anchor.symbol.empty() && text.get(points[*next].symbol) != anchor.symbol)) {
+          continue;
+        }
+        if (result != none) {
+          throw std::invalid_argument("Multiple lifecycle events share that anchor.");
+        }
+        result = *next;
       }
-      if (result != none) {
-        throw std::invalid_argument("Multiple lifecycle events share that anchor.");
-      }
-      result = *next;
     }
     if (result == none) {
       throw std::invalid_argument("No lifecycle event matches " + anchor.path + ':' +
@@ -440,14 +465,24 @@ bool same_path(const BranchPath &left, const BranchPath &right) {
          std::equal(left.begin(), left.end(), right.begin(), same_arm);
 }
 
-using Spans = std::map<std::pair<ByteOffset, ByteOffset>, Id>;
+using Span = std::pair<ByteOffset, ByteOffset>;
+using Spans = std::vector<std::pair<Span, Id>>;
 
 void read_event(Graph &graph, Bindings &bindings, const Spans &spans, const Event &event) {
   if (event.result_call) {
-    const auto call = spans.find({event.result_call->offset, event.result_call->end_offset});
-    if (call != spans.end()) {
+    const auto key = std::make_pair(event.result_call->offset, event.result_call->end_offset);
+    const auto call = std::lower_bound(spans.begin(), spans.end(), key,
+                                       [](const auto &item, Span span) { return item.first < span; });
+    if (call != spans.end() && call->first == key) {
       graph.add_edge(call->second, event.point);
     }
+  }
+  if (event.names->size() == 1) {
+    const auto point = bindings.source(event.names->front(), event.offset);
+    if (point != none) {
+      graph.add_edge(point, event.point);
+    }
+    return;
   }
   std::vector<Id> sources;
   for (const auto &name : *event.names) {
@@ -537,14 +572,14 @@ public:
   void build(const std::vector<SourceFile> &files) {
     for (const auto &file : files) {
       const auto path = graph_->text.intern(file.path);
+      const auto first = graph_->points.size();
       for (const auto &function : file.functions) {
         add_function(path, function);
       }
+      graph_->index_anchors(graph_->text.get(path), first);
     }
     connect(files);
-    std::stable_sort(graph_->anchors.begin(), graph_->anchors.end(), [&](Id lhs, Id rhs) {
-      return graph_->coordinate(lhs) < graph_->coordinate(rhs);
-    });
+    graph_->order_anchors();
     graph_->text.freeze();
   }
 
@@ -562,7 +597,9 @@ private:
     }
 
     Spans spans;
+    spans.reserve(function.calls.size());
     std::vector<Event> events;
+    events.reserve(function.assignments.size() + function.calls.size() + function.returns.size());
     for (const auto &assignment : function.assignments) {
       const auto point = graph_->add_point(id, Kind::assignment, assignment.line, assignment.column,
                                            assignment.name, references(assignment.identifiers),
@@ -577,7 +614,7 @@ private:
       events.push_back({call.offset, result, nullptr, &call.branches});
       calls_.push_back(result);
       if (call.end_offset > call.offset) {
-        spans.emplace(std::make_pair(call.offset, call.end_offset), result);
+        spans.emplace_back(std::make_pair(call.offset, call.end_offset), result);
       }
       for (const auto &argument : call.arguments) {
         const auto preview = snippet(argument.text);
@@ -587,7 +624,10 @@ private:
                                              symbol, preview, branch, argument.position);
         arguments_.push_back({point, result});
         // Only an exact span models the argument as the complete nested call result.
-        const auto end = argument.offset + static_cast<ByteOffset>(argument.text.size());
+        const auto length = argument.original_text_length != 0
+                                ? argument.original_text_length
+                                : static_cast<ByteOffset>(argument.text.size());
+        const auto end = argument.offset + length;
         const CallSite span{argument.offset, end};
         events.push_back(
             {argument.offset, point, &argument.identifiers, &call.branches, nullptr, span});
@@ -605,6 +645,8 @@ private:
     for (const auto &[key, exit] : exits) {
       events.push_back({exit.offset, none, nullptr, &exit.branches});
     }
+    // Point IDs are insertion ordered, so the first call still wins an exact span tie.
+    std::sort(spans.begin(), spans.end());
     local_edges(*graph_, bindings, spans, events);
   }
 
@@ -654,6 +696,7 @@ struct Context {
 struct State {
   Id point, context;
   std::size_t parent, hop;
+  std::string_view status = "not_expanded";
 };
 
 class Walker {
@@ -662,6 +705,8 @@ public:
       : graph_(&graph), destination_(destination), depth_(depth) {}
 
   LifecycleResult walk(Id source) {
+    pending_.reserve(initial_visits);
+    result_.transitions.reserve(initial_visits);
     advance({source, 0, no_visit, 0});
     for (std::size_t head = 0; head < pending_.size(); ++head) {
       if (work_ == max_work || result_.transitions.size() == max_transitions) {
@@ -676,21 +721,54 @@ public:
       } else {
         expand(head, state, outcome);
       }
-      result_.visits[head].status = outcome;
+      pending_[head].status = outcome;
+    }
+    result_.visits.reserve(pending_.size());
+    for (std::size_t id = 0; id < pending_.size(); ++id) {
+      const auto &state = pending_[id];
+      result_.visits.push_back({id, state.hop, graph_->display(state.point),
+                                std::string(state.status)});
     }
     return std::move(result_);
   }
 
 private:
   static constexpr std::size_t no_visit = std::numeric_limits<std::size_t>::max();
+  static constexpr std::size_t initial_visits = 8;
   static constexpr std::size_t max_visits = 2'000, max_transitions = 8'000, max_work = 16'000,
                                max_call_depth = 16;
 
+  static std::uint64_t state_key(Id point, Id context) {
+    return (static_cast<std::uint64_t>(context) << 32) | point;
+  }
+
+  [[nodiscard]] std::size_t seen(Id point, Id context) const {
+    if (!seen_.empty()) {
+      const auto item = seen_.find(state_key(point, context));
+      return item == seen_.end() ? no_visit : item->second;
+    }
+    for (std::size_t id = 0; id < pending_.size(); ++id) {
+      if (pending_[id].point == point && pending_[id].context == context) {
+        return id;
+      }
+    }
+    return no_visit;
+  }
+
   void advance(State next) {
     const auto id = pending_.size();
+    if (id == initial_visits) {
+      // Small walks can search the existing queue and avoid allocating a lookup table.
+      seen_.reserve(initial_visits * 2);
+      for (std::size_t previous = 0; previous < id; ++previous) {
+        const auto &state = pending_[previous];
+        seen_.emplace(state_key(state.point, state.context), previous);
+      }
+    }
+    if (id >= initial_visits) {
+      seen_.emplace(state_key(next.point, next.context), id);
+    }
     pending_.push_back(next);
-    seen_.emplace(std::make_pair(next.point, next.context), id);
-    result_.visits.push_back({id, next.hop, graph_->display(next.point), "not_expanded"});
   }
 
   [[nodiscard]] bool ancestor(std::size_t head, std::size_t candidate) const {
@@ -708,15 +786,15 @@ private:
       result_.limited = true;
       return;
     }
-    const auto found = seen_.find({target, context});
-    if (found != seen_.end()) {
-      if (ancestor(head, found->second)) {
-        result_.transitions.push_back({head, found->second, "cycle"});
+    const auto found = seen(target, context);
+    if (found != no_visit) {
+      if (ancestor(head, found)) {
+        result_.transitions.push_back({head, found, "cycle"});
         if (outcome == "no_forwarding") {
           outcome = "cycle";
         }
       } else {
-        result_.transitions.push_back({head, found->second, std::string(kind)});
+        result_.transitions.push_back({head, found, std::string(kind)});
         outcome = "continues";
       }
       return;
@@ -834,7 +912,7 @@ private:
   LifecycleResult result_;
   std::vector<State> pending_;
   std::vector<Context> contexts_{{0, none, none, 0}};
-  std::map<std::pair<Id, Id>, std::size_t> seen_;
+  std::unordered_map<std::uint64_t, std::size_t> seen_;
   std::map<std::tuple<Id, Id, Id>, Id> call_stacks_;
 };
 } // namespace

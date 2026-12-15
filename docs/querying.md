@@ -19,6 +19,11 @@ positions fit in the index. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
+The shell reuses up to four complete builtin responses of at most 32 KiB
+each for identical commands up to 2 KiB. Dot commands clear those responses,
+including changes to bindings, display format or the index. SQL statements
+always run again.
+
 In an interactive terminal, press Tab to complete query keywords and dot
 commands. Try `LOC` for `LOCATE`, `OVERVIEW S` for `OVERVIEW SUMMARY` or
 `CALLS TO ` to see callee names from the current index. Text values such as
@@ -283,6 +288,11 @@ names in that arm's guard and body. The tracer does not infer parameter
 references through return values, runtime dispatch, destructuring, member or subscript mutation,
 or the results of calls. Calls nested inside an argument get their own call
 rows. Macro expansion is outside the trace.
+
+For example, in C++ `send(buffer.data(), buffer.size())`, both uses of
+`buffer` are method receivers. If these are the only reads of a parameter,
+`TRACE` has no argument hop. Use `LOCATE 'buffer'` to find the two reads and
+`CALLS FROM` with the enclosing function name to see the calls.
 
 Cross-file resolution uses syntax from the indexed files. Python follows
 supported imports of local modules, including package-relative imports.

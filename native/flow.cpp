@@ -7,8 +7,10 @@
 #include <cctype>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -857,8 +859,16 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
   AssignmentWalk walk(function, shadow_declarations);
   // Call ranges are in source order, with outer calls preceding nested calls
   // at the same offset. The innermost call owns references in its arguments.
-  std::vector<std::size_t> enclosing_calls;
+  struct EnclosingCall {
+    std::size_t index;
+    std::uint32_t prior_arguments;
+  };
+  std::vector<EnclosingCall> enclosing_calls;
+  std::vector<std::uint32_t> saved_aliases;
   std::size_t next_call = 0;
+  // The parser limits source files to fewer than INT_MAX bytes, and each
+  // recorded argument occupies source bytes in the file.
+  std::uint32_t argument_count = 0;
   for (const auto &reference : references) {
     walk.advance(reference.offset);
     const auto *binding = walk.bindings.lookup(reference.name, reference.offset);
@@ -866,19 +876,21 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
       continue;
     }
     while (!enclosing_calls.empty() &&
-           function.calls[enclosing_calls.back()].end_offset <= reference.offset) {
+           function.calls[enclosing_calls.back().index].end_offset <= reference.offset) {
       enclosing_calls.pop_back();
     }
     while (next_call < function.calls.size() && function.calls[next_call].offset <= reference.offset) {
-      if (function.calls[next_call].end_offset > reference.offset) {
-        enclosing_calls.push_back(next_call);
+      const auto &call = function.calls[next_call];
+      if (call.end_offset > reference.offset) {
+        enclosing_calls.push_back({next_call, argument_count});
       }
+      argument_count += static_cast<std::uint32_t>(call.arguments.size());
       ++next_call;
     }
-    std::optional<ArgumentSite> site;
+    std::uint32_t site = 0;
     if (!enclosing_calls.empty()) {
-      const auto call_index = enclosing_calls.back();
-      const auto &arguments = function.calls[call_index].arguments;
+      const auto &call = enclosing_calls.back();
+      const auto &arguments = function.calls[call.index].arguments;
       const auto next = std::upper_bound(arguments.begin(), arguments.end(), reference.offset,
                                          [](std::size_t offset, const Argument &argument) {
                                            return offset < argument.offset;
@@ -886,14 +898,30 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
       if (next != arguments.begin()) {
         const auto argument = std::prev(next);
         if (reference.offset - argument->offset < argument->text.size()) {
-          site = ArgumentSite{call_index, static_cast<std::size_t>(argument - arguments.begin())};
+          site = call.prior_arguments + 1 +
+                 static_cast<std::uint32_t>(argument - arguments.begin());
         }
       }
     }
     const auto append = [&](int position, std::size_t alias) {
       const auto index = walk.bindings.parameter(position) - function.parameters.data();
-      function.parameter_uses.push_back({static_cast<std::size_t>(index), reference.line,
-                                         reference.column, site, walk.bindings.alias_names(alias)});
+      std::uint32_t alias_index = 0;
+      if (alias != 0) {
+        if (alias >= saved_aliases.size()) {
+          saved_aliases.resize(alias + 1);
+        }
+        auto &saved = saved_aliases[alias];
+        if (saved == 0) {
+          if (function.parameter_use_aliases.size() >= std::numeric_limits<std::uint32_t>::max()) {
+            throw std::length_error("Too many parameter-use alias paths in one function.");
+          }
+          function.parameter_use_aliases.push_back(walk.bindings.alias_names(alias));
+          saved = static_cast<std::uint32_t>(function.parameter_use_aliases.size());
+        }
+        alias_index = saved;
+      }
+      function.parameter_uses.push_back({static_cast<std::uint32_t>(index), reference.line,
+                                         reference.column, site, alias_index});
     };
     if (binding->formal != 0) {
       append(binding->formal, 0);

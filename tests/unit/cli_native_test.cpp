@@ -562,6 +562,51 @@ TEST_F(NativeCliTest, StrictIndexLoadsRulesAtTheEndOfLargeRuleFiles) {
   EXPECT_NE(result.output.find(R"("rule":"late")"), std::string::npos);
 }
 
+TEST_F(NativeCliTest, RepeatedNavigationReflectsBindingsFormatAndReload) {
+  write("card.js", "function start(label) { display(label); }\nfunction other() {}\n");
+  const std::string query = "DEFINITIONS :name;\n";
+  const auto bound = invoke({}, ".param name=start\n" + query + query + ".param name=other\n" +
+                                    query + ".unset name\n" + query);
+  EXPECT_EQ(bound.status, 1);
+  EXPECT_NE(bound.errors.find("No value supplied for :name"), std::string::npos);
+  const auto first = bound.output.find("start");
+  ASSERT_NE(first, std::string::npos);
+  EXPECT_NE(bound.output.find("start", first + 1), std::string::npos);
+  EXPECT_NE(bound.output.find("other"), std::string::npos);
+
+  const std::string trace = "TRACE PARAMETER 'label' IN 'start';\n";
+  const auto tree = invoke({}, trace);
+  const auto classic = invoke({"--format", "classic"}, trace);
+  ASSERT_NE(tree.output, classic.output);
+  const auto both = invoke({}, trace + trace + ".format classic\n" + trace);
+  EXPECT_EQ(both.output, tree.output + tree.output + classic.output);
+
+  InputWithEdit input(trace + trace, [&] { write("card.js", "function start(label) {}\n"); },
+                      ".reload\n" + trace);
+  std::istream edited(&input);
+  const auto refreshed = invoke({}, edited);
+  EXPECT_EQ(refreshed.output, tree.output + tree.output + "Index reloaded.\nNo matching hops.\n");
+}
+
+TEST_F(NativeCliTest, LargeShellResultsStreamUnchangedAndTruncationRepeats) {
+  std::string source;
+  for (int i = 0; i < 700; ++i) {
+    source += "function renderLongComponentName" + std::to_string(i) + "(name) {}\n";
+  }
+  write("page.js", source);
+  const auto single = invoke({"-q", "OVERVIEW"});
+  ASSERT_GT(single.output.size(), 32U * 1024);
+  const auto repeated = invoke({}, "OVERVIEW;\nOVERVIEW;\n");
+  EXPECT_EQ(repeated.output, single.output + single.output);
+  EXPECT_TRUE(repeated.errors.empty());
+  write("more.js", source);
+  const auto capped = invoke({}, "OVERVIEW;\n");
+  ASSERT_FALSE(capped.errors.empty());
+  const auto again = invoke({}, "OVERVIEW;\nOVERVIEW;\n");
+  EXPECT_EQ(again.errors, capped.errors + capped.errors);
+  EXPECT_EQ(again.output, capped.output + capped.output);
+}
+
 TEST_F(NativeCliTest, FailedReloadKeepsThePreviousIndexAvailable) {
   write("card.js", "function browse(label) { prepare(label); }\n");
   const std::string query = "SELECT name FROM functions WHERE name = :caller;\n";
