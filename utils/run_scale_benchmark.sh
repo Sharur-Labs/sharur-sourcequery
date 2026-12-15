@@ -26,7 +26,7 @@ done
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-"$compiler" -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -I "$repo/native" \
+"$compiler" -std=c++17 -pthread -O2 -Wall -Wextra -Wpedantic -Werror -I "$repo/native" \
   "$utils/scale_benchmark.cpp" "${native_objects[@]}" \
   "$build/obj/deps/libgrammars.a" -L "$sqlite" -lsqlite3 -o "$scratch/scale_benchmark"
 "$scratch/scale_benchmark" "$@"

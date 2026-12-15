@@ -44,7 +44,7 @@ $(BIN): $(OBJ)/main.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
-$(OBJ)/native/pack.o: CXXFLAGS += -pthread
+$(OBJ)/native/pack.o $(OBJ)/native/discovery.o: CXXFLAGS += -pthread
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): | $(GRAMMARS_READY)
 $(UNIT_TEST): $(NATIVE_TEST_OBJS) $(NATIVE_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
 $(UNIT_TEST): LDLIBS += $(SQLITE_LIBS)
