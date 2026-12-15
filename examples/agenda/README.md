@@ -19,10 +19,17 @@ build/sourcequery examples/agenda
    row shows `destination` and `reached`.
 
 Sourcequery discovers [the `.sq` rules](rules/navigation.sq) inside the indexed
-directory. `agenda-entry` labels the definition of `buildCard`, and
-`caption-handoff` labels the second trace hop at `caption.js:7:12`. In the
-trace tree the label appears below the hop. Use `.reload` after editing the
-rules in an open session.
+directory. `agenda-entry` labels the definition of `buildCard`.
+`caption-handoff` labels the second trace hop at `caption.js:7:12` and
+`caption-sequence` labels the same hop when its preceding cross-file handoff
+is visible. Add `TO 'formatCaption'` to the trace to see the second hop on its
+own with the `caption-handoff` label.
+
+The `agenda-title-input` label describes the `title` parameter of `buildCard`.
+It appears on the first trace hop, on the source parameter in the lifecycle
+query and at the matching parameter use in `LOCATE ':title'`. The
+`FUNCTION` and `PATH` conditions scope it to `buildCard` in `agenda.js`.
+Use `.reload` after editing the rules in an open session.
 
 Feed the whole tour to the shell to reproduce the transcript.
 
@@ -31,8 +38,9 @@ build/sourcequery examples/agenda < examples/agenda/tour.sql
 ```
 
 Run the same tour as a CI query pack with strict coverage checks and JSON Lines
-output. The `entry-point` and `title-handoffs` query records include `labels`,
-with the matching row number and source location for each label.
+output. The `entry-point`, `title-handoffs` and `title-to-card` query records
+include `labels`, with the matching row number and source location for each
+label.
 
 ```sh
 build/sourcequery examples/agenda --pack examples/agenda/tour.sql \

@@ -15,6 +15,7 @@ struct RuleFacts {
   std::optional<std::size_t> hop, fanout;
   std::string_view status, function, callee;
   std::optional<bool> crosses_module;
+  std::string_view kind, input, path;
 };
 
 struct RuleNumber {
@@ -23,15 +24,19 @@ struct RuleNumber {
   std::size_t value;
 };
 
-struct Rule {
-  std::string name, message;
+struct RuleStep {
   std::optional<Builtin> builtin;
   std::optional<RuleNumber> hop, fanout;
-  std::optional<std::string> status, definition, function, callee;
+  std::optional<std::string> status, definition, function, callee, kind, input, path;
   std::optional<bool> crosses_module;
 };
 
-[[nodiscard]] bool rule_matches(const Rule &rule, const RuleFacts &facts);
+struct Rule : RuleStep {
+  std::string name, message;
+  std::vector<RuleStep> then;
+};
+
+[[nodiscard]] bool rule_matches(const RuleStep &step, const RuleFacts &facts);
 
 // Throws std::invalid_argument with the file location of malformed syntax.
 std::vector<Rule> parse_rules(std::string_view source, std::string_view path);
