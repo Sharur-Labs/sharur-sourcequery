@@ -1,0 +1,528 @@
+#include "java.hpp"
+#include "extract.hpp"
+
+#include <set>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace sq {
+namespace {
+using lifecycle_syntax::among;
+using lifecycle_syntax::child;
+using lifecycle_syntax::kind;
+using Nodes = std::vector<TSNode>;
+
+ByteOffset start(TSNode node) { return ts_node_start_byte(node); }
+ByteOffset end(TSNode node) { return ts_node_end_byte(node); }
+int line(TSNode node) { return static_cast<int>(ts_node_start_point(node).row) + 1; }
+int column(TSNode node) { return static_cast<int>(ts_node_start_point(node).column) + 1; }
+
+bool identifier(TSNode node) { return kind(node) == "identifier" && !ts_node_is_missing(node); }
+
+bool type_declaration(TSNode node) {
+  return among(node, {"class_declaration", "interface_declaration", "enum_declaration",
+                      "record_declaration", "annotation_type_declaration"});
+}
+
+bool definition(TSNode node) {
+  return among(node, {"method_declaration", "constructor_declaration",
+                      "compact_constructor_declaration"});
+}
+
+bool call_expression(TSNode node) {
+  return among(node, {"method_invocation", "object_creation_expression",
+                      "explicit_constructor_invocation"});
+}
+
+bool comment(TSNode node) { return among(node, {"line_comment", "block_comment"}); }
+
+template <typename Visitor> void named_children(TSNode node, Visitor visit) {
+  if (ts_node_is_null(node)) {
+    return;
+  }
+  syntax::Cursor cursor(node);
+  for (bool ok = cursor.first_child(); ok; ok = cursor.next_sibling()) {
+    const auto item = cursor.node();
+    if (ts_node_is_named(item) && !comment(item)) {
+      visit(item);
+    }
+  }
+}
+
+TSNode first_named(TSNode node) {
+  TSNode first{};
+  named_children(node, [&](TSNode item) {
+    if (ts_node_is_null(first)) {
+      first = item;
+    }
+  });
+  return first;
+}
+
+bool token(TSNode node, std::string_view spelling) {
+  if (ts_node_is_null(node)) {
+    return false;
+  }
+  for (uint32_t index = 0; index < ts_node_child_count(node); ++index) {
+    if (kind(ts_node_child(node, index)) == spelling) {
+      return true;
+    }
+  }
+  return false;
+}
+
+TSNode unwrap(TSNode value) {
+  while (kind(value) == "parenthesized_expression") {
+    value = first_named(value);
+  }
+  return value;
+}
+
+std::optional<CallSite> result_call(TSNode value) {
+  value = unwrap(value);
+  if (!call_expression(value) || ts_node_has_error(value)) {
+    return std::nullopt;
+  }
+  return CallSite{start(value), end(value)};
+}
+
+ByteOffset lexical_end(const Nodes &ancestors) {
+  for (auto parent = ancestors.rbegin(); parent != ancestors.rend(); ++parent) {
+    if (among(*parent, {"block", "constructor_body", "for_statement", "switch_block"})) {
+      return end(*parent);
+    }
+  }
+  return 0;
+}
+
+std::string qualify(std::string_view prefix, std::string_view name, std::string_view separator) {
+  if (prefix.empty()) {
+    return std::string(name);
+  }
+  return std::string(prefix) + std::string(separator) + std::string(name);
+}
+
+std::string type_name(std::string_view package, std::string_view scope) {
+  auto name = qualify(package, scope, ".");
+  for (auto at = name.find("::"); at != std::string::npos; at = name.find("::", at + 1)) {
+    name.replace(at, 2, ".");
+  }
+  return name;
+}
+
+using ShadowScopes = std::unordered_map<std::string_view, std::vector<CallSite>>;
+using FieldNames = std::unordered_set<std::string_view>;
+
+class Extractor {
+public:
+  Extractor(SourceFile &file, std::string_view source) : file_(file), source_(source) {}
+
+  void extract(TSNode root) {
+    named_children(root, [&](TSNode node) {
+      if (kind(node) == "package_declaration") {
+        file_.package = dotted_name(node);
+      } else if (kind(node) == "import_declaration" && !token(node, "asterisk")) {
+        auto name = dotted_name(node);
+        const auto dot = name.rfind('.');
+        if (dot != std::string::npos) {
+          auto local = name.substr(dot + 1);
+          if (token(node, "static")) {
+            file_.imports.push_back({local, name.substr(0, dot), local});
+          } else {
+            file_.imports.push_back({std::move(local), std::move(name), {}});
+          }
+        }
+      }
+    });
+    syntax::walk(root, [&](TSNode node, const Nodes &ancestors) {
+      if (definition(node)) {
+        extract_definition(node, ancestors);
+      }
+      return true;
+    });
+  }
+
+private:
+  SourceFile &file_;
+  std::string_view source_;
+  std::unordered_map<ByteOffset, FieldNames> fields_;
+
+  [[nodiscard]] std::string_view text(TSNode node) const {
+    return ts_node_is_null(node) ? std::string_view{}
+                                 : source_.substr(start(node), end(node) - start(node));
+  }
+
+  [[nodiscard]] std::string dotted_name(TSNode declaration) const {
+    std::string name;
+    syntax::walk(declaration, [&](TSNode node, const Nodes &) {
+      if (identifier(node)) {
+        if (!name.empty()) {
+          name += '.';
+        }
+        name += text(node);
+      }
+      return among(node, {"scoped_identifier", "package_declaration", "import_declaration"});
+    });
+    return name;
+  }
+
+  [[nodiscard]] Names references(TSNode value) const {
+    Names result;
+    std::unordered_set<std::string_view> seen;
+    syntax::walk(value, [&](TSNode node, const Nodes &ancestors) {
+      if (identifier(node)) {
+        const auto parent = syntax::parent(ancestors);
+        if (!ts_node_eq(node, child(parent, "field")) && !ts_node_eq(node, child(parent, "name")) &&
+            seen.insert(text(node)).second) {
+          result.emplace_back(text(node));
+        }
+      }
+      return !call_expression(node) &&
+             !among(node, {"lambda_expression", "method_reference", "class_body", "annotation",
+                           "marker_annotation", "type_arguments"});
+    });
+    return result;
+  }
+
+  [[nodiscard]] const FieldNames &fields(TSNode owner) {
+    const auto [entry, added] = fields_.try_emplace(start(owner));
+    if (added) {
+      auto &names = entry->second;
+      const auto body = child(owner, "body");
+      const auto collect = [&](TSNode member) {
+        if (among(member, {"field_declaration", "constant_declaration"})) {
+          named_children(member, [&](TSNode declarator) {
+            if (kind(declarator) == "variable_declarator") {
+              names.insert(text(child(declarator, "name")));
+            }
+          });
+        } else if (kind(member) == "enum_constant") {
+          names.insert(text(child(member, "name")));
+        }
+      };
+      named_children(body, [&](TSNode member) {
+        if (kind(member) == "enum_body_declarations") {
+          named_children(member, collect);
+        } else {
+          collect(member);
+        }
+      });
+      named_children(child(owner, "parameters"), [&](TSNode parameter) {
+        names.insert(text(parameter_name(parameter)));
+      });
+    }
+    return entry->second;
+  }
+
+  [[nodiscard]] static TSNode parameter_name(TSNode parameter) {
+    if (kind(parameter) == "formal_parameter") {
+      return child(parameter, "name");
+    }
+    TSNode name{};
+    if (kind(parameter) == "spread_parameter") {
+      named_children(parameter, [&](TSNode declarator) {
+        if (kind(declarator) == "variable_declarator") {
+          name = child(declarator, "name");
+        }
+      });
+    }
+    return name;
+  }
+
+  void parameters(TSNode list, Function &function) const {
+    int position = 0;
+    named_children(list, [&](TSNode parameter) {
+      const auto name = parameter_name(parameter);
+      if (ts_node_is_null(name)) {
+        return;
+      }
+      ++position;
+      if (identifier(name)) {
+        const auto binding = kind(parameter) == "spread_parameter"
+                                 ? BindingKind::variadic_positional
+                                 : BindingKind::positional;
+        function.parameters.push_back({std::string(text(name)), position, line(name), column(name),
+                                       binding});
+      }
+    });
+  }
+
+  [[nodiscard]] std::string_view receiver_root(TSNode node) const {
+    while (kind(node) == "field_access" && !token(node, "super")) {
+      node = child(node, "object");
+    }
+    return among(node, {"identifier", "this"}) ? text(node) : std::string_view{};
+  }
+
+  [[nodiscard]] Call call(TSNode node, const Nodes &ancestors, bool owned) const {
+    const auto method = kind(node) == "method_invocation";
+    const auto name = child(node, method ? "name" :
+                                   kind(node) == "object_creation_expression" ? "type" : "constructor");
+    Call result{std::string(source_.substr(start(node), end(name) - start(node))), line(node),
+                column(node), {}};
+    result.offset = start(node);
+    result.end_offset = end(node);
+    result.branches = lifecycle_syntax::branches(node, ancestors);
+    const auto receiver = child(node, "object");
+    result.supported = owned && method && !token(node, "super") &&
+                       (ts_node_is_null(receiver) || !receiver_root(receiver).empty());
+    named_children(child(node, "arguments"), [&](TSNode argument) {
+      if (!ts_node_is_missing(argument)) {
+        result.arguments.push_back({std::string(text(argument)),
+                                    static_cast<int>(result.arguments.size()) + 1,
+                                    line(argument), column(argument), start(argument),
+                                    references(argument)});
+      }
+    });
+    return result;
+  }
+
+  void assign(Function &function, TSNode node, TSNode name, TSNode value, const Nodes &ancestors,
+              ByteOffset offset, ByteOffset scope_end, bool compound = false) const {
+    if (!identifier(name)) {
+      return;
+    }
+    auto identifiers = references(value);
+    const auto spelling = text(name);
+    if (compound && std::find(identifiers.begin(), identifiers.end(), spelling) == identifiers.end()) {
+      identifiers.insert(identifiers.begin(), std::string(spelling));
+    }
+    function.assignments.push_back({std::string(spelling), std::move(identifiers), offset, scope_end,
+                                    line(name), column(name),
+                                    compound ? std::nullopt : result_call(value),
+                                    lifecycle_syntax::branches(node, ancestors)});
+  }
+
+  void gather(TSNode body, Function &function, const Nodes &owners, bool owned) {
+    ShadowScopes shadows;
+    for (const auto &parameter : function.parameters) {
+      shadows[parameter.name].push_back({start(body), end(body)});
+    }
+    std::vector<std::string_view> receivers;
+    const auto declare = [&](TSNode node, TSNode name, TSNode value, const Nodes &ancestors,
+                             ByteOffset offset, ByteOffset scope_end) {
+      if (identifier(name)) {
+        shadows[text(name)].push_back({offset, scope_end});
+        assign(function, node, name, value, ancestors, offset, scope_end);
+      }
+    };
+    syntax::walk(body, [&](TSNode node, const Nodes &ancestors) {
+      if (definition(node) || type_declaration(node) ||
+          among(node, {"class_body", "lambda_expression"})) {
+        return false;
+      }
+      const auto type = kind(node);
+      if (call_expression(node) && !ts_node_has_error(node)) {
+        function.calls.push_back(call(node, ancestors, owned));
+        receivers.push_back(receiver_root(child(node, "object")));
+      } else if (type == "variable_declarator" &&
+                 kind(syntax::parent(ancestors)) == "local_variable_declaration") {
+        declare(node, child(node, "name"), child(node, "value"), ancestors, end(node),
+                lexical_end(ancestors));
+      } else if (type == "assignment_expression") {
+        assign(function, node, child(node, "left"), child(node, "right"), ancestors, end(node), 0,
+               kind(child(node, "operator")) != "=");
+      } else if (type == "enhanced_for_statement") {
+        const auto loop = child(node, "body");
+        declare(node, child(node, "name"), child(node, "value"), ancestors, start(loop), end(loop));
+      } else if (type == "catch_formal_parameter") {
+        const auto handler = child(syntax::parent(ancestors), "body");
+        declare(node, child(node, "name"), {}, ancestors, start(handler), end(handler));
+      } else if (type == "resource") {
+        const auto block = ancestors.size() < 2 ? TSNode{} :
+                           child(ancestors[ancestors.size() - 2], "body");
+        declare(node, child(node, "name"), child(node, "value"), ancestors, end(node), end(block));
+      } else if (type == "return_statement") {
+        lifecycle_syntax::returned_expressions(first_named(node), [&](TSNode value) {
+          const auto expression = ts_node_is_null(value) ? node : value;
+          function.returns.push_back({line(node), column(node), start(expression), references(value),
+                                      result_call(value),
+                                      lifecycle_syntax::branches_below(node, expression, ancestors),
+                                      end(expression)});
+        });
+      }
+      return true;
+    });
+    for (std::size_t index = 0; index < receivers.size(); ++index) {
+      auto &call = function.calls[index];
+      const auto receiver = receivers[index];
+      if (!call.supported || receiver.empty() || receiver == "this") {
+        continue;
+      }
+      const auto shadow = shadows.find(receiver);
+      const bool local = shadow != shadows.end() &&
+                         std::any_of(shadow->second.begin(), shadow->second.end(), [&](CallSite scope) {
+                           return scope.offset <= call.offset && call.offset < scope.end_offset;
+                         });
+      call.supported = !local && std::none_of(owners.begin(), owners.end(), [&](TSNode owner) {
+        return fields(owner).count(receiver) != 0;
+      });
+    }
+  }
+
+  void extract_definition(TSNode node, const Nodes &ancestors) {
+    const auto name = child(node, "name");
+    if (!identifier(name)) {
+      return;
+    }
+    Function function{};
+    function.name = text(name);
+    function.line = line(node);
+    function.column = column(node);
+    function.end_line = static_cast<int>(ts_node_end_point(node).row) + 1;
+    Nodes owners;
+    bool owned = true;
+    for (const auto parent : ancestors) {
+      if (type_declaration(parent)) {
+        owners.push_back(parent);
+        function.scope = qualify(function.scope, text(child(parent, "name")), "::");
+      } else if (definition(parent) || call_expression(parent) ||
+                 among(parent, {"block", "static_initializer", "enum_constant"})) {
+        owned = false;
+      }
+    }
+    owned = owned && !owners.empty() && !function.scope.empty();
+    function.eligible = owned && kind(node) == "method_declaration";
+    named_children(node, [&](TSNode item) {
+      if (kind(item) == "modifiers") {
+        function.static_member = token(item, "static");
+        function.file_local = token(item, "private");
+      }
+    });
+    const auto parameter_list =
+        kind(node) == "compact_constructor_declaration" && !owners.empty()
+            ? child(owners.back(), "parameters")
+            : child(node, "parameters");
+    parameters(parameter_list, function);
+    const auto body = child(node, "body");
+    if (!ts_node_is_null(body)) {
+      gather(body, function, owners, owned);
+    }
+    file_.functions.push_back(std::move(function));
+  }
+};
+} // namespace
+
+void extract_java(SourceFile &file, TSNode root, std::string_view source) {
+  Extractor(file, source).extract(root);
+}
+
+JavaResolver::JavaResolver(const std::vector<SourceFile> &files) {
+  for (const auto &file : files) {
+    if (file.language != "java") {
+      continue;
+    }
+    for (const auto &function : file.functions) {
+      if (function.eligible) {
+        types_[type_name(file.package, function.scope)][function.name].push_back({&file, &function});
+      }
+    }
+  }
+}
+
+JavaResolution JavaResolver::match(const SourceFile &source, const Methods &methods,
+                                   std::string_view name, std::size_t arity,
+                                   bool static_only) const {
+  const auto entries = methods.find(name);
+  if (entries == methods.end()) {
+    return {};
+  }
+  const Function *target = nullptr;
+  for (const auto &entry : entries->second) {
+    const auto &function = *entry.function;
+    const auto count = function.parameters.empty()
+                           ? 0
+                           : static_cast<std::size_t>(function.parameters.back().position);
+    const bool variadic = count != 0 &&
+                          function.parameters.back().kind == BindingKind::variadic_positional;
+    const bool accepts_arity = variadic ? arity >= count - 1 : arity == count;
+    if (!accepts_arity || (static_only && !function.static_member) ||
+        (function.file_local && entry.file != &source)) {
+      continue;
+    }
+    if (target != nullptr) {
+      return {nullptr, "ambiguous"};
+    }
+    target = &function;
+  }
+  return target == nullptr ? JavaResolution{} : JavaResolution{target, "resolved"};
+}
+
+JavaResolution JavaResolver::resolve(const SourceFile &source, const Function &caller,
+                                     const Call &call, const Names &names) const {
+  const auto arity = call.arguments.size();
+  const auto &method = names.back();
+  const auto own = types_.find(type_name(source.package, caller.scope));
+  if (names.size() == 1) {
+    if (own != types_.end() && own->second.count(method) != 0) {
+      return match(source, own->second, method, arity, caller.static_member);
+    }
+    const Import *binding = nullptr;
+    for (const auto &import : source.imports) {
+      if (import.member == method) {
+        if (binding != nullptr && binding->module != import.module) {
+          return {nullptr, "ambiguous"};
+        }
+        binding = &import;
+      }
+    }
+    if (binding != nullptr) {
+      const auto type = types_.find(binding->module);
+      if (type != types_.end()) {
+        return match(source, type->second, method, arity, true);
+      }
+    }
+    return {};
+  }
+  if (names.front() == "this") {
+    if (names.size() != 2 || caller.static_member) {
+      return {nullptr, "unsupported"};
+    }
+    return own == types_.end() ? JavaResolution{} : match(source, own->second, method, arity, false);
+  }
+
+  std::string qualifier;
+  for (auto part = names.begin(); part != names.end() - 1; ++part) {
+    qualifier = qualify(qualifier, *part, ".");
+  }
+  const Methods *target = nullptr;
+  std::string imported;
+  for (const auto &binding : source.imports) {
+    if (binding.member.empty() && binding.local == names.front()) {
+      const auto name = binding.module + qualifier.substr(names.front().size());
+      if (!imported.empty() && imported != name) {
+        return {nullptr, "ambiguous"};
+      }
+      imported = name;
+    }
+  }
+  if (!imported.empty()) {
+    const auto type = types_.find(imported);
+    return type == types_.end() ? JavaResolution{} : match(source, type->second, method, arity, true);
+  }
+
+  std::set<std::string> candidates{type_name(source.package, qualifier)};
+  if (names.size() > 2) {
+    candidates.insert(qualifier);
+  }
+  auto scope = type_name(source.package, caller.scope);
+  while (!scope.empty() && scope != source.package) {
+    candidates.insert(qualify(scope, qualifier, "."));
+    const auto parent = scope.rfind('.');
+    if (parent == std::string::npos) {
+      break;
+    }
+    scope.resize(parent);
+  }
+  for (const auto &name : candidates) {
+    const auto type = types_.find(name);
+    if (type != types_.end()) {
+      if (target != nullptr) {
+        return {nullptr, "ambiguous"};
+      }
+      target = &type->second;
+    }
+  }
+  return target == nullptr ? JavaResolution{} : match(source, *target, method, arity, true);
+}
+} // namespace sq

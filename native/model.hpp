@@ -96,7 +96,8 @@ struct Function {
   std::vector<Assignment> assignments;
   bool eligible = true;                  // false for methods and nested definitions
   bool file_local = false;               // e.g. static in C
-  std::string scope;                     // :: separated C++ or Rust scope
+  bool static_member = false;            // statically dispatched type member
+  std::string scope;                     // :: separated lexical scope
   Names exports;                         // JS/TS exported names including default
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
 };
@@ -108,6 +109,6 @@ struct SourceFile {
   std::vector<Function> functions;
   bool has_errors = false;
   std::vector<Import> imports;
-  std::string package; // Go package name
+  std::string package; // Go or Java package name
 };
 } // namespace sq

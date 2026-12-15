@@ -22,6 +22,7 @@ endef
 $(eval $(call grammar,c,c))
 $(eval $(call grammar,cpp,cpp,scanner))
 $(eval $(call grammar,go,go))
+$(eval $(call grammar,java,java))
 $(eval $(call grammar,rust,rust,scanner))
 $(eval $(call grammar,python,python,scanner))
 $(eval $(call grammar,javascript,javascript,scanner))
