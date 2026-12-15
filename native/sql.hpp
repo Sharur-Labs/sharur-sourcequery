@@ -16,6 +16,9 @@ namespace sq {
 using Blob = std::vector<unsigned char>;
 using Value = std::variant<std::monostate, std::int64_t, double, std::string, Blob>;
 using Bindings = std::map<std::string, Value>;
+struct SourcePosition {
+  std::int64_t line, column;
+};
 struct TraceRow {
   std::int64_t origin_id = 0;
   std::int64_t origin_line = 0;
@@ -23,6 +26,18 @@ struct TraceRow {
   std::int64_t call_column = 0;
   std::string argument_path; // Slash-separated index argument IDs from the first hop.
   std::string parent_chain;  // Display labels for earlier hops, if any.
+  std::int64_t origin_parameter_line = 0;
+  std::int64_t origin_parameter_column = 0;
+  std::int64_t argument_line = 0;
+  std::int64_t argument_column = 0;
+  std::int64_t target_parameter_column = 0;
+  std::vector<SourcePosition> alias_sites = {}; // Same order as the names in via.
+};
+struct TraceCallerSite {
+  std::string function_name, path;
+  std::int64_t argument_position;
+  std::string argument_preview;
+  std::int64_t argument_line, argument_column;
 };
 struct Result {
   Names columns;
@@ -55,6 +70,8 @@ public:
   [[nodiscard]] static std::optional<Result> reference(std::string_view input,
                                                        const Bindings &parameters = {});
   Result query(std::string_view sql, const Bindings &parameters = {});
+  // Direct call arguments resolved to a TRACE origin, in source order.
+  [[nodiscard]] std::vector<TraceCallerSite> trace_callers(std::int64_t origin_id);
   [[nodiscard]] static std::string schema();
 
 private:

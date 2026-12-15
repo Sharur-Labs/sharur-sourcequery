@@ -255,6 +255,36 @@ build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 `frame.js`. In the last statement of the tour, `TO 'frame'` selects the
 second hop.
 
+To see both sides of the middle parameter, start there.
+
+```sql
+TRACE PARAMETER 'person' IN 'addSalutation';
+```
+
+```text
+salutation.js:3:8 addSalutation(person)
+   parameter person at salutation.js:3:31
+   from greet argument 1: recipient at compose.js:5:26
+└─ frame.js:1 frame(text) ← argument 1: message [terminal]
+   at salutation.js:5:12  via message
+   assigned message at salutation.js:4:11
+   argument at salutation.js:5:18 → parameter text at frame.js:1:23
+```
+
+Each `from` line identifies one direct caller whose argument resolves to
+the selected parameter. Here `greet` supplies `recipient`. Inside
+`addSalutation`, line 4 assigns `message` and line 5 passes it to
+`frame(text)`. Locations use one-based lines and UTF-8 byte columns.
+A multiline call can start on a different line from its argument.
+Long expressions appear as previews.
+
+Caller lines give context for each displayed root. They don't add hops,
+change rule matches or recursively search upstream. If the parameter
+has no matching outgoing hops, the tree stays empty. A missing caller
+means the index has no resolved link to show. The tree describes
+possible calls in the code. It can't connect a network request to a
+server handler or tell you which calls ran.
+
 Use `--format classic` to print one record per hop, including breadcrumbs
 with the earlier call locations and argument positions, such as `compose.js:5:12[argument 1]`. Use `.format classic`
 or `.format tree` to switch the trace display in a running shell. SQL

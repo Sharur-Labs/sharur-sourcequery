@@ -6,6 +6,7 @@
 #include <iosfwd>
 
 namespace sq {
+class QueryEngine;
 struct Result;
 
 struct RuleLabel {
@@ -19,5 +20,6 @@ using LabelVisitor = std::function<void(const RuleLabel &)>;
 void visit_rule_labels(const Result &result, const std::vector<Rule> &rules,
                        const LabelVisitor &visit);
 void print_rule_label(std::ostream &output, const RuleLabel &label);
-void print_tree(std::ostream &output, const Result &result, const std::vector<Rule> &rules = {});
+void print_tree(std::ostream &output, const Result &result, const std::vector<Rule> &rules = {},
+                QueryEngine *engine = nullptr);
 } // namespace sq

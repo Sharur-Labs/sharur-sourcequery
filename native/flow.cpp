@@ -78,22 +78,16 @@ public:
     }
   }
 
-  Flow make_flow(int position, const Argument &argument, std::size_t alias) const {
-    return {parameter(position), &argument, alias_names(alias)};
+  void alias_assignments(std::size_t alias, std::vector<const Assignment *> &assignments) const {
+    assignments.resize(aliases_[alias].length);
+    for (auto item = assignments.rbegin(); item != assignments.rend(); ++item) {
+      const auto &step = aliases_[alias];
+      *item = step.assignment;
+      alias = step.previous;
+    }
   }
 
   Parameter const *parameter(int position) const { return parameters_.at(position); }
-
-  Names alias_names(std::size_t alias) const {
-    Names via;
-    via.reserve(aliases_[alias].length);
-    while (alias != 0) {
-      via.push_back(aliases_[alias].assignment->name);
-      alias = aliases_[alias].previous;
-    }
-    std::reverse(via.begin(), via.end());
-    return via;
-  }
 
   void save_aliases(Function &function, std::uint32_t last) const {
     const auto base = function.parameter_use_aliases.size();
@@ -843,9 +837,9 @@ private:
 };
 } // namespace
 
-std::vector<Flow> flows(const Function &function) {
+void visit_flows(const Function &function, const FlowVisitor &visit) {
   if (function.parameters.empty() || function.calls.empty()) {
-    return {};
+    return;
   }
   std::vector<const Argument *> arguments;
   for (const auto &call : function.calls) {
@@ -858,14 +852,28 @@ std::vector<Flow> flows(const Function &function) {
   });
 
   AssignmentWalk walk(function);
-  std::vector<Flow> result;
+  std::vector<const Assignment *> assignments;
   for (const auto *argument : arguments) {
     walk.advance(argument->offset);
     for (const auto &[position, alias] :
          walk.bindings.origins(argument->identifiers, argument->offset)) {
-      result.push_back(walk.bindings.make_flow(position, *argument, alias));
+      walk.bindings.alias_assignments(alias, assignments);
+      visit(*walk.bindings.parameter(position), *argument, assignments);
     }
   }
+}
+
+std::vector<Flow> flows(const Function &function) {
+  std::vector<Flow> result;
+  visit_flows(function, [&](const Parameter &parameter, const Argument &argument,
+                            const std::vector<const Assignment *> &assignments) {
+    Names via;
+    via.reserve(assignments.size());
+    for (const auto *assignment : assignments) {
+      via.push_back(assignment->name);
+    }
+    result.push_back({&parameter, &argument, std::move(via)});
+  });
   return result;
 }
 

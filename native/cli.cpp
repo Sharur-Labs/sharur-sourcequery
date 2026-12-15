@@ -701,9 +701,9 @@ void print_truncation(std::ostream &errors, const Result &result, std::string_vi
 
 void print_result(std::ostream &output, std::ostream &errors, const Result &result,
                   TraceFormat format, const std::vector<Rule> &rules,
-                  std::string_view label = {}) {
+                  QueryEngine *engine = nullptr, std::string_view label = {}) {
   if (result.trace && format == TraceFormat::tree) {
-    print_tree(output, result, rules);
+    print_tree(output, result, rules, engine);
   } else {
     if (result.trace) {
       print_hops(output, result);
@@ -784,7 +784,7 @@ std::string query_label(std::size_t index, const PackQuery &query) {
 
 void print_pack_outcome(std::ostream &output, std::ostream &errors, const Options &options,
                         std::size_t index, const PackQuery &query, const PackOutcome &outcome,
-                        const std::vector<Rule> &rules) {
+                        const std::vector<Rule> &rules, QueryEngine &engine) {
   const auto label = query_label(index, query);
   const auto *result = std::get_if<Result>(&outcome);
   if (options.status_json) {
@@ -798,7 +798,7 @@ void print_pack_outcome(std::ostream &output, std::ostream &errors, const Option
     }
     output << "== " << label << " ==\n";
     if (result != nullptr) {
-      print_result(output, errors, *result, options.format, rules, label);
+      print_result(output, errors, *result, options.format, rules, &engine, label);
       output << "Status: " << pack_status_name(pack_status(outcome)) << " (" << result->rows.size()
              << " rows)\n";
     } else {
@@ -833,7 +833,8 @@ int print_query_pack(QueryEngine &engine, const Options &options,
   }
   run_query_pack(engine, options.bindings, queries, options.jobs.value_or(1),
                  [&](std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
-                   print_pack_outcome(output, errors, options, index, query, outcome, rules);
+                   print_pack_outcome(output, errors, options, index, query, outcome, rules,
+                                      engine);
                    const auto status = pack_status(outcome);
                    failed = failed || status == PackStatus::error ||
                             (options.strict && status == PackStatus::truncated);
@@ -935,17 +936,17 @@ public:
   }
 
   void render(std::string_view sql, const Result &result, std::ostream &errors,
-              TraceFormat format, const std::vector<Rule> &rules) {
+              TraceFormat format, const std::vector<Rule> &rules, QueryEngine &engine) {
     if (result.truncated || sql.size() > 2048 ||
         (result.builtin == Builtin::none &&
          !query_syntax::keyword(query_syntax::Lexer(sql).next(), "OVERVIEW"))) {
-      print_result(output_, errors, result, format, rules);
+      print_result(output_, errors, result, format, rules, &engine);
       return;
     }
     streamed_ = false;
     reset_buffer();
     std::ostream buffer(this);
-    print_result(buffer, errors, result, format, rules);
+    print_result(buffer, errors, result, format, rules, &engine);
     const std::string_view text(pbase(), static_cast<std::size_t>(pptr() - pbase()));
     output_ << text;
     if (!streamed_ && buffer && output_) {
@@ -984,7 +985,7 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
   const auto execute = [&](std::string_view sql) {
     if (!empty_sql(sql) && !replies.replay(sql)) {
       try {
-        replies.render(sql, engine->query(sql, bindings), errors, format, rules);
+        replies.render(sql, engine->query(sql, bindings), errors, format, rules, *engine);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -1167,7 +1168,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     auto engine = std::make_unique<QueryEngine>(discover(root, errors, &rules));
     if (standalone) {
       print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
-                   options.format, rules);
+                   options.format, rules, engine.get());
       return 0;
     }
     return shell(std::move(engine), root, options.bindings, options.format, std::move(rules), input,

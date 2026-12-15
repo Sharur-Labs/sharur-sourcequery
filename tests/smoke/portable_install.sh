@@ -9,6 +9,8 @@ cd sourcequery-v*-linux-*
 version=$(sq --version)
 [[ $version == "sourcequery "* ]]
 sq examples/forwarding < examples/forwarding/tour.sql | grep -F frame.js >/dev/null
+sq examples/forwarding -q "TRACE PARAMETER 'person' IN 'addSalutation'" |
+  grep -F 'from greet argument 1: recipient at compose.js:5:26' >/dev/null
 sq examples/agenda -q "TRACE PARAMETER 'title' IN 'buildCard'" --strict --status-json |
   grep -F '"rule":"caption-sequence"' >/dev/null
 sq examples/lifecycle --pack examples/lifecycle/tour.sql --strict --status-json |

@@ -4,10 +4,12 @@
 #include "flow.hpp"
 #include "parser.hpp"
 #include "trace.hpp"
+#include "varint.hpp"
 
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -139,6 +141,8 @@ CREATE INDEX parameter_uses_by_parameter ON parameter_uses(parameter_id);
 constexpr std::size_t max_rows = 1'000;
 constexpr std::size_t max_result_bytes = std::size_t{8} * 1024 * 1024;
 constexpr int max_value_bytes = 4 * 1024 * 1024;
+// Keep enough UTF-8 bytes for the tree's 120-character preview.
+constexpr int trace_caller_preview_bytes = 4 * 120;
 constexpr int step_interval = 1'000;
 constexpr int max_step_checks = 10'000;
 constexpr auto query_seconds = std::chrono::seconds(2);
@@ -217,13 +221,18 @@ std::int64_t insert(sqlite3_stmt *statement, const Values &...values) {
   return sqlite3_last_insert_rowid(db);
 }
 
-std::string alias_path(const Names &names) {
+std::string alias_path(const std::vector<const Assignment *> &assignments, Blob &sites) {
   std::string path;
-  for (const auto &name : names) {
+  sites.clear();
+  for (const auto *assignment : assignments) {
     if (!path.empty()) {
       path += " -> ";
     }
-    path += name;
+    path += assignment->name;
+    std::array<char, 2 * detail::max_varint_bytes> position{};
+    auto *end = detail::encode_varint(position.data(), static_cast<std::uint32_t>(assignment->line));
+    end = detail::encode_varint(end, static_cast<std::uint32_t>(assignment->column));
+    sites.insert(sites.end(), position.data(), end);
   }
   return path;
 }
@@ -269,6 +278,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
                                         "column, offset) VALUES (?, ?, ?, ?, ?, ?)");
   const auto add_flow =
       prepare(db, "INSERT INTO _flow_edges(parameter_id, argument_id, via) VALUES (?, ?, ?)");
+  const auto add_alias_sites = prepare(db, "INSERT INTO _trace_alias_sites VALUES (?, ?)");
   const auto add_use = prepare(db, "INSERT INTO parameter_uses(parameter_id, argument_id, line, "
                                    "column, via) VALUES (?, ?, ?, ?, ?)");
   const auto add_link = prepare(
@@ -280,6 +290,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
   // insertion order, so no repository-wide map or vector of links is needed.
   std::int64_t parameter_count = 0;
   std::int64_t argument_count = 0;
+  Blob alias_sites;
 
   for (auto &file : files) {
     auto &count = totals[file.language];
@@ -323,10 +334,15 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
           retain_argument_prefix(argument);
         }
       }
-      for (const auto &flow : flows(function)) {
-        const auto parameter_id = first_parameter_id + (flow.parameter - parameters);
-        insert(add_flow.get(), parameter_id, argument_ids.at(flow.argument), alias_path(flow.via));
-      }
+      visit_flows(function, [&](const Parameter &parameter, const Argument &argument,
+                                const std::vector<const Assignment *> &assignments) {
+        const auto parameter_id = first_parameter_id + (&parameter - parameters);
+        const auto via = alias_path(assignments, alias_sites);
+        const auto flow_id = insert(add_flow.get(), parameter_id, argument_ids.at(&argument), via);
+        if (!alias_sites.empty()) {
+          insert(add_alias_sites.get(), flow_id, alias_sites);
+        }
+      });
       // Materialize one path at a time. A long series of assignments can
       // have many shared prefixes and quadratic total path text.
       std::vector<std::uint32_t> path;
@@ -499,7 +515,20 @@ std::size_t value_size(sqlite3_stmt *statement, int column) {
   return 8;
 }
 
-constexpr int trace_columns = 6;
+constexpr int trace_columns = 12;
+
+std::vector<SourcePosition> read_alias_sites(sqlite3_stmt *statement, int column) {
+  const auto *cursor = static_cast<const char *>(sqlite3_column_blob(statement, column));
+  if (cursor == nullptr) {
+    return {};
+  }
+  const auto *end = cursor + sqlite3_column_bytes(statement, column);
+  std::vector<SourcePosition> sites;
+  while (cursor != end) {
+    sites.push_back({detail::decode_varint(cursor), detail::decode_varint(cursor)});
+  }
+  return sites;
+}
 
 TraceRow read_trace_row(sqlite3_stmt *statement, int column) {
   return {sqlite3_column_int64(statement, column),
@@ -507,7 +536,13 @@ TraceRow read_trace_row(sqlite3_stmt *statement, int column) {
           sqlite3_column_int64(statement, column + 2),
           sqlite3_column_int64(statement, column + 3),
           std::get<std::string>(read_value(statement, column + 4)),
-          std::get<std::string>(read_value(statement, column + 5))};
+          std::get<std::string>(read_value(statement, column + 5)),
+          sqlite3_column_int64(statement, column + 6),
+          sqlite3_column_int64(statement, column + 7),
+          sqlite3_column_int64(statement, column + 8),
+          sqlite3_column_int64(statement, column + 9),
+          sqlite3_column_int64(statement, column + 10),
+          read_alias_sites(statement, column + 11)};
 }
 
 void reset_statement(sqlite3_stmt *statement) {
@@ -605,6 +640,7 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
 
 struct QueryEngine::NavigationCache {
   StatementCache statements;
+  Statement trace_callers{nullptr, sqlite3_finalize};
 };
 
 struct QueryEngine::OverviewOffsets {
@@ -852,6 +888,9 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_sh
     }
     execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
     execute(db_, index_schema);
+    // The flow edge rowid identifies a sparse entry only when it has aliases.
+    execute(db_, "CREATE TABLE _trace_alias_sites (flow_id INTEGER PRIMARY KEY, "
+                 "positions BLOB NOT NULL);");
     load_index(db_, files);
     overview_offsets_ = std::make_shared<OverviewOffsets>(files);
     lifetime_->files = std::move(files);
@@ -914,6 +953,58 @@ Result QueryEngine::navigate(std::string_view sql, const Bindings &parameters, b
   // can exceed the per-value limit on user-supplied SQL.
   const IndexedValueLimit indexed_values(db_);
   return run_query(db_, sql, parameters, trace, &navigation_cache_->statements);
+}
+
+std::vector<TraceCallerSite> QueryEngine::trace_callers(std::int64_t origin_id) {
+  if (origin_id <= 0) {
+    return {};
+  }
+  if (!navigation_cache_) {
+    navigation_cache_ = std::make_unique<NavigationCache>();
+  }
+  const IndexedValueLimit indexed_values(db_);
+  auto &cached = navigation_cache_->trace_callers;
+  if (!cached) {
+    cached = prepare_query(db_, R"sql(
+SELECT definition.name, file.path, argument.position,
+       COALESCE(CAST(substr(CAST(argument.text AS BLOB), 1, ?2) AS TEXT), ''),
+       argument.line, argument.column
+FROM argument_links AS link INDEXED BY argument_links_by_target
+CROSS JOIN arguments AS argument ON argument.id = link.argument_id
+CROSS JOIN calls AS call ON call.id = argument.call_id
+CROSS JOIN functions AS definition ON definition.id = call.function_id
+CROSS JOIN files AS file ON file.id = definition.file_id
+WHERE link.target_parameter_id = ?1 AND link.status = 'resolved'
+ORDER BY file.path, call.line, call.column, argument.position, argument.id
+)sql");
+  }
+  const std::unique_ptr<sqlite3_stmt, decltype(&reset_statement)> statement(cached.get(),
+                                                                          reset_statement);
+  bind_value(statement.get(), 1, origin_id);
+  bind_value(statement.get(), 2, trace_caller_preview_bytes + 1);
+
+  std::vector<TraceCallerSite> callers;
+  for (int code = sqlite3_step(statement.get()); code != SQLITE_DONE;
+       code = sqlite3_step(statement.get())) {
+    if (code != SQLITE_ROW) {
+      fail(db_, code);
+    }
+    auto preview = std::get<std::string>(read_value(statement.get(), 3));
+    if (preview.size() > trace_caller_preview_bytes) {
+      auto end = static_cast<std::size_t>(trace_caller_preview_bytes);
+      while (end > 0 && (static_cast<unsigned char>(preview[end]) & 0xc0) == 0x80) {
+        --end;
+      }
+      preview.resize(end);
+      preview += "…";
+    }
+    callers.push_back({std::get<std::string>(read_value(statement.get(), 0)),
+                       std::get<std::string>(read_value(statement.get(), 1)),
+                       sqlite3_column_int64(statement.get(), 2), std::move(preview),
+                       sqlite3_column_int64(statement.get(), 4),
+                       sqlite3_column_int64(statement.get(), 5)});
+  }
+  return callers;
 }
 
 detail::CompletionMatches QueryEngine::completion_names(detail::CompletionName kind,

@@ -39,6 +39,7 @@ from benchmark_v02 import (
     READY,
     STEPS,
     compare,
+    compare_trace,
     make_corpus,
     marker,
     measure,
@@ -360,7 +361,8 @@ def main():
             output = outputs[(mode, workload)][label]
             if baseline is not None and label != "baseline":
                 try:
-                    compare(f"{mode} {workload} ({label}) parity", baseline, output)
+                    check = compare_trace if "trace" in workload else compare
+                    check(f"{mode} {workload} ({label}) parity", baseline, output)
                 except RuntimeError as error:
                     failures.setdefault(f"{mode} {workload} ({label}) parity", str(error))
             times = [sample["seconds"] * 1000 for sample in data]

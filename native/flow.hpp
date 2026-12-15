@@ -25,6 +25,10 @@ struct Link {
 };
 // Returned pointers belong to the unmodified input records.
 std::vector<Flow> flows(const Function &function);
+// The alias chain is in origin-to-argument order and valid during the callback.
+using FlowVisitor = std::function<void(const Parameter &, const Argument &,
+                                       const std::vector<const Assignment *> &)>;
+void visit_flows(const Function &function, const FlowVisitor &visit);
 struct ReferenceSite {
   std::string_view name;
   ByteOffset offset;

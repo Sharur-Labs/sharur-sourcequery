@@ -9,9 +9,9 @@
 namespace {
 using Int = std::int64_t;
 
-std::string render(const sq::Result &result) {
+std::string render(const sq::Result &result, sq::QueryEngine *engine = nullptr) {
   std::ostringstream output;
-  sq::print_tree(output, result);
+  sq::print_tree(output, result, {}, engine);
   return output.str();
 }
 
@@ -144,15 +144,81 @@ def handle(a, b):
   const auto result = engine.query("TRACE PARAMETER 'x' IN 'greet' TO 'paint'");
 
   EXPECT_EQ(render(result), R"(app.py:1:1 greet(x)
+   parameter x at app.py:1:11
 ├─ … [earlier hops omitted] handle
 │  └─ paint ← argument 1: a+b [unresolved]
 │     at app.py:5:5
+│     argument at app.py:5:11
 │     path app.py:2:5[argument 1] -> app.py:5:5[argument 1]
 └─ … [earlier hops omitted] handle
    └─ paint ← argument 1: a+b [unresolved]
       at app.py:5:5
+      argument at app.py:5:11
       path app.py:2:5[argument 2] -> app.py:5:5[argument 1]
 )");
+}
+
+TEST(NativeTree, ShowsIncomingArgumentsOnceAboveOutgoingBranches) {
+  const auto source = R"(function compose(field) {
+    show("title", field.value);
+    show("subtitle", "Preview");
+}
+function show(kind, text) {
+    draw(text);
+    log(text);
+}
+)";
+  sq::QueryEngine engine({sq::parse_file("app.js", source, "javascript")});
+  const auto result = engine.query("TRACE PARAMETER 'text' IN 'show'");
+  EXPECT_EQ(result.rows.size(), 2U);
+  EXPECT_EQ(render(result, &engine), R"(app.js:5:1 show(text)
+   parameter text at app.js:5:21
+   from compose argument 2: field.value at app.js:2:19
+   from compose argument 2: "Preview" at app.js:3:22
+├─ draw ← argument 1: text [unresolved]
+│  at app.js:6:5
+│  argument at app.js:6:10
+└─ log ← argument 1: text [unresolved]
+   at app.js:7:5
+   argument at app.js:7:9
+)");
+}
+
+TEST(NativeTree, ShowsDeclarationsAssignmentsAndArgumentsOnSeparateLines) {
+  const auto source = R"(def compose(
+    item
+):
+    first = item
+    second = first
+    heading(
+        second
+    )
+
+def heading(
+    value
+):
+    return value
+)";
+  sq::QueryEngine engine({sq::parse_file("layout.py", source, "python")});
+  const auto result = engine.query("TRACE PARAMETER 'item' IN 'compose'");
+  EXPECT_EQ(render(result), R"(layout.py:1:1 compose(item)
+   parameter item at layout.py:2:5
+└─ layout.py:11 heading(value) ← argument 1: second [terminal]
+   at layout.py:6:5  via first -> second
+   assigned first at layout.py:4:5
+   assigned second at layout.py:5:5
+   argument at layout.py:7:9 → parameter value at layout.py:11:5
+)");
+}
+
+TEST(NativeTree, KeepsIndexedExpressionsAndDoesNotInventMissingTargets) {
+  const auto source = R"(void show(const char **names) { print_label(names[1]); })";
+  sq::QueryEngine engine({sq::parse_file("menu.cpp", source, "cpp")});
+  const auto tree = render(engine.query("TRACE PARAMETER 'names' IN 'show'"));
+  EXPECT_NE(tree.find("parameter names at menu.cpp:1:24"), std::string::npos) << tree;
+  EXPECT_NE(tree.find("argument 1: names[1] [unresolved]"), std::string::npos) << tree;
+  EXPECT_NE(tree.find("argument at menu.cpp:1:45\n"), std::string::npos) << tree;
+  EXPECT_EQ(tree.find("→ parameter"), std::string::npos) << tree;
 }
 
 TEST(NativeTree, RendersDeepBranches) {

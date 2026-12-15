@@ -156,7 +156,8 @@ std::string trace_sql(const Bindings &bindings) {
 origin AS (
     SELECT parameter.id, file.path, definition.name AS function_name,
            definition.line, definition.column, parameter.name AS parameter_name,
-           parameter.position)sql";
+           parameter.position, parameter.line AS parameter_line,
+           parameter.column AS parameter_column)sql";
   sql += origin;
   if (scope_function) {
     sql += " AND definition.name = :function_name";
@@ -222,7 +223,11 @@ SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_func
            ELSE 'resolved'
        END AS status,
        walk.breadcrumbs,
-       origin.id, origin.line, origin.column, step_call.column, walk.argument_path, walk.parent_chain
+       origin.id, origin.line, origin.column, step_call.column, walk.argument_path, walk.parent_chain,
+       origin.parameter_line, origin.parameter_column, argument.line, argument.column, target.column,
+       CASE WHEN edge.via <> '' THEN (
+           SELECT positions FROM _trace_alias_sites WHERE flow_id = edge.rowid
+       ) END
 FROM walk
 CROSS JOIN arguments AS argument ON argument.id = walk.argument_id
 CROSS JOIN calls AS step_call ON step_call.id = argument.call_id

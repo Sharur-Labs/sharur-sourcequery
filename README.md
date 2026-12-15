@@ -19,20 +19,27 @@ Use Alt+Up and Alt+Down to recall queries for the current example.
 Try `OVERVIEW;` for function signatures, `OVERVIEW SUMMARY;` for language
 totals, or `LOCATE ':name';` for the places a parameter is used.
 
-The playground starts with **Parameter forwarding**. The first query follows
-`name` from `greet` through two calls. Select a file location in the result
-to jump to the source.
+Choose **Parameter forwarding** to follow `name` from `greet` through two
+calls. Select a file location in the result to jump to the source.
 
 ```sql
 TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
 ```
 
+The v0.2 CLI shows where each parameter is declared, where a local alias
+is assigned and which argument reaches the next function.
+
 ```text
 compose.js:3:1 greet(name)
+   parameter name at compose.js:3:16
 └─ salutation.js:3 addSalutation(person) ← argument 1: recipient [resolved]
    at compose.js:5:12  via recipient
+   assigned recipient at compose.js:4:11
+   argument at compose.js:5:26 → parameter person at salutation.js:3:31
    └─ frame.js:1 frame(text) ← argument 1: message [terminal]
       at salutation.js:5:12  via message
+      assigned message at salutation.js:4:11
+      argument at salutation.js:5:18 → parameter text at frame.js:1:23
 ```
 
 Change `'compose.js'` to `'preview.js'` and select **Run query** to see the

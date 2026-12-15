@@ -117,10 +117,134 @@ TEST(NativeSql, TraceSupportsCaseCommentsBindingsAndFileSelection) {
   EXPECT_EQ(route.origin_line, 2);
   EXPECT_EQ(route.origin_column, 1);
   EXPECT_EQ(route.call_column, 5);
+  EXPECT_EQ(route.origin_parameter_line, 2);
+  EXPECT_EQ(route.origin_parameter_column, 13);
+  EXPECT_EQ(route.argument_line, 4);
+  EXPECT_EQ(route.argument_column, 13);
+  EXPECT_EQ(route.target_parameter_column, 13);
   EXPECT_EQ(route.argument_path.find('/'), std::string::npos);
   EXPECT_TRUE(route.parent_chain.empty());
   EXPECT_TRUE(engine.query("TRACE PARAMETER 'title' FILE './app.py';").rows.empty());
   EXPECT_TRUE(engine.query("TRACE PARAMETER 'title''; SELECT 1; --';").rows.empty());
+}
+
+TEST(NativeSql, TraceKeepsTheAssignmentSitesForTheSelectedAliasPath) {
+  // Start beyond the one-byte coordinate range of the compact index encoding.
+  const auto source = std::string(128, '\n') + R"py(def present(
+    title,
+):
+    label = title
+    first = label
+    label = first
+    display(
+        label,
+        label + title,
+    )
+
+
+def display(
+  first,
+    second,
+):
+    print(first, second)
+)py";
+  QueryEngine engine({sq::parse_file("app.py", source, "python")});
+  const auto result = engine.query("TRACE PARAMETER 'title' IN 'present' TO 'display'");
+
+  ASSERT_EQ(result.rows.size(), 2U);
+  ASSERT_EQ(result.trace_rows.size(), 2U);
+  EXPECT_EQ(result.columns.size(), 19U);
+  EXPECT_EQ(std::get<std::string>(result.rows[0][8]), "label -> first -> label");
+  EXPECT_EQ(std::get<std::int64_t>(result.rows[0][12]), 135);
+  EXPECT_EQ(std::get<std::int64_t>(result.rows[0][16]), 142);
+  const auto &aliased = result.trace_rows[0];
+  EXPECT_EQ(aliased.origin_line, 129);
+  EXPECT_EQ(aliased.origin_column, 1);
+  EXPECT_EQ(aliased.origin_parameter_line, 130);
+  EXPECT_EQ(aliased.origin_parameter_column, 5);
+  EXPECT_EQ(aliased.call_column, 5);
+  EXPECT_EQ(aliased.argument_line, 136);
+  EXPECT_EQ(aliased.argument_column, 9);
+  EXPECT_EQ(aliased.target_parameter_column, 3);
+  ASSERT_EQ(aliased.alias_sites.size(), 3U);
+  EXPECT_EQ(aliased.alias_sites[0].line, 132);
+  EXPECT_EQ(aliased.alias_sites[1].line, 133);
+  EXPECT_EQ(aliased.alias_sites[2].line, 134);
+  for (const auto &site : aliased.alias_sites) {
+    EXPECT_EQ(site.column, 5);
+  }
+
+  EXPECT_TRUE(std::get<std::string>(result.rows[1][8]).empty());
+  EXPECT_EQ(std::get<std::int64_t>(result.rows[1][16]), 143);
+  const auto &direct = result.trace_rows[1];
+  EXPECT_EQ(direct.argument_line, 137);
+  EXPECT_EQ(direct.argument_column, 9);
+  EXPECT_EQ(direct.target_parameter_column, 5);
+  EXPECT_TRUE(direct.alias_sites.empty());
+}
+
+TEST(NativeSql, TraceCallersUsesTheExactOriginAndExistingResolvedLinks) {
+  QueryEngine engine({
+      sq::parse_file("callers.py", R"py(from app import present
+def show():
+    present(
+        "Hello",
+        style="italic",
+    )
+    present(title="Again")
+    missing(title="ignored")
+)py", "python"),
+      sq::parse_file("other.py", "def present(title):\n    print(title)\n", "python"),
+      sq::parse_file("app.py", R"py(def present(title, style='plain'):
+    if style:
+        present(title)
+    print(title)
+)py", "python"),
+  });
+  const auto trace = engine.query("TRACE PARAMETER 'title' IN 'present' FILE 'app.py' TO 'print'");
+  ASSERT_EQ(trace.rows.size(), 1U);
+  ASSERT_EQ(trace.trace_rows.size(), 1U);
+  const auto callers = engine.trace_callers(trace.trace_rows.front().origin_id);
+  ASSERT_EQ(callers.size(), 3U);
+  EXPECT_EQ(callers[0].function_name, "present");
+  EXPECT_EQ(callers[0].path, "app.py");
+  EXPECT_EQ(callers[0].argument_position, 1);
+  EXPECT_EQ(callers[0].argument_preview, "title");
+  EXPECT_EQ(callers[0].argument_line, 3);
+  EXPECT_EQ(callers[0].argument_column, 17);
+  EXPECT_EQ(callers[1].function_name, "show");
+  EXPECT_EQ(callers[1].path, "callers.py");
+  EXPECT_EQ(callers[1].argument_position, 1);
+  EXPECT_EQ(callers[1].argument_preview, "\"Hello\"");
+  EXPECT_EQ(callers[1].argument_line, 4);
+  EXPECT_EQ(callers[1].argument_column, 9);
+  EXPECT_EQ(callers[2].argument_preview, "title=\"Again\"");
+  EXPECT_EQ(callers[2].argument_line, 7);
+
+  const auto other = engine.query("TRACE PARAMETER 'title' IN 'present' FILE 'other.py'");
+  ASSERT_EQ(other.trace_rows.size(), 1U);
+  EXPECT_TRUE(engine.trace_callers(other.trace_rows.front().origin_id).empty());
+}
+
+TEST(NativeSql, TraceCallersKeepsEverySiteAndClipsArgumentPreviewsAtUtf8Boundaries) {
+  std::string callers = "def present(title):\n    print(title)\n\ndef show():\n";
+  for (int index = 0; index < 1'001; ++index) {
+    callers += "    present('caption')\n";
+  }
+  const auto prefix = "'" + std::string(478, 'x');
+  callers += "    present(" + prefix + "é" + std::string(1'000, 'y') + "')\n";
+  auto file = sq::parse_file("app.py", callers, "python");
+  file.functions.back().calls.front().arguments.front().text.clear();
+  QueryEngine engine({std::move(file)});
+  const auto trace = engine.query("TRACE PARAMETER 'title' IN 'present'");
+  ASSERT_EQ(trace.trace_rows.size(), 1U);
+  const auto sites = engine.trace_callers(trace.trace_rows.front().origin_id);
+  ASSERT_EQ(sites.size(), 1'002U);
+  EXPECT_TRUE(sites.front().argument_preview.empty());
+  EXPECT_EQ(sites[1].argument_preview, "'caption'");
+  EXPECT_EQ(sites.back().argument_preview, prefix + "…");
+  EXPECT_EQ(sites.back().argument_line, 1'006);
+  EXPECT_EQ(sites.back().argument_column, 13);
 }
 
 TEST(NativeSql, CrossFileTraceKeepsDistinctBreadcrumbsForRepeatedArguments) {
@@ -146,6 +270,10 @@ TEST(NativeSql, CrossFileTraceKeepsDistinctBreadcrumbsForRepeatedArguments) {
     EXPECT_EQ(route.origin_line, 2);
     EXPECT_EQ(route.origin_column, 1);
     EXPECT_EQ(route.call_column, 5);
+    EXPECT_EQ(route.argument_line, 2);
+    EXPECT_EQ(route.argument_column, 11);
+    EXPECT_EQ(route.target_parameter_column, 0);
+    EXPECT_TRUE(route.alias_sites.empty());
     EXPECT_EQ(route.argument_path.find(roots.trace_rows[index].argument_path + "/"), 0U);
     EXPECT_EQ(route.parent_chain, "display");
   }
