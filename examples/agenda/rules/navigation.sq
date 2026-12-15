@@ -1,0 +1,7 @@
+RULE 'agenda-entry'
+  WHEN DEFINITION = 'buildCard'
+  EMIT 'Start here to see how an agenda title becomes a card';
+
+RULE 'caption-handoff'
+  WHEN BUILTIN = 'TRACE' AND HOP = 2 AND CALLEE = 'formatCaption'
+  EMIT 'This helper adds the agenda prefix';
