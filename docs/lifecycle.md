@@ -57,7 +57,7 @@ reach the same location.
 The analysis uses syntax and a bounded model of calls and assignments.
 A path indicates a possible relationship. Runtime dispatch, complex mutation,
 unsupported expressions and partial parses can hide relationships. An empty
-search is not proof of absence. Check `OVERVIEW` and the index warnings.
+search is not proof of absence. Check `OVERVIEW SUMMARY` and the index warnings.
 The shell limits displayed results to 1,000 rows and 8 MiB. Deep recursion,
 large branching paths and work limits can also stop a walk earlier.
 

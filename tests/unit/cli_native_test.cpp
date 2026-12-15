@@ -279,10 +279,19 @@ TEST_F(NativeCliTest, NavigationWorksInOneShotAndPipedModes) {
   EXPECT_TRUE(piped.errors.empty());
   EXPECT_EQ(piped.output, single.output);
 
+  const auto overview = invoke({"-q", "OVERVIEW FILE 'compose.js'"});
+  EXPECT_EQ(overview.status, 0) << overview.errors;
+  EXPECT_NE(overview.output.find("compose.js"), std::string::npos);
+  EXPECT_NE(overview.output.find("greet"), std::string::npos);
+  EXPECT_NE(overview.output.find("(name)"), std::string::npos);
+  EXPECT_EQ(overview.output.find("preview.js"), std::string::npos);
+
   const auto help = invoke({}, ".help\n");
   EXPECT_NE(help.output.find("DEFINITIONS value [FILE value] [LIMIT n]"), std::string::npos);
   EXPECT_NE(help.output.find("CALLS TO value"), std::string::npos);
-  EXPECT_NE(help.output.find("OVERVIEW"), std::string::npos);
+  EXPECT_NE(help.output.find("OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]"),
+            std::string::npos);
+  EXPECT_NE(help.output.find("OVERVIEW SUMMARY"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, DecodesScalarsAndPreservesTextBindings) {

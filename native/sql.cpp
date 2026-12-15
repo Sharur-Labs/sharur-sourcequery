@@ -108,7 +108,8 @@ JOIN functions ON functions.id = calls.function_id
 JOIN files ON files.id = functions.file_id;)sql";
 
 constexpr const char *indexes = R"sql(
-CREATE INDEX functions_by_file ON functions(file_id);
+CREATE INDEX files_by_language ON files(language, path);
+CREATE INDEX functions_by_file ON functions(file_id, line, column);
 CREATE INDEX functions_by_name ON functions(name);
 CREATE INDEX parameters_by_name ON parameters(name);
 CREATE INDEX calls_by_function ON calls(function_id, line);

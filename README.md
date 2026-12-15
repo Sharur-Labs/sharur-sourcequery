@@ -24,10 +24,13 @@ to list shell commands. End queries with a semicolon and use `.quit` to exit.
 
 ```sql
 OVERVIEW;
-DEFINITIONS 'greet';
 CALLS TO 'display';
-TRACE PARAMETER 'name' IN 'greet';
+CALLS FROM 'greet' FILE 'js/greetings.js';
+TRACE PARAMETER 'name' IN 'greet' FILE 'js/greetings.js';
 ```
+
+`OVERVIEW` lists indexed paths with function and parameter names. Use
+`OVERVIEW SUMMARY` for counts by language.
 
 The trace shows where `greet(name)` assigns `name` to `label` and passes
 that alias into `display(label)`. Run one statement with `-q`, or

@@ -80,14 +80,36 @@ semicolon or continue it over multiple lines. You can run one statement with
 build/sourcequery examples/greetings < examples/greetings/navigation.sql
 ```
 
-Use `OVERVIEW` to see which languages were indexed and how many files,
-definitions, call sites and files with parse errors each language has.
-The forwarding example has four JavaScript files, four definitions,
-three call sites and no files with parse errors.
+`OVERVIEW` lists the indexed files and their function signatures. Each
+definition has one row with its path, language, line, byte column, name
+and parameter names in declaration order. `()` identifies a function with
+no indexed parameters. A file with no indexed definitions has one row with
+its path and language and `NULL` values for the definition fields. Rows are
+ordered by path, line and byte column.
+
+```text
+OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]
+OVERVIEW SUMMARY
+```
+
+`LANGUAGE` and `FILE` match the exact indexed language and index-relative
+path. `LIMIT` bounds the number of rows, and `OFFSET` skips rows after
+filtering and ordering. Both accept nonnegative integers. The engine caps
+each result at 1,000 rows and 8 MiB. For example, page with `OVERVIEW LIMIT
+100` and then `OVERVIEW LIMIT 100 OFFSET 100` against the same index.
+
+With `examples/forwarding` open, `OVERVIEW FILE 'compose.js';` lists `greet`
+with parameter `(name)`. Use those values in the next query.
 
 ```sql
-OVERVIEW;
+OVERVIEW FILE 'compose.js';
+TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
 ```
+
+`OVERVIEW SUMMARY` shows the file, definition, call-site and parse-error
+file counts for each indexed language. The forwarding example has four
+JavaScript files, four definitions, three call sites and no files with
+parse errors.
 
 These commands accept the same single-quoted values and named text bindings
 as `TRACE`.
@@ -109,6 +131,7 @@ and `salutation.js`. `CALLS FROM` selects call sites by the exact name of
 their enclosing function. `CALLS FROM 'greet' FILE 'compose.js';` returns
 the call to `addSalutation` at `compose.js:5:12`. Both forms return one
 row per call site, even for calls with no arguments or several arguments.
+`CALL TO` and `CALL FROM` are aliases for their plural forms.
 Each row has the path, line and byte column of the call, its caller and
 its written callee expression. A query for `console.log` matches that
 spelling in the greetings example. A query for `log` returns no matches.
