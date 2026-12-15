@@ -26,6 +26,7 @@ std::vector<SourceFile> files() {
                      {{"label", {"title"}, 50, 0}},
                      true,
                      false,
+                     false,
                      {},
                      {}};
   const Argument combined{"left + right", 1, 2, 11, 42, {"left", "right"}};
@@ -37,6 +38,7 @@ std::vector<SourceFile> files() {
                         {{"print", 2, 5, {combined}}},
                         {},
                         true,
+                        false,
                         false,
                         {},
                         {}};
@@ -152,6 +154,7 @@ TEST(NativeSql, TraceMetadataKeepsAncestorsForDownstreamMatches) {
                                   {{"format", 4, 5, {text}}},
                                   {},
                                   true,
+                                  false,
                                   false,
                                   {},
                                   {}});
@@ -323,12 +326,12 @@ SELECT zeroblob(3100000), zeroblob(3100000), zeroblob(3100000);
 
 TEST(NativeSql, LocatesContainingFunctionsAndExplicitCallsWithArguments) {
   const std::string path = "src/layout's.py";
-  const Function outer{"outer", 1, 1, 6, {}, {}, {}, true, false, {}, {}};
+  const Function outer{"outer", 1, 1, 6, {}, {}, {}, true, false, false, {}, {}};
   const Argument first{"title", 1, 4, 14, 42, {"title"}};
   const Argument second{"subtitle", 2, 4, 21, 49, {"subtitle"}};
   const Function inner{
       "inner", 2,     5,     4,  {}, {{"draw", 4, 9, {first, second}}, {"finish", 4, 32, {}}},
-      {},      false, false, {}, {}};
+      {},      false, false, false, {}, {}};
   QueryEngine engine({{path, "python", {outer, inner}, false, {}, {}}});
   const auto result = engine.query("/* exact location */ LOCATE 'src/layout''s.py' LiNe 4;");
 
