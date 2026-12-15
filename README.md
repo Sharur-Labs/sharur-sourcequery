@@ -8,18 +8,15 @@ and [Ruby, including Rails application code](docs/languages/rails.md).
 
 ## Live demo
 
-[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Sharur-Labs/sharur-sourcequery/tree/sharur-sq/v02-integration?quickstart=1)
+[**Open the Sourcequery playground →**](https://sharur.ai/projects/sourcequery/)
 
-The Codespace builds the v0.2 CLI and opens the editable forwarding tour.
-Once it finishes setting up, run this in the terminal. For a local v0.2
-checkout, [build from source](docs/install.md#build-from-source) first.
+Try `sq` in your browser without a sign-in, install or compute credits.
+The C++ engine runs locally using WebAssembly. The examples, edits and
+queries stay in your tab. Reloading the page clears edits.
 
-```sh
-build/sourcequery examples/forwarding
-```
-
-Paste this at the `sourcequery>` prompt to follow `name` through two calls
-and the intervening aliases.
+The playground starts with **Parameter forwarding**. The first query follows
+`name` from `greet` through two calls. Select a file location in the result
+to jump to the source.
 
 ```sql
 TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
@@ -33,9 +30,12 @@ compose.js:3:1 greet(name)
       at salutation.js:5:12  via message
 ```
 
-Change `'compose.js'` to `'preview.js'` to trace the other `greet` function,
-which calls `frame` directly. Type `.quit` to return to the terminal. Edit
-[the tour](examples/forwarding/tour.sql) and rerun it with this command.
+Change `'compose.js'` to `'preview.js'` and select **Run query** to see the
+shorter path. Switch to **Agenda labels** to edit a rule in `navigation.sq`,
+or use **Try a query** to explore the current example.
+
+To run the same [forwarding tour](examples/forwarding/tour.sql) from
+a [local build](docs/install.md#build-from-source), use the CLI.
 
 ```sh
 build/sourcequery examples/forwarding --pack examples/forwarding/tour.sql
