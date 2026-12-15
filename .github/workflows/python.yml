@@ -25,7 +25,9 @@ jobs:
         run: |
           MAKEFLAGS=-j2 python -m pip wheel --no-deps . -w "$RUNNER_TEMP/wheels"
           python -m pip install "$RUNNER_TEMP"/wheels/*.whl
-      - name: Test the installed package
+      - name: Test the installed package from the checkout
+        run: python -m unittest discover -s tests/python
+      - name: Test the installed package outside the checkout
         run: |
           cd "$RUNNER_TEMP"
           python -m unittest discover -s "$GITHUB_WORKSPACE/tests/python"

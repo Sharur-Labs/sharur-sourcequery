@@ -13,13 +13,20 @@ python3 -m venv .venv
 python -m pip install .
 ```
 
-Run these commands from the checkout. The installed package is available
-from any working directory when the virtual environment is active.
+Run these commands from the checkout. With the virtual environment
+active, you can import the package from the checkout or any other
+working directory.
 The build downloads and verifies the pinned Tree-sitter sources and links
 against SQLite. To build a wheel for another environment with the same
 CPython ABI, platform and native runtime libraries, run
 `python -m pip wheel --no-deps . -w dist`. For local development,
-`make python PYTHON=python` builds the extension next to the Python code.
+`make python PYTHON=python` builds the extension in `python/sourcequery`.
+Set `PYTHONPATH=python` when running the package directly from the checkout.
+
+```sh
+make python PYTHON=python
+PYTHONPATH=python python -m unittest discover -s tests/python
+```
 
 ## Query an index
 
