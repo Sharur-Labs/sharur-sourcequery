@@ -94,6 +94,11 @@ struct ReturnValue {
   BranchPath branches;
   ByteOffset end_offset = 0;
 };
+// Each alias step refers to an assignment in its own function. A one-based
+// parent index shares the prefix across uses without copying path strings.
+struct ParameterAlias {
+  std::uint32_t assignment, previous;
+};
 struct ParameterUse {
   std::uint32_t parameter; // zero-based index within the enclosing function
   int line, column;
@@ -113,7 +118,7 @@ struct Function {
   Names exports;                         // JS/TS exported names including default
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
   std::vector<ParameterUse> parameter_uses = {}; // NOLINT(readability-redundant-member-init)
-  std::vector<Names> parameter_use_aliases = {}; // NOLINT(readability-redundant-member-init)
+  std::vector<ParameterAlias> parameter_use_aliases = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding

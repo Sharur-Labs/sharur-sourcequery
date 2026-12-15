@@ -1,3 +1,4 @@
+#include "flow.hpp"
 #include "parser.hpp"
 #include "sql.hpp"
 
@@ -7,6 +8,66 @@ namespace {
 using Number = std::int64_t;
 using sq::Value;
 using Rows = std::vector<std::vector<Value>>;
+
+TEST(ParameterUses, AppendingReferencesKeepsEarlierAliasPaths) {
+  sq::Function function;
+  function.name = "publish";
+  function.parameters.push_back({"title", 1, 1, 1});
+  function.assignments.push_back({"first", {"title"}, 10});
+  function.assignments.push_back({"second", {"first"}, 20});
+  sq::resolve_parameter_uses(function, {{"first", 15, 2, 1}}, {});
+  sq::resolve_parameter_uses(function, {{"second", 25, 3, 1}, {"title", 26, 3, 9}}, {});
+  sq::QueryEngine engine({{"card.js", "javascript", {function}, false, {}, {}}});
+  const auto result = engine.query("LOCATE 'title'");
+  ASSERT_EQ(result.rows.size(), 3U);
+  EXPECT_EQ(result.rows[0].back(), Value{"first"});
+  EXPECT_EQ(result.rows[1].back(), Value{"first -> second"});
+  EXPECT_EQ(result.rows[2].back(), Value{""});
+}
+
+TEST(ParameterUses, SharesAliasPrefixesAcrossUsesAndPreservesOrderAfterCopy) {
+  std::string source = "function publish(title) {\n";
+  std::string previous = "title";
+  std::string path;
+  for (int i = 0; i < 200; ++i) {
+    const auto name = "label" + std::to_string(i);
+    source += "const " + name + " = " + previous + ";\n";
+    if (i != 0) {
+      path += " -> ";
+    }
+    path += name;
+    previous = name;
+  }
+  source += "render(label199, label2, label199);\n}";
+  auto file = sq::parse_file("card.js", source, "javascript");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 1U);
+  EXPECT_EQ(file.functions.front().parameter_use_aliases.size(), 200U);
+  sq::QueryEngine engine({file});
+  file = {};
+  const auto result = engine.query("LOCATE 'title'");
+  ASSERT_EQ(result.rows.size(), 203U);
+  EXPECT_EQ(result.rows[200].back(), Value{path});
+  EXPECT_EQ(result.rows[201].back(), Value{"label0 -> label1 -> label2"});
+  EXPECT_EQ(result.rows[202].back(), Value{path});
+}
+
+TEST(ParameterUses, LocatesCppMethodReceiversInNestedCallExpressions) {
+  auto file = sq::parse_file("value.hpp", R"cpp(static Value build(const string &data) {
+    return make(convert(data.c_str()), data.size());
+})cpp", "cpp");
+  ASSERT_FALSE(file.has_errors);
+  sq::QueryEngine engine({std::move(file)});
+  const auto result = engine.query("LOCATE 'data'");
+  ASSERT_EQ(result.rows.size(), 2U);
+  EXPECT_EQ(result.rows[0][2], Value{Number{25}});
+  EXPECT_EQ(result.rows[1][2], Value{Number{40}});
+  for (const auto &row : result.rows) {
+    EXPECT_EQ(row[3], Value{"build"});
+    EXPECT_EQ(row[6], Value{std::monostate{}});
+  }
+  EXPECT_EQ(engine.query("CALLS FROM 'build'").rows.size(), 4U);
+}
 
 TEST(ParameterUses, LocatesExactCSharpAndJavaArguments) {
   constexpr auto source = R"code(class Page {
