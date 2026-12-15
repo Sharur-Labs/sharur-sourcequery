@@ -46,14 +46,20 @@ def exercise(browser):
         project.select_option(index=i)
         ready()
         print(page.locator("#project-name").inner_text(), flush=True)
-        for j in range(1, preset.locator("option").count()):
+        options = preset.locator("option")
+        assert options.all_text_contents() == [
+            " ".join(text.split()) for text in page.locator("#guide-examples button").all_text_contents()
+        ]
+        expect(preset).to_have_js_property("selectedIndex", -1)
+        for j in range(options.count()):
             preset.select_option(index=j)
             ready()
+            expect(preset).to_have_js_property("selectedIndex", -1)
             count += 1
         if i >= 6:
             assert output.text_content().count("greetings.") == 1
         if i == 1:
-            preset.select_option(index=1)
+            preset.select_option(index=0)
             ready()
             expect(output).to_contain_text("caption-handoff")
             page.locator('[title="rules/navigation.sq"]').click()
@@ -62,6 +68,7 @@ def exercise(browser):
             ready()
             expect(output).to_contain_text("Edited label")
 
+    assert count == 76
     page.locator("#guide").click()
     page.locator("#guide-examples button").first.click()
     ready()

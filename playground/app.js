@@ -110,7 +110,7 @@ function loadProject() {
     button.onclick = () => showFile(path);
   }
   showFile(Object.keys(draft.files)[0]);
-  preset.replaceChildren(new Option('Try a query', ''));
+  preset.replaceChildren();
   byId('guide-examples').replaceChildren();
   sample.queries.forEach(text => {
     preset.add(new Option(text.replace(/\s+/g,' '), text));
@@ -119,12 +119,14 @@ function loadProject() {
       choose(text);
     };
   });
+  // The surrounding label supplies the prompt. Leave every preset selectable.
+  preset.selectedIndex = -1;
   choose(draft.query);
 }
 project.onchange = loadProject;
 preset.onchange = () => {
   if (preset.value) choose(preset.value);
-  preset.selectedIndex = 0;
+  preset.selectedIndex = -1;
 };
 byId('reset').onclick = () => {
   if ((draft.query !== sample.queries[0] || Object.keys(draft.files).some(
