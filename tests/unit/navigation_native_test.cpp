@@ -56,6 +56,24 @@ TEST(NativeNavigation, MatchesWrittenCallsOnceWithAnyArgumentCount) {
   EXPECT_FALSE(outgoing.trace);
 }
 
+TEST(NativeNavigation, RebindsFileScopedCallsAfterLimitedAndEmptyResults) {
+  QueryEngine engine(
+      {sq::parse_file("a.js", "function alpha() { draw(); draw(); }", "javascript"),
+       sq::parse_file("empty.js", "", "javascript"),
+       sq::parse_file("b.js", "function beta() { draw(); }", "javascript")});
+
+  const auto lookup = [&](const std::string &path, Number limit) {
+    return engine.query("CALLS TO :callee FILE :path LIMIT " + std::to_string(limit),
+                        {{"callee", std::string("draw")}, {"path", path}});
+  };
+  EXPECT_EQ(lookup("a.js", 1).rows.size(), 1U);
+  EXPECT_TRUE(lookup("empty.js", 10).rows.empty());
+  const auto result = lookup("b.js", 10);
+  ASSERT_EQ(result.rows.size(), 1U);
+  EXPECT_EQ(result.rows.front().front(), Value{std::string("b.js")});
+  EXPECT_EQ(lookup("a.js", 10).rows.size(), 2U);
+}
+
 TEST(NativeNavigation, CountsEachIndexedFileDefinitionAndCallOnce) {
   QueryEngine engine(
       {sq::parse_file("greetings.py", "def show():\n    print('Hello')\n", "python"),

@@ -272,11 +272,36 @@ FROM functions AS definition
 JOIN files AS file ON file.id = definition.file_id
 WHERE definition.name = :name)sql";
 
-constexpr std::string_view calls_sql = R"sql(
-SELECT file.path, call.line, call.column, definition.name AS caller, call.callee
+constexpr std::string_view calls_sql =
+    "SELECT file.path, call.line, call.column, definition.name AS caller, call.callee\n";
+
+constexpr std::string_view calls_unscoped = R"sql(
 FROM calls AS call
 JOIN functions AS definition ON definition.id = call.function_id
 JOIN files AS file ON file.id = definition.file_id
+WHERE )sql";
+
+// The index loader inserts a file's functions together. Bound the callee
+// lookup to that function ID range, then verify each matching call's file.
+constexpr std::string_view call_file_range = R"sql(
+WITH file_range AS (
+    SELECT path, id,
+           (SELECT min(id) FROM functions WHERE file_id = files.id) AS first_id,
+           (SELECT max(id) FROM functions WHERE file_id = files.id) AS last_id
+    FROM files WHERE path = :path
+    LIMIT 1
+)
+)sql";
+
+// LIMIT 1 keeps SQLite from flattening file_range, allowing the complete
+// (callee, function_id) index range to be used for the call lookup. Unary +
+// prevents SQLite from treating the function join as another constraint on
+// the calls index and moving the range check to the later primary-key lookup.
+constexpr std::string_view calls_to_file = R"sql(
+FROM file_range AS file
+CROSS JOIN calls AS call ON call.function_id BETWEEN file.first_id AND file.last_id
+CROSS JOIN functions AS definition ON definition.id = +call.function_id
+                                  AND definition.file_id = file.id
 WHERE )sql";
 
 constexpr auto overview_sql = R"sql(
@@ -396,11 +421,17 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
     throw QueryError("Expected " + std::string(command) + " value [FILE value] [LIMIT n].");
   }
 
-  std::string sql(definitions ? definitions_sql : calls_sql);
+  const bool scoped_calls = !definitions && !calls_from && bindings.count("path") != 0;
+  std::string sql;
+  if (scoped_calls) {
+    sql = call_file_range;
+  }
+  sql += definitions ? definitions_sql : calls_sql;
   if (!definitions) {
+    sql += scoped_calls ? calls_to_file : calls_unscoped;
     sql += calls_from ? "definition.name = :name" : "call.callee = :name";
   }
-  if (bindings.count("path") != 0) {
+  if (!scoped_calls && bindings.count("path") != 0) {
     sql += " AND file.path = :path";
   }
   sql += definitions ? " ORDER BY file.path, definition.line, definition.column, definition.id"

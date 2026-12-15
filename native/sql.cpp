@@ -105,15 +105,17 @@ FROM _flow_edges
 JOIN parameters ON parameters.id = _flow_edges.parameter_id
 JOIN arguments ON arguments.id = _flow_edges.argument_id
 JOIN calls ON calls.id = arguments.call_id
-JOIN functions ON functions.id = calls.function_id
+JOIN functions ON functions.id = parameters.function_id
+              AND functions.id = calls.function_id
 JOIN files ON files.id = functions.file_id;)sql";
 
 constexpr const char *indexes = R"sql(
 CREATE INDEX functions_by_file ON functions(file_id);
-CREATE INDEX functions_by_name ON functions(name);
+CREATE INDEX functions_by_file_end ON functions(file_id, end_line);
+CREATE INDEX functions_by_name ON functions(name, file_id);
 CREATE INDEX parameters_by_name ON parameters(name);
 CREATE INDEX calls_by_function ON calls(function_id, line);
-CREATE INDEX calls_by_callee ON calls(callee);
+CREATE INDEX calls_by_callee ON calls(callee, function_id);
 CREATE INDEX argument_links_by_target ON argument_links(target_parameter_id);
 CREATE INDEX flows_by_parameter ON _flow_edges(parameter_id, argument_id);
 CREATE INDEX flows_by_argument ON _flow_edges(argument_id);
@@ -127,6 +129,7 @@ constexpr int max_step_checks = 10'000;
 constexpr auto query_seconds = std::chrono::seconds(2);
 
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+using StatementCache = std::map<std::string, Statement, std::less<>>;
 
 [[noreturn]] void fail(sqlite3 *db, int code) {
   if (code == SQLITE_INTERRUPT) {
@@ -404,15 +407,14 @@ TraceRow read_trace_row(sqlite3_stmt *statement, int column) {
           std::get<std::string>(read_value(statement, column + 5))};
 }
 
-Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, bool trace = false) {
-  std::optional<ProgressBudget> progress;
-  std::optional<TraceValueLimit> trace_value_limit;
-  if (trace) {
-    // Breadcrumbs describe the complete path and grow with each resolved hop.
-    trace_value_limit.emplace(db);
-  } else {
-    progress.emplace(db);
-  }
+void reset_statement(sqlite3_stmt *statement) {
+  // sqlite3_step already reports execution failures. Reset even after a failed
+  // or truncated statement and release the bound values before reusing it.
+  sqlite3_reset(statement);
+  sqlite3_clear_bindings(statement);
+}
+
+Statement prepare_query(sqlite3 *db, std::string_view sql) {
   const char *tail = nullptr;
   auto statement = prepare(db, sql, &tail);
   if (!statement || sqlite3_column_count(statement.get()) == 0) {
@@ -425,13 +427,38 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
   if (sqlite3_stmt_readonly(statement.get()) == 0) {
     throw QueryError("Only read-only queries are allowed.");
   }
-  bind_parameters(statement.get(), parameters);
+  return statement;
+}
 
-  const int column_count = sqlite3_column_count(statement.get()) - (trace ? trace_columns : 0);
+Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
+                 bool trace = false, StatementCache *cache = nullptr) {
+  std::optional<ProgressBudget> progress;
+  std::optional<TraceValueLimit> trace_value_limit;
+  if (trace) {
+    // Breadcrumbs describe the complete path and grow with each resolved hop.
+    trace_value_limit.emplace(db);
+  } else {
+    progress.emplace(db);
+  }
+  Statement temporary(nullptr, sqlite3_finalize);
+  std::unique_ptr<sqlite3_stmt, decltype(&reset_statement)> cached(nullptr, reset_statement);
+  if (cache == nullptr) {
+    temporary = prepare_query(db, sql);
+  } else {
+    auto entry = cache->find(sql);
+    if (entry == cache->end()) {
+      entry = cache->emplace(std::string(sql), prepare_query(db, sql)).first;
+    }
+    cached.reset(entry->second.get());
+  }
+  auto *statement = cache == nullptr ? temporary.get() : cached.get();
+  bind_parameters(statement, parameters);
+
+  const int column_count = sqlite3_column_count(statement) - (trace ? trace_columns : 0);
   Result result;
   result.trace = trace;
   for (int column = 0; column < column_count; ++column) {
-    const auto *name = sqlite3_column_name(statement.get(), column);
+    const auto *name = sqlite3_column_name(statement, column);
     if (name == nullptr) {
       fail(db, SQLITE_NOMEM);
     }
@@ -439,8 +466,8 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
   }
 
   std::size_t bytes = 0;
-  for (int code = sqlite3_step(statement.get()); code != SQLITE_DONE;
-       code = sqlite3_step(statement.get())) {
+  for (int code = sqlite3_step(statement); code != SQLITE_DONE;
+       code = sqlite3_step(statement)) {
     if (code != SQLITE_ROW) {
       fail(db, code);
     }
@@ -451,7 +478,7 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
       }
       // Reject an oversized row before copying any of its values out of SQLite.
       for (int column = 0; column < column_count; ++column) {
-        const auto size = value_size(statement.get(), column);
+        const auto size = value_size(statement, column);
         if (size > max_result_bytes - bytes) {
           result.truncated = true;
           break;
@@ -465,16 +492,20 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, 
     std::vector<Value> row;
     row.reserve(static_cast<std::size_t>(column_count));
     for (int column = 0; column < column_count; ++column) {
-      row.push_back(read_value(statement.get(), column));
+      row.push_back(read_value(statement, column));
     }
     result.rows.push_back(std::move(row));
     if (trace) {
-      result.trace_rows.push_back(read_trace_row(statement.get(), column_count));
+      result.trace_rows.push_back(read_trace_row(statement, column_count));
     }
   }
   return result;
 }
 } // namespace
+
+struct QueryEngine::NavigationCache {
+  StatementCache statements;
+};
 
 // Small indexes keep the original single-connection in-memory fast path.
 // For large repositories all readers open the same private temporary file.
@@ -692,9 +723,21 @@ std::unique_ptr<QueryEngine> QueryEngine::reader() const {
   return std::unique_ptr<QueryEngine>(new QueryEngine(ReaderTag{}, *this));
 }
 
-QueryEngine::~QueryEngine() { sqlite3_close(db_); }
+QueryEngine::~QueryEngine() {
+  navigation_cache_.reset();
+  sqlite3_close(db_);
+}
 
 std::string QueryEngine::schema() { return index_schema; }
+
+Result QueryEngine::navigate(std::string_view sql, const Bindings &parameters, bool trace) {
+  // Only generated navigation templates enter this cache. Their SQL depends
+  // on which clauses are present, and all argument values are bound separately.
+  if (!navigation_cache_) {
+    navigation_cache_ = std::make_unique<NavigationCache>();
+  }
+  return run_query(db_, sql, parameters, trace, &navigation_cache_->statements);
+}
 
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto lookup = reference(sql, parameters)) {
@@ -704,13 +747,13 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return lifetime_->run(*walk);
   }
   if (auto navigation = compile_navigation(sql, parameters)) {
-    return run_query(db_, navigation->sql, navigation->bindings);
+    return navigate(navigation->sql, navigation->bindings);
   }
   if (auto trace = compile_trace(sql, parameters)) {
-    return run_query(db_, trace->sql, trace->bindings, true);
+    return navigate(trace->sql, trace->bindings, true);
   }
   if (auto locate = compile_locate(sql, parameters)) {
-    return run_query(db_, locate->sql, locate->bindings);
+    return navigate(locate->sql, locate->bindings);
   }
   if (sql.empty()) {
     throw QueryError("Enter a query statement. Use .help in the shell to list supported statements.");
