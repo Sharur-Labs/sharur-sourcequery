@@ -21,12 +21,12 @@ RULE 'handoff' WHEN BUILTIN = 'TRACE' AND HOP <= 2 AND FANOUT >= 1
   EXPECT_TRUE(rules[1].then.empty());
   EXPECT_EQ(rules[1].message, "It's a handoff");
 
-  sq::RuleFacts definition{sq::Builtin::definitions, {}, {}, {}, "present", {}, {}};
+  sq::RuleFacts definition{sq::Builtin::definitions, {}, {}, {}, "present", {}, {}, {}, {}, {}};
   EXPECT_TRUE(sq::rule_matches(rules[0], definition));
   definition.builtin = sq::Builtin::calls_from;
   EXPECT_FALSE(sq::rule_matches(rules[0], definition));
 
-  sq::RuleFacts trace{sq::Builtin::trace, 2, 1, "terminal", "present", "show", false};
+  sq::RuleFacts trace{sq::Builtin::trace, 2, 1, "terminal", "present", "show", false, {}, {}, {}};
   EXPECT_TRUE(sq::rule_matches(rules[1], trace));
   trace.crosses_module.reset();
   EXPECT_FALSE(sq::rule_matches(rules[1], trace));
@@ -51,7 +51,7 @@ RULE 'caption handoff' WHEN BUILTIN = 'TRACE' AND CALLEE = 'present'
   EXPECT_FALSE(rule.then[0].builtin);
   EXPECT_FALSE(rule.then[1].builtin);
 
-  sq::RuleFacts facts{sq::Builtin::lifecycle, 0, {}, {}, {}, {}, {}, "parameter"};
+  sq::RuleFacts facts{sq::Builtin::lifecycle, 0, {}, {}, {}, {}, {}, "parameter", {}, {}};
   EXPECT_TRUE(sq::rule_matches(rule, facts));
   EXPECT_FALSE(sq::rule_matches(rule.then[0], facts));
   facts.kind = "assignment";

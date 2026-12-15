@@ -15,7 +15,7 @@ struct RuleFacts {
   std::optional<std::size_t> hop, fanout;
   std::string_view status, function, callee;
   std::optional<bool> crosses_module;
-  std::string_view kind{}, input{}, path{};
+  std::string_view kind, input, path;
 };
 
 struct RuleNumber {
