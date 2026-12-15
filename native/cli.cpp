@@ -48,6 +48,7 @@ Try -q "OVERVIEW" to summarize the index, or use .help in the shell.
 A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
 Use --help for the shell and --param NAME=VALUE for named bindings.
 Look up an API offline with -q "DANGEROUS 'strcpy'".
+Find uses of an exact formal parameter with -q "LOCATE ':name'".
 )";
 constexpr auto shell_help = R"(End each statement with a semicolon.
 
@@ -74,6 +75,10 @@ Use one-based UTF-8 byte positions. Omit TO to inspect all observed branches.
 DEPTH accepts 1–64 steps and defaults to 32.
 
 Additional commands
+LOCATE value
+Find exact parameter uses by source position, including local aliases and call arguments.
+Use LOCATE ':name'; LOCATE 'name'; or a named text binding such as LOCATE :parameter;
+
 LOCATE value LINE n
 Find functions containing a positive source line and arguments of calls starting there.
 Use an exact index-relative path, for example LOCATE 'py/greetings.py' LINE 7;

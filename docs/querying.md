@@ -313,6 +313,32 @@ project uses the API. An unknown name returns a coverage note.
 
 ## Look up a source location
 
+`LOCATE ':name'` and `LOCATE 'name'` find uses of the exact, case-sensitive
+formal parameter `name` across indexed functions. `LOCATE :parameter` reads
+the name from a text binding, such as `--param parameter=name`.
+
+For example, start `build/sourcequery examples/greetings` and enter
+
+```sql
+LOCATE ':name';
+```
+
+Each row gives the index-relative path, one-based source line and UTF-8 byte
+column of the identifier, its enclosing function, and the formal parameter.
+When an identifier occurs in an indexed call argument, the row includes the
+written callee and one-based argument position of the innermost call. Repeated
+identifiers in the same argument have separate rows. Reads such as conditions,
+return expressions, and use as a callee have null call and argument fields.
+`via` shows the local assignment chain when a use refers to the parameter
+through an alias. Direct references have an empty `via` field.
+
+The lookup covers recognized identifier uses in indexed function bodies and
+follows the parser's local binding and assignment model. Function signatures,
+outer parameter captures in nested functions, unindexed calls and macro
+expansions, and cross-function alias tracking are outside that model. Alias
+tracking follows source order and does not establish which branch executes.
+The ordinary query result limits apply.
+
 `LOCATE value LINE n` lists indexed functions whose source ranges contain
 line `n`, including nested definitions. It reports one row per argument
 for calls that start on that line. Calls without arguments have null
@@ -336,7 +362,7 @@ position and text.
 
 Sourcequery builds one index per session. The engine keeps small indexes in
 memory. With 10,000 or more files, 100,000 or more combined function,
-parameter, call and argument rows, or 8 MiB of argument text, it builds a
+parameter, parameter use, call and argument rows, or 8 MiB of argument text, it builds a
 SQLite file in a private temporary directory. Set `TMPDIR` to a trusted
 directory with enough disk space. The temporary database includes source
 excerpts and paths. The last connection removes the database on normal

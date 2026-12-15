@@ -81,7 +81,9 @@ Use `.format classic` for the earlier display or `.format tree` to switch
 back. The one-shot CLI accepts `--format classic` and `--format tree`.
 SQL queries always return tables.
 
-Use `LOCATE 'py/greetings.py' LINE 7;` in the greetings shell to see the
+Use `LOCATE ':name';` in the greetings shell to see each indexed use of the
+parameter `name`, including which call argument uses it and any local aliases.
+Use `LOCATE 'py/greetings.py' LINE 7;` to see the
 enclosing function, the call on that line and its arguments. After editing
 the file, run `.reload` to update the index while keeping named bindings.
 

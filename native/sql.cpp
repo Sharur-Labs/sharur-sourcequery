@@ -82,6 +82,14 @@ CREATE TABLE _flow_edges (
     via TEXT NOT NULL
 );
 
+CREATE TABLE parameter_uses (
+    parameter_id INTEGER NOT NULL REFERENCES parameters(id),
+    argument_id INTEGER REFERENCES arguments(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    via TEXT NOT NULL
+);
+
 CREATE VIEW flows AS
 SELECT
     files.path,
@@ -116,6 +124,7 @@ CREATE INDEX calls_by_callee ON calls(callee);
 CREATE INDEX argument_links_by_target ON argument_links(target_parameter_id);
 CREATE INDEX flows_by_parameter ON _flow_edges(parameter_id, argument_id);
 CREATE INDEX flows_by_argument ON _flow_edges(argument_id);
+CREATE INDEX parameter_uses_by_parameter ON parameter_uses(parameter_id);
 )sql";
 
 constexpr std::size_t max_rows = 1'000;
@@ -227,6 +236,8 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
                                         "column, offset) VALUES (?, ?, ?, ?, ?, ?)");
   const auto add_flow =
       prepare(db, "INSERT INTO _flow_edges(parameter_id, argument_id, via) VALUES (?, ?, ?)");
+  const auto add_use = prepare(db, "INSERT INTO parameter_uses(parameter_id, argument_id, line, "
+                                   "column, via) VALUES (?, ?, ?, ?, ?)");
   const auto add_link = prepare(
       db, "INSERT INTO argument_links(argument_id, target_parameter_id, status) VALUES (?, ?, ?)");
   std::unordered_map<const Parameter *, std::int64_t> parameter_ids;
@@ -266,6 +277,17 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
       for (const auto &flow : flows(function)) {
         insert(add_flow.get(), parameter_ids.at(flow.parameter), argument_ids.at(flow.argument),
                alias_path(flow.via));
+      }
+      for (const auto &use : function.parameter_uses) {
+        const auto parameter_id = parameter_ids.at(&function.parameters.at(use.parameter));
+        const auto via = alias_path(use.via);
+        if (use.argument) {
+          const auto &argument =
+              function.calls.at(use.argument->call).arguments.at(use.argument->argument);
+          insert(add_use.get(), parameter_id, argument_ids.at(&argument), use.line, use.column, via);
+        } else {
+          insert(add_use.get(), parameter_id, std::monostate{}, use.line, use.column, via);
+        }
       }
     }
   }
@@ -497,7 +519,8 @@ bool use_disk(const std::vector<SourceFile> &files) {
   std::size_t text_bytes = 0;
   for (const auto &file : files) {
     for (const auto &function : file.functions) {
-      rows += 1 + function.parameters.size() + function.calls.size();
+      rows += 1 + function.parameters.size() + function.calls.size() +
+              function.parameter_uses.size();
       for (const auto &call : function.calls) {
         rows += call.arguments.size();
         for (const auto &argument : call.arguments) {
