@@ -618,10 +618,11 @@ class Signature {
 public:
   Signature(const Function &target, bool python) : python_(python) {
     for (const auto &parameter : target.parameters) {
-      if (parameter.kind == "positional" || parameter.kind == "positional_only") {
+      if (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::positional_only) {
         positional_.emplace(parameter.position, &parameter);
       }
-      if (python && (parameter.kind == "positional" || parameter.kind == "keyword_only")) {
+      if (python &&
+          (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::keyword_only)) {
         keywords_.emplace(parameter.name, &parameter);
       }
     }
@@ -635,11 +636,11 @@ public:
     int position = 0;
     for (const auto &argument : call.arguments) {
       const Parameter *parameter = nullptr;
-      if (python_ && argument.kind == "keyword") {
-        parameter = find(keywords_, argument.keyword);
-      } else if (argument.kind == "variadic_positional") {
+      if (python_ && argument.kind == BindingKind::keyword) {
+        parameter = find(keywords_, argument.keyword());
+      } else if (argument.kind == BindingKind::variadic_positional) {
         expanded = true;
-      } else if (argument.kind == "positional" && !expanded) {
+      } else if (argument.kind == BindingKind::positional && !expanded) {
         parameter = find(positional_, python_ ? ++position : argument.position);
       }
       if (parameter != nullptr && python_) {

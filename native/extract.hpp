@@ -28,7 +28,7 @@ inline TSNode child(TSNode node, std::string_view name) {
              : ts_node_child_by_field_name(node, name.data(), static_cast<uint32_t>(name.size()));
 }
 
-inline BranchArm arm(TSNode control, TSNode body, std::string label,
+inline BranchArm arm(TSNode control, TSNode body, std::string_view label,
                      std::size_t exhaustive_arms = 0) {
   const auto point = ts_node_start_point(body);
   return {ts_node_start_byte(control),
@@ -36,7 +36,7 @@ inline BranchArm arm(TSNode control, TSNode body, std::string label,
           ts_node_end_byte(body),
           static_cast<int>(point.row) + 1,
           static_cast<int>(point.column) + 1,
-          std::move(label),
+          label,
           exhaustive_arms};
 }
 
@@ -153,10 +153,10 @@ inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node) {
     if (among(control,
               {"match_expression", "match_statement", "switch_statement",
                "expression_switch_statement", "type_switch_statement", "select_statement"})) {
-      const std::string label = among(node, {"switch_default", "default_case"}) ||
-                                        kind(ts_node_child(node, 0)) == "default"
-                                    ? "default"
-                                    : "case";
+      const auto label = among(node, {"switch_default", "default_case"}) ||
+                                 kind(ts_node_child(node, 0)) == "default"
+                             ? "default"
+                             : "case";
       return arm(control, node, label);
     }
   }
