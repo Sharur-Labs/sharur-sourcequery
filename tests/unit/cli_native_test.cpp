@@ -99,12 +99,13 @@ protected:
   fs::path root_;
 };
 
-TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
+TEST_F(NativeCliTest, HelpDocumentsVersionAndQueryOptions) {
   const auto help = invoke({"--help"});
   EXPECT_EQ(help.status, 0);
   EXPECT_NE(help.output.find("--version"), std::string::npos);
   EXPECT_NE(help.output.find("--format tree|classic"), std::string::npos);
-  EXPECT_NE(help.output.find("-h ADDRESS or -p NUMBER"), std::string::npos);
+  EXPECT_NE(help.output.find("-p, --param NAME=VALUE"), std::string::npos);
+  EXPECT_NE(help.output.find("-h, --help"), std::string::npos);
 
   const auto version = invoke({"--version"});
   EXPECT_EQ(version.status, 0);

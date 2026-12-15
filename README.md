@@ -109,9 +109,5 @@ cover [native navigation](examples/greetings/navigation.sql),
 [local tracing](examples/greetings/tour.sql) and
 [multi-file tracing](examples/forwarding/tour.sql).
 
-The [legacy C++ prototype options](docs/cpp-prototype.md) are available
-through the same executable. Put a legacy option such as `--input-dir`
-or `--host` first to use its argument parser. Use `--help` for the query CLI.
-
 Run `make benchmark` to check the [navigation and reload comparisons](benchmarks/README.md).
 The refresh fixture uses Bash and `stdbuf`.
