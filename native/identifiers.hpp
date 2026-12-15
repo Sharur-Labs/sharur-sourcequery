@@ -3,6 +3,7 @@
 #include "varint.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
@@ -34,17 +35,17 @@ public:
     if (name.size() > std::numeric_limits<std::uint32_t>::max()) {
       throw std::length_error("Identifier exceeds the source byte range.");
     }
-    char bytes[detail::max_varint_bytes];
-    const auto end = detail::encode_varint(bytes, static_cast<std::uint32_t>(name.size()));
+    std::array<char, detail::max_varint_bytes> bytes{};
+    auto *const end = detail::encode_varint(bytes.data(), static_cast<std::uint32_t>(name.size()));
     // A borrowed name can point into this list. If the prefix could force a
     // reallocation, finish the record before modifying the backing string.
-    const auto prefix = static_cast<std::size_t>(end - bytes);
+    const auto prefix = static_cast<std::size_t>(end - bytes.data());
     if (name.size() + prefix > data_.capacity() - data_.size()) {
-      std::string record(bytes, end);
+      std::string record(bytes.data(), end);
       record.append(name);
       data_.append(record);
     } else {
-      data_.append(bytes, end);
+      data_.append(bytes.data(), end);
       data_.append(name);
     }
   }
@@ -70,7 +71,8 @@ public:
       cursor_ += length;
       return *this;
     }
-    Iterator operator++(int) {
+    // Match the standard input iterator postfix signature.
+    Iterator operator++(int) { // NOLINT(cert-dcl21-cpp)
       const auto previous = *this;
       ++*this;
       return previous;
