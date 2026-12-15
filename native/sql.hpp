@@ -29,6 +29,7 @@ struct Result {
   bool truncated = false;
   bool trace = false;
   std::vector<TraceRow> trace_rows; // Aligned with rows for TRACE commands.
+  Builtin builtin = Builtin::none;
 };
 struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;

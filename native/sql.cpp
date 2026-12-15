@@ -457,6 +457,9 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
   const int column_count = sqlite3_column_count(statement) - (trace ? trace_columns : 0);
   Result result;
   result.trace = trace;
+  if (trace) {
+    result.builtin = Builtin::trace;
+  }
   for (int column = 0; column < column_count; ++column) {
     const auto *name = sqlite3_column_name(statement, column);
     if (name == nullptr) {
@@ -583,6 +586,7 @@ struct QueryEngine::Lifetime {
                                 : walk.limited                  ? "limited"
                                                                 : "not observed";
     Result result;
+    result.builtin = Builtin::lifecycle;
     result.columns = {"id", "parent", "via", "hop", "kind", "symbol", "path", "line",
                       "column", "function_name", "position", "branches", "status", "destination",
                       "detail"};
@@ -747,13 +751,17 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return lifetime_->run(*walk);
   }
   if (auto navigation = compile_navigation(sql, parameters)) {
-    return navigate(navigation->sql, navigation->bindings);
+    auto result = navigate(navigation->sql, navigation->bindings);
+    result.builtin = navigation->builtin;
+    return result;
   }
   if (auto trace = compile_trace(sql, parameters)) {
     return navigate(trace->sql, trace->bindings, true);
   }
   if (auto locate = compile_locate(sql, parameters)) {
-    return navigate(locate->sql, locate->bindings);
+    auto result = navigate(locate->sql, locate->bindings);
+    result.builtin = locate->builtin;
+    return result;
   }
   if (sql.empty()) {
     throw QueryError("Enter a query statement. Use .help in the shell to list supported statements.");

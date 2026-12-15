@@ -1,9 +1,9 @@
 #include "trace.hpp"
+#include "query_lexer.hpp"
 #include "reference.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <limits>
 #include <utility>
@@ -14,114 +14,15 @@ constexpr std::string_view syntax =
     "TRACE PARAMETER value [IN value] [FILE value] [TO value]";
 constexpr std::string_view locate_syntax = "LOCATE value LINE n";
 
-enum class Kind : std::uint8_t { end, word, text, binding, integer, punctuation };
-
-struct Token {
-  Kind kind;
-  std::string_view text;
-};
-
-bool word_start(char ch) {
-  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
-}
-
-bool digit(char ch) { return ch >= '0' && ch <= '9'; }
-
-bool word_char(char ch) { return word_start(ch) || digit(ch); }
-
-class Lexer {
-public:
-  explicit Lexer(std::string_view input) : input_(input) {}
-
-  Token next() {
-    skip_trivia();
-    if (input_.empty()) {
-      return {Kind::end, {}};
-    }
-    const auto first = input_.front();
-    if (first == '\'') {
-      return quoted();
-    }
-    if (digit(first)) {
-      return consume_while(Kind::integer, 1, digit);
-    }
-    if (word_start(first)) {
-      return consume_while(Kind::word, 1, word_char);
-    }
-    if (first == ':' && input_.size() > 1 && word_start(input_[1])) {
-      return consume_while(Kind::binding, 2, word_char);
-    }
-    return consume(Kind::punctuation, 1);
-  }
-
-private:
-  Token consume(Kind kind, std::size_t size) {
-    Token token{kind, input_.substr(0, size)};
-    input_.remove_prefix(size);
-    return token;
-  }
-
-  Token consume_while(Kind kind, std::size_t size, bool (*accept)(char)) {
-    while (size < input_.size() && accept(input_[size])) {
-      ++size;
-    }
-    return consume(kind, size);
-  }
-
-  Token quoted() {
-    auto quote = input_.find('\'', 1);
-    while (quote != std::string_view::npos) {
-      const auto next = quote + 1;
-      if (next == input_.size() || input_[next] != '\'') {
-        return consume(Kind::text, next);
-      }
-      quote = input_.find('\'', next + 1);
-    }
-    return consume(Kind::punctuation, input_.size());
-  }
-
-  void skip_trivia() {
-    while (!input_.empty()) {
-      if (std::isspace(static_cast<unsigned char>(input_.front())) != 0) {
-        input_.remove_prefix(1);
-      } else if (input_.substr(0, 2) == "--") {
-        const auto end = input_.find_first_of("\r\n", 2);
-        input_.remove_prefix(std::min(end, input_.size()));
-      } else if (input_.substr(0, 2) == "/*") {
-        const auto end = input_.find("*/", 2);
-        if (end == std::string_view::npos) {
-          return;
-        }
-        input_.remove_prefix(end + 2);
-      } else {
-        return;
-      }
-    }
-  }
-
-  std::string_view input_;
-};
-
-bool keyword(Token token, std::string_view expected) {
-  return token.kind == Kind::word &&
-         std::equal(token.text.begin(), token.text.end(), expected.begin(), expected.end(),
-                    [](char actual, char upper) {
-                      return std::toupper(static_cast<unsigned char>(actual)) == upper;
-                    });
-}
+using query_syntax::keyword;
+using query_syntax::Kind;
+using query_syntax::Lexer;
+using query_syntax::Token;
+using query_syntax::unquote;
 
 std::string read_text(Token token, const Bindings &parameters, std::string_view command = "TRACE") {
   if (token.kind == Kind::text) {
-    const auto text = token.text.substr(1, token.text.size() - 2);
-    std::string value;
-    value.reserve(text.size());
-    for (std::size_t index = 0; index < text.size(); ++index) {
-      value += text[index];
-      if (text[index] == '\'') {
-        ++index;
-      }
-    }
-    return value;
+    return unquote(token);
   }
   if (token.kind == Kind::binding) {
     const auto position = parameters.find(std::string(token.text.substr(1)));
@@ -439,7 +340,10 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
   if (bindings.count("limit") != 0) {
     sql += " LIMIT :limit";
   }
-  return TraceQuery{std::move(sql), std::move(bindings)};
+  const auto builtin = definitions ? Builtin::definitions
+                       : calls_from ? Builtin::calls_from
+                                    : Builtin::calls_to;
+  return TraceQuery{std::move(sql), std::move(bindings), builtin};
 }
 
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters) {
@@ -469,7 +373,7 @@ std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &
     throw QueryError("Expected " + std::string(syntax) + ".");
   }
 
-  return TraceQuery{trace_sql(bindings), std::move(bindings)};
+  return TraceQuery{trace_sql(bindings), std::move(bindings), Builtin::trace};
 }
 
 std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters) {
@@ -509,7 +413,7 @@ WHERE files.path = :path AND :line BETWEEN functions.line AND functions.end_line
 ORDER BY functions.line, functions.column, functions.end_line, functions.id,
          calls.column, calls.id, arguments.position, arguments.id
 )sql",
-                    std::move(bindings)};
+                    std::move(bindings), Builtin::locate};
 }
 
 // The one-shot CLI can answer reference questions before opening an index.

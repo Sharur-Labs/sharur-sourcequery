@@ -14,6 +14,10 @@ using Names = std::vector<std::string>;
 // Tree-sitter reports byte positions as unsigned 32-bit offsets.
 using ByteOffset = std::uint32_t;
 
+enum class Builtin : std::uint8_t {
+  none, trace, lifecycle, locate, calls_to, calls_from, definitions
+};
+
 struct CallSite {
   ByteOffset offset, end_offset;
 };
