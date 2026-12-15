@@ -288,9 +288,23 @@ WHERE definition.name = :name)sql";
 
 constexpr std::string_view calls_sql = R"sql(
 SELECT file.path, call.line, call.column, definition.name AS caller, call.callee
+)sql";
+
+constexpr std::string_view calls_unscoped = R"sql(
 FROM calls AS call
 JOIN functions AS definition ON definition.id = call.function_id
 JOIN files AS file ON file.id = definition.file_id
+WHERE )sql";
+
+// The index loader inserts a file's functions together. Bound the callee
+// lookup to that function ID range, then verify each matching call's file.
+constexpr std::string_view calls_to_file = R"sql(
+FROM files AS file
+CROSS JOIN calls AS call ON call.function_id BETWEEN
+    (SELECT min(id) FROM functions WHERE file_id = file.id)
+    AND (SELECT max(id) FROM functions WHERE file_id = file.id)
+CROSS JOIN functions AS definition ON definition.id = call.function_id
+                                  AND definition.file_id = file.id
 WHERE )sql";
 
 constexpr auto overview_sql = R"sql(
@@ -412,6 +426,7 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
 
   std::string sql(definitions ? definitions_sql : calls_sql);
   if (!definitions) {
+    sql += !calls_from && bindings.count("path") != 0 ? calls_to_file : calls_unscoped;
     sql += calls_from ? "definition.name = :name" : "call.callee = :name";
   }
   if (bindings.count("path") != 0) {
