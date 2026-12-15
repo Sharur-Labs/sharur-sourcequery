@@ -40,9 +40,67 @@ def exercise(browser):
     ready()
     expect(output).to_contain_text("via message")
 
+    query.fill("OV")
+    query.press("Tab")
+    expect(query).to_have_value("OVERVIEW")
+    query.press("Control+Enter")
+    ready()
+    expect(output).to_contain_text("function_name")
+    expect(output).to_contain_text("(name)")
+    query.fill("OVERVIEW S")
+    query.press("Tab")
+    expect(query).to_have_value("OVERVIEW SUMMARY")
+    query.press("Control+Enter")
+    ready()
+    expect(output).to_contain_text("files_with_parse_errors")
+    query.fill("unfinished")
+    query.press("Alt+ArrowUp")
+    expect(query).to_have_value("OVERVIEW SUMMARY")
+    query.press("Alt+ArrowDown")
+    expect(query).to_have_value("unfinished")
+    query.fill("CALL")
+    query.press("Tab")
+    suggestions = page.locator("#query-suggestions")
+    expect(suggestions).to_be_visible()
+    query.press("ArrowDown")
+    query.press("Enter")
+    expect(query).to_have_value("CALLS")
+    query.fill("CALL")
+    query.press("Tab")
+    expect(suggestions).to_be_visible()
+    query.press("Escape")
+    expect(suggestions).to_be_hidden()
+    query.press("Tab")
+    expect(run).to_be_focused()
+    source.fill(source.input_value().replace("greet", "welcomeGuest"))
+    query.fill("/* café 🌱 */ DEFINITIONS 'wel")
+    query.press("Tab")
+    expect(query).to_have_value("/* café 🌱 */ DEFINITIONS 'welcomeGuest'")
+    query.fill("LOCATE ':na")
+    query.press("Tab")
+    expect(query).to_have_value("LOCATE ':name'")
+    query.press("Control+Enter")
+    ready()
+    expect(output).to_contain_text("recipient")
+    expect(output).to_contain_text("welcomeGuest")
+    # A path longer than v0.1.1's 16-hop ceiling must reach the last call.
+    source.fill("\n".join(f"function hop{i}(x) {{ return hop{i+1}(x); }}" for i in range(24))
+                + "\nfunction hop24(x) { return x; }")
+    trace = "TRACE PARAMETER 'x' IN 'hop0'"
+    query.fill(trace)
+    query.press("Control+Enter")
+    ready()
+    expect(output).to_contain_text("hop24(x)")
+    for suffix in [" DEPTH 2", " LIMIT 1"]:
+        query.fill(trace + suffix)
+        run.click()
+        expect(page.locator("#timing")).to_have_text("Query error")
+    page.locator("#reset").click()
+    ready()
+
     count = 0
-    assert project.locator("option").count() == 13
-    for i in range(13):
+    assert project.locator("option").count() == 14
+    for i in range(14):
         project.select_option(index=i)
         ready()
         print(page.locator("#project-name").inner_text(), flush=True)
@@ -55,8 +113,13 @@ def exercise(browser):
             preset.select_option(index=j)
             ready()
             expect(preset).to_have_js_property("selectedIndex", -1)
+            if options.nth(j).inner_text().startswith("LOCATE ':"):
+                expect(output).to_contain_text("argument_position")
+                assert len(output.text_content().splitlines()) >= 3
+            if i == 13 and j < 3:
+                expect(output).to_contain_text("not observed" if j == 1 else "reached")
             count += 1
-        if i >= 6:
+        if 6 <= i < 13:
             assert output.text_content().count("greetings.") == 1
         if i == 1:
             preset.select_option(index=0)
@@ -68,7 +131,7 @@ def exercise(browser):
             ready()
             expect(output).to_contain_text("Edited label")
 
-    assert count == 76
+    assert count == 113
     page.locator("#guide").click()
     page.locator("#guide-examples button").first.click()
     ready()

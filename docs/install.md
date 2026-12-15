@@ -4,7 +4,8 @@
 
 Download the archive and its matching checksum from the same GitHub release.
 The x86-64 build targets Linux with glibc 2.38 or newer, a compatible
-libstdc++ (GLIBCXX_3.4.32), libgcc and SQLite 3 (`libsqlite3.so.0`).
+libstdc++ (GLIBCXX_3.4.32), libgcc, SQLite 3 (`libsqlite3.so.0`) and libedit
+(`libedit.so.2`, provided by `libedit2` on Debian and Ubuntu).
 Verify and unpack the files in the same directory.
 
 ```sh
@@ -33,9 +34,9 @@ to source files in the README refer to the source checkout.
 
 ## Build from source
 
-Build with a C compiler, a C++17 compiler, GNU make, SQLite development
+Build with a C compiler, a C++17 compiler, GNU make, SQLite and libedit development
 headers and libraries, `curl`, `sha256sum` and `tar`. On Debian or Ubuntu,
-install `build-essential`, `libsqlite3-dev`, `curl`, `ca-certificates`,
+install `build-essential`, `libsqlite3-dev`, `libedit-dev`, `curl`, `ca-certificates`,
 `coreutils` and `tar`. The first build downloads and verifies the pinned
 Tree-sitter sources. Run
 `make tests` to build the GoogleTest suites, then `utils/run_unit.sh` and
@@ -55,7 +56,8 @@ To prepare a Linux package from a clean checkout after testing, run
 `utils/package_release.sh`. The script builds the committed revision from a clean
 source archive, installs to a temporary staging directory, runs an example
 through `sq` and writes the tarball and checksum in
-`build/`. The binary uses the host's C++ runtime, glibc and SQLite.
+`build/`. The binary uses the host's C++ runtime, glibc, SQLite and BSD-licensed libedit.
 Packaging needs Git and network access for the pinned grammar sources.
-Use an absolute path for a custom `SQLITE_DIR`. The archive's `REVISION`
+Use absolute paths in custom `SQLITE_DIR`, `EDITLINE_CPPFLAGS` and
+`EDITLINE_LIBS` values. The archive's `REVISION`
 file records the exact Git commit used to build it.

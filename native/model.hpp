@@ -89,6 +89,15 @@ struct ReturnValue {
   BranchPath branches;
   ByteOffset end_offset = 0;
 };
+struct ArgumentSite {
+  std::size_t call, argument; // indices within the enclosing function
+};
+struct ParameterUse {
+  std::size_t parameter; // index within the enclosing function
+  int line, column;
+  std::optional<ArgumentSite> argument;
+  Names via;
+};
 struct Function {
   std::string name;
   int line = 0, column = 0, end_line = 0;
@@ -101,6 +110,7 @@ struct Function {
   std::string scope;                     // lexical scope or Ruby method owner
   Names exports;                         // JS/TS exported names including default
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
+  std::vector<ParameterUse> parameter_uses = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding

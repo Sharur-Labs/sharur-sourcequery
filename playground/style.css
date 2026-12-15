@@ -66,7 +66,12 @@ textarea::selection {background:#b99a7759}
 .bar h2 {gap:8px;font-size:14px;margin:0;font-weight:600}
 .bar h2 svg {color:#f0b968}
 .presets {color:#f0c58c;font-size:13px}
-#query-editor {flex:0 0 108px;background:#171b21}
+.query-area {position:relative;flex:0 0 108px}
+#query-editor {height:100%;background:#171b21}
+#query-suggestions {position:absolute;inset:100% 19px auto 39px;z-index:2;max-height:11rem;overflow:auto;margin:0;padding:4px;list-style:none;background:#242a32;color:#f4f5f7;border:1px solid #59636e;font:13px/1.5 var(--mono)}
+#query-suggestions li {padding:4px 8px;overflow-wrap:anywhere;cursor:pointer}
+#query-suggestions li:hover,#query-suggestions li[aria-selected=true] {background:#424d59;outline:1px solid #edaa50;outline-offset:-1px}
+#suggestion-status {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .runbar {justify-content:flex-end;gap:14px;padding:2px 19px 16px;background:#171b21}
 #shortcut {color:#a3aab5;font-size:12px}
 #run {color:#111419;background:#cf8b2e;padding:9px 17px;font-weight:600}
@@ -121,7 +126,8 @@ dialog p {margin:14px 0}
   .editor pre,.editor textarea {padding:12px 10px 12px 35px}
   .editor .numbers {width:26px;padding:12px 0}
   .bar,nav {min-height:42px}
-  #query-editor {flex-basis:100px}
+  .query-area {flex-basis:100px}
+  #query-suggestions {left:24px;right:10px}
   #output {font-size:12px;padding:14px}
   .hint {align-items:flex-start}
   footer,footer button {font-size:12px}

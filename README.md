@@ -14,6 +14,11 @@ Try `sq` in your browser without a sign-in, install or compute credits.
 The C++ engine runs locally using WebAssembly. The examples, edits and
 queries stay in your tab. Reloading the page clears edits.
 
+Press Tab in the query editor to complete a command or an indexed name.
+Use Alt+Up and Alt+Down to recall queries for the current example.
+Try `OVERVIEW;` for function signatures, `OVERVIEW SUMMARY;` for language
+totals, or `LOCATE ':name';` for the places a parameter is used.
+
 The playground starts with **Parameter forwarding**. The first query follows
 `name` from `greet` through two calls. Select a file location in the result
 to jump to the source.
@@ -56,10 +61,19 @@ to list shell commands. End queries with a semicolon and use `.quit` to exit.
 
 ```sql
 OVERVIEW;
-DEFINITIONS 'greet';
 CALLS TO 'display';
-TRACE PARAMETER 'name' IN 'greet';
+CALLS FROM 'greet' FILE 'js/greetings.js';
+TRACE PARAMETER 'name' IN 'greet' FILE 'js/greetings.js';
 ```
+
+`OVERVIEW` lists indexed paths with function and parameter names. Press
+Tab in the interactive shell to complete commands, paths and indexed names.
+Use `OVERVIEW SUMMARY` for counts by language. `CALL TO` and `CALL FROM`
+also work as short forms of `CALLS TO` and `CALLS FROM`.
+
+The [input greeting example](examples/input-greeting/) follows a command-line
+argument to a printing call and browser input to a text display helper.
+Its query pack includes a control that should report no observed path.
 
 The trace shows where `greet(name)` assigns `name` to `label` and passes
 that alias into `display(label)`. Run one statement with `-q`, or
@@ -153,7 +167,9 @@ The default tree groups each argument under its caller, as shown in the
 `.format tree` to switch back. The one-shot CLI accepts `--format classic`
 and `--format tree`. SQL queries always return tables.
 
-Use `LOCATE 'py/greetings.py' LINE 7;` in the greetings shell to see the
+Use `LOCATE ':name';` in the greetings shell to see each indexed use of the
+parameter `name`, including which call argument uses it and any local aliases.
+Use `LOCATE 'py/greetings.py' LINE 7;` to see the
 enclosing function, the call on that line and its arguments. After editing
 the file, run `.reload` to update the index while keeping named bindings.
 

@@ -363,8 +363,13 @@ TEST(NativeSql, LocatesContainingFunctionsAndExplicitCallsWithArguments) {
 TEST(NativeSql, RejectsMalformedLocateCommandsAndMissingBindings) {
   QueryEngine engine(files());
   for (const auto *sql : {
-           "LOCATE 'app.py'",
+           "LOCATE 'app.py' LINE",
            "LOCATE app.py LINE 4",
+           "LOCATE ''",
+           "LOCATE ':'",
+           "LOCATE 'param' EXTRA",
+           "LOCATE 'param'; SELECT 1;",
+           "LOCATE :missing",
            "LOCATE '' LINE 7",
            "LOCATE 'app.py' LINE 0",
            "LOCATE 'app.py' LINE -1",

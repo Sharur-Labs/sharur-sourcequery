@@ -32,6 +32,8 @@ public:
     return value == nullptr ? 0 : *value;
   }
 
+  bool contains(std::string_view name) const { return columns_.count(name) != 0; }
+
 private:
   const Value *find(const Row &row, std::string_view name) const {
     const auto position = columns_.find(name);
@@ -134,7 +136,7 @@ void visit_row_labels(const Result &result, const Fields &fields, const std::vec
   const auto path = fields.text(row, "path");
   const auto target = fields.text(row, "target_path");
   const bool trace = builtin == Builtin::trace;
-  const bool locate = builtin == Builtin::locate;
+  const bool locate_line = builtin == Builtin::locate && fields.contains("start_line");
   const auto crosses = trace && !path.empty() && !target.empty()
                            ? std::optional(path != target)
                            : std::nullopt;
@@ -145,9 +147,9 @@ void visit_row_labels(const Result &result, const Fields &fields, const std::vec
   const auto name = fields.text(row, calls ? "caller" : "function_name");
   const auto callee = fields.text(row, "callee");
   const RuleFacts facts{builtin, hop, fanout, fields.text(row, "status"), name, callee, crosses};
-  const bool call_location = trace || (locate && !callee.empty());
-  const auto *line_field = locate ? "start_line" : "line";
-  const auto *column_field = locate ? "start_column" : "column";
+  const bool call_location = trace || (locate_line && !callee.empty());
+  const auto *line_field = locate_line ? "start_line" : "line";
+  const auto *column_field = locate_line ? "start_column" : "column";
   if (call_location) {
     line_field = "call_line";
     column_field = "call_column";

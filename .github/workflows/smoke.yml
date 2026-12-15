@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install terminal editing headers
+        run: sudo apt-get update && sudo apt-get install -y libedit-dev
+
       - name: Build the binary and the smoke tests
         run: make -j"$(nproc)" BUILD=build/custom smoke
 
@@ -28,6 +31,9 @@ jobs:
           export PATH="$RUNNER_TEMP/sourcequery/usr/bin:$PATH"
           test "$(sq --version)" = "$(build/custom/sourcequery --version)"
           sq examples/forwarding < examples/forwarding/tour.sql | grep -F frame.js
+
+      - name: Verify the input greeting example
+        run: SOURCEQUERY_BIN="$PWD/build/custom/sourcequery" sh examples/input-greeting/test.sh
 
       - name: Package and exercise the native CLI
         run: |

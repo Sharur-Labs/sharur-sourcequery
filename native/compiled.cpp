@@ -1,6 +1,7 @@
 // Tree-sitter extraction for C, C++, Rust, and Go.
 
 #include "extract.hpp"
+#include "uses.hpp"
 
 #include <tree_sitter/api.h>
 
@@ -637,7 +638,8 @@ private:
          lifecycle_syntax::branches_below(node, prefer(context, target), ancestors)});
   }
 
-  void c_assignments(TSNode node, Function &function, const Nodes &ancestors) const {
+  void c_assignments(TSNode node, Function &function, const Nodes &ancestors,
+                     std::vector<Assignment> &shadows) const {
     if (type(node) == "declaration") {
       const auto scope = lexical_scope(ancestors);
       for (const auto declarator : fields(node, "declarator")) {
@@ -649,6 +651,12 @@ private:
             ts_node_is_null(value) ? end(declarator) : std::max(end(declarator), end(value));
         for (const auto binding : c_bindings(declarator)) {
           const auto parent = syntax::parent_below(declarator, binding);
+          if (!function.parameters.empty() && scope != 0) {
+            const auto name = field(declarator, "declarator");
+            const auto visible_from =
+                type(declarator) == "init_declarator" ? end(name) : end(declarator);
+            shadows.push_back({std::string(text(binding)), {}, visible_from, scope});
+          }
           const auto initializer = type(parent) == "structured_binding_declarator" ? TSNode{} : value;
           assign(function, binding, initializer, offset, node, ancestors, scope);
         }
@@ -731,7 +739,8 @@ private:
     }
   }
 
-  void go_assignments(TSNode node, Function &function, const Nodes &ancestors) const {
+  void go_assignments(TSNode node, Function &function, const Nodes &ancestors,
+                      ByteOffset body_end) const {
     const auto kind = type(node);
     Nodes targets;
     Nodes values;
@@ -762,23 +771,30 @@ private:
     }
     for (std::size_t index = 0; index < targets.size(); ++index) {
       const auto value = targets.size() == values.size() ? values[index] : TSNode{};
-      assign(function, plain_target(targets[index]), value, end(node), node, ancestors, scope,
+      const auto target = plain_target(targets[index]);
+      // A short declaration in the function body can update an existing formal.
+      const bool updates_formal =
+          kind == "short_var_declaration" && scope == body_end && !ts_node_is_null(target) &&
+          std::any_of(function.parameters.begin(), function.parameters.end(),
+                      [&](const Parameter &parameter) { return parameter.name == text(target); });
+      assign(function, target, value, end(node), node, ancestors, updates_formal ? 0 : scope,
              compound);
     }
   }
 
-  void assignments(TSNode node, Function &function, const Nodes &ancestors) const {
+  void assignments(TSNode node, Function &function, const Nodes &ancestors,
+                   std::vector<Assignment> &shadows, ByteOffset body_end) const {
     const auto kind = type(node);
     if (is_one_of(kind, {"assignment_expression", "compound_assignment_expr"})) {
       const auto op = type(field(node, "operator"));
       assign(function, plain_target(field(node, "left")), field(node, "right"), end(node),
              node, ancestors, 0, !op.empty() && op != "=");
     } else if (c_family()) {
-      c_assignments(node, function, ancestors);
+      c_assignments(node, function, ancestors, shadows);
     } else if (file_->language == "rust") {
       rust_assignments(node, function, ancestors);
     } else {
-      go_assignments(node, function, ancestors);
+      go_assignments(node, function, ancestors, body_end);
     }
   }
 
@@ -853,9 +869,56 @@ private:
     }
   }
 
+  auto parameter_read(TSNode node, const Nodes &ancestors, bool target) const -> bool {
+    auto parent = ancestors.rbegin();
+    if (target) {
+      auto assignment = parent;
+      while (assignment != ancestors.rend() &&
+             is_one_of(type(*assignment), {"expression_list", "parenthesized_expression"})) {
+        ++assignment;
+      }
+      const auto op =
+          assignment == ancestors.rend() ? std::string_view{} : type(field(*assignment, "operator"));
+      if (op.empty() || op == "=" || op == ":=") {
+        return false;
+      }
+    }
+    for (; parent != ancestors.rend(); node = *parent++) {
+      const auto kind = type(*parent);
+      if (is_definition(kind) || is_one_of(kind, {"block", "compound_statement"})) {
+        return true;
+      }
+      if (is_one_of(kind, {"qualified_identifier", "scoped_identifier", "token_tree",
+                           "parameter_declaration", "attribute_item", "use_declaration",
+                           "type_alias_declaration", "type_spec"}) ||
+          is_class(kind) || ts_node_eq(node, field(*parent, "type")) ||
+          ts_node_eq(node, field(*parent, "type_arguments")) ||
+          ts_node_eq(node, field(*parent, "field")) ||
+          ts_node_eq(node, field(*parent, "designator")) ||
+          ts_node_eq(node, field(*parent, "pattern"))) {
+        return false;
+      }
+      if (kind == "keyed_element" && ts_node_eq(node, field(*parent, "key"))) {
+        const auto literal = ancestors.rend() - parent > 2 ? *(parent + 2) : TSNode{};
+        if (!is_one_of(type(field(literal, "type")), {"map_type", "array_type", "slice_type"})) {
+          return false;
+        }
+      }
+      if ((kind == "short_var_declaration" || kind == "range_clause") &&
+          ts_node_eq(node, field(*parent, "left"))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void gather_body(TSNode node, Function &function, const Names &scope) const {
     std::vector<std::pair<ByteOffset, Names>> sites;
-    for (const auto root : roots(node)) {
+    std::vector<Assignment> shadows;
+    const auto body = field(node, "body");
+    const auto body_end = ts_node_is_null(body) ? 0 : end(body);
+    const auto body_roots = roots(node);
+    for (const auto root : body_roots) {
       syntax::walk(root, [&](TSNode child, const Nodes &ancestors) {
         const auto kind = type(child);
         if (is_definition(kind) || is_anonymous_function(kind) || kind == "macro_invocation") {
@@ -869,7 +932,7 @@ private:
             sites.emplace_back(start(callee), path(callee));
           }
         }
-        assignments(child, function, ancestors);
+        assignments(child, function, ancestors, shadows, body_end);
         if (is_one_of(kind, {"return_statement", "return_expression"})) {
           explicit_return(child, node, function, ancestors);
         }
@@ -879,6 +942,21 @@ private:
     std::stable_sort(
         function.assignments.begin(), function.assignments.end(),
         [](const Assignment &left, const Assignment &right) { return left.offset < right.offset; });
+    if (!function.parameters.empty()) {
+      ParameterReferences references(function, source_);
+      for (const auto root : body_roots) {
+        syntax::walk(root, [&](TSNode child, const Nodes &ancestors) {
+          const auto kind = type(child);
+          if (kind == "identifier") {
+            references.add(child, [&](std::string_view /*name*/, bool target) {
+              return parameter_read(child, ancestors, target);
+            });
+          }
+          return !is_definition(kind) && !is_anonymous_function(kind) && kind != "macro_invocation";
+        });
+      }
+      references.resolve(function, shadows);
+    }
     if (file_->language == "rust") {
       rust_tail_returns(field(node, "body"), function);
       std::stable_sort(function.returns.begin(), function.returns.end(),

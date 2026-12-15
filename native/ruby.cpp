@@ -1,4 +1,5 @@
 #include "extract.hpp"
+#include "uses.hpp"
 
 namespace sq {
 namespace {
@@ -356,11 +357,39 @@ TSNode last_statement(TSNode body) {
   return {};
 }
 
+bool nested_definition(TSNode node) {
+  return method(node) || among(node, {"class", "module", "singleton_class"});
+}
+
+void extract_parameter_uses(Function &function, TSNode body, std::string_view source) {
+  ParameterReferences references(function, source);
+  syntax::walk(body, [&](TSNode node, const std::vector<TSNode> &ancestors) {
+    const auto parent = syntax::parent(ancestors);
+    const bool shorthand = kind(node) == "hash_key_symbol" && kind(parent) == "pair" &&
+                           !present(child(parent, "value"));
+    if (kind(node) == "identifier" || shorthand) {
+      references.add(node, [&](std::string_view name, bool target) {
+        if ((target && kind(parent) != "operator_assignment") ||
+            ts_node_eq(node, child(parent, "method")) ||
+            (kind(parent) == "assignment" && ts_node_eq(node, child(parent, "left"))) ||
+            among(parent, {"left_assignment_list", "destructured_left_assignment", "rest_assignment"})) {
+          return false;
+        }
+        const auto shadowed = block_bindings(source, ancestors);
+        return std::find(shadowed.begin(), shadowed.end(), name) == shadowed.end();
+      });
+    }
+    return !nested_definition(node) &&
+           !among(node, {"parameters", "block_parameters", "lambda_parameters"});
+  });
+  references.resolve(function, {});
+}
+
 void extract_body(Function &function, TSNode node, std::string_view source) {
   const auto body = child(node, "body");
   const auto tail = kind(body) == "body_statement" ? last_statement(body) : body;
   syntax::walk(body, [&](TSNode statement, const std::vector<TSNode> &ancestors) {
-    if (method(statement) || among(statement, {"class", "module", "singleton_class"})) {
+    if (nested_definition(statement)) {
       return false;
     }
     if (kind(statement) == "call" ||
@@ -380,6 +409,9 @@ void extract_body(Function &function, TSNode node, std::string_view source) {
     }
     return true;
   });
+  if (!function.parameters.empty()) {
+    extract_parameter_uses(function, body, source);
+  }
 }
 } // namespace
 

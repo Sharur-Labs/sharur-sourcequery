@@ -27,7 +27,7 @@ TEST(NativeJava, DiscoversJavaAndQueriesTheExample) {
   EXPECT_FALSE(files[1].has_errors);
 
   sq::QueryEngine engine(files);
-  const auto overview = engine.query("OVERVIEW");
+  const auto overview = engine.query("OVERVIEW SUMMARY");
   ASSERT_EQ(overview.rows.size(), 1U);
   EXPECT_EQ(overview.rows[0],
             (std::vector<Value>{"java", Number{2}, Number{3}, Number{3}, Number{0}}));
