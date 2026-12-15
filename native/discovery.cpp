@@ -65,7 +65,7 @@ std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors, b
 } // namespace
 
 std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
-                                 std::optional<RuleDiscovery> rule_discovery) {
+                                 std::vector<Rule> *rules) {
   const auto root = fs::canonical(path);
   if (!fs::is_directory(root)) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
@@ -73,17 +73,15 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
 
   std::vector<SourceFile> files;
   std::array<char, std::size_t{16} * 1024> buffer{};
-  for (const auto &source_path : list_sources(root, errors, rule_discovery.has_value())) {
-    const bool rules = rule_discovery && is_rule_file(source_path);
-    auto &file_errors = rules ? rule_discovery->errors : errors;
+  for (const auto &source_path : list_sources(root, errors, rules != nullptr)) {
     auto relative = source_path.lexically_relative(root).generic_string();
     if (!detail::valid_utf8(relative)) {
-      warn(file_errors, root, source_path, "path is not UTF-8");
+      warn(errors, root, source_path, "path is not UTF-8");
       continue;
     }
     std::ifstream stream(source_path, std::ios::binary);
     if (!stream) {
-      warn(file_errors, root, source_path, "cannot open file");
+      warn(errors, root, source_path, "cannot open file");
       continue;
     }
     std::string source;
@@ -94,19 +92,18 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
     }
 
     if (source.size() > max_source_bytes) {
-      warn(file_errors, root, source_path, "file exceeds 4 MiB");
+      warn(errors, root, source_path, "file exceeds 4 MiB");
     } else if (stream.bad() || !stream.eof()) {
-      warn(file_errors, root, source_path, "cannot read file");
+      warn(errors, root, source_path, "cannot read file");
     } else if (!detail::valid_utf8(source)) {
-      warn(file_errors, root, source_path, "source is not UTF-8");
-    } else if (rules) {
+      warn(errors, root, source_path, "source is not UTF-8");
+    } else if (rules != nullptr && is_rule_file(source_path)) {
       try {
         auto parsed = parse_rules(source, relative);
-        auto &entries = rule_discovery->rules;
-        entries.insert(entries.end(), std::make_move_iterator(parsed.begin()),
-                       std::make_move_iterator(parsed.end()));
+        rules->insert(rules->end(), std::make_move_iterator(parsed.begin()),
+                      std::make_move_iterator(parsed.end()));
       } catch (const std::invalid_argument &error) {
-        detail::diagnostic(file_errors, "warning", error.what());
+        detail::diagnostic(errors, "warning", error.what());
       }
     } else {
       auto language = language_for(relative);
