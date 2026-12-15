@@ -65,5 +65,6 @@ sq . --status-json -q "DEFINITIONS 'greet'"
 When a query has matches, its JSON status record includes a `labels` array.
 Each entry includes a one-based result `row`, repository-relative `path`,
 `line`, `column`, `rule` name and `message`. Query packs report labels with
-each query in pack order. Labels and rule-file warnings leave query row
-counts, exit status and strict index coverage checks unchanged.
+each query in pack order. Labels leave query row counts and exit status
+unchanged. Rule-file warnings count toward incomplete coverage in
+`--strict` mode. Queries still run and report their results.

@@ -21,8 +21,6 @@ struct RuleNumber {
   enum class Comparison : std::uint8_t { equal, at_least, at_most };
   Comparison comparison;
   std::size_t value;
-
-  [[nodiscard]] bool matches(std::size_t actual) const;
 };
 
 struct Rule {
@@ -31,9 +29,9 @@ struct Rule {
   std::optional<RuleNumber> hop, fanout;
   std::optional<std::string> status, definition, function, callee;
   std::optional<bool> crosses_module;
-
-  [[nodiscard]] bool matches(const RuleFacts &facts) const;
 };
+
+[[nodiscard]] bool rule_matches(const Rule &rule, const RuleFacts &facts);
 
 // Throws std::invalid_argument with the file location of malformed syntax.
 std::vector<Rule> parse_rules(std::string_view source, std::string_view path);

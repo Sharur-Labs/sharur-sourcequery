@@ -309,9 +309,10 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
   if (bindings.count("limit") != 0) {
     sql += " LIMIT :limit";
   }
-  const auto builtin = definitions ? Builtin::definitions
-                       : calls_from ? Builtin::calls_from
-                                    : Builtin::calls_to;
+  auto builtin = calls_from ? Builtin::calls_from : Builtin::calls_to;
+  if (definitions) {
+    builtin = Builtin::definitions;
+  }
   return TraceQuery{std::move(sql), std::move(bindings), builtin};
 }
 
