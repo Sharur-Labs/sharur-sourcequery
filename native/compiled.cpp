@@ -824,7 +824,7 @@ private:
         for (const auto result : named_children(field(definition, "result"))) {
           for (const auto name : fields(result, "name")) {
             if (text(name) != "_") {
-              site.identifiers.emplace_back(text(name));
+              site.identifiers.append(text(name));
             }
           }
         }

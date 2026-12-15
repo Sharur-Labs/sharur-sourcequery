@@ -1,5 +1,7 @@
 #pragma once
 
+#include "identifiers.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -56,7 +58,7 @@ struct Argument {
   std::string text;
   int position = 0, line = 0, column = 0;
   ByteOffset offset = 0;
-  Names identifiers;
+  Identifiers identifiers;
   BindingKind kind = BindingKind::positional;
   // A named argument keyword is part of the owned argument text. Store byte offsets so
   // moving the record cannot invalidate the name.
@@ -80,7 +82,7 @@ struct Call {
 };
 struct Assignment {
   std::string name;
-  Names identifiers;
+  Identifiers identifiers;
   ByteOffset offset = 0,
              scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
   int line = 0, column = 0;
@@ -90,7 +92,7 @@ struct Assignment {
 struct ReturnValue {
   int line, column;
   ByteOffset offset;
-  Names identifiers;
+  Identifiers identifiers;
   std::optional<CallSite> result_call;
   BranchPath branches;
   ByteOffset end_offset = 0;

@@ -114,7 +114,7 @@ std::string branch_text(const BranchPath &path) {
   return result;
 }
 
-std::string references(const Names &names) {
+std::string references(const Identifiers &names) {
   std::string detail;
   for (const auto &name : names) {
     if (!detail.empty()) {
@@ -128,8 +128,8 @@ std::string references(const Names &names) {
   return snippet(detail);
 }
 
-std::string_view sole_identifier(const Names &names) {
-  return names.size() == 1 ? std::string_view(names.front()) : std::string_view{};
+std::string_view sole_identifier(const Identifiers &names) {
+  return names.single() ? std::string_view(names.front()) : std::string_view{};
 }
 
 class Graph {
@@ -450,7 +450,7 @@ private:
 struct Event {
   ByteOffset offset;
   Id point;
-  const Names *names;
+  const Identifiers *names;
   const BranchPath *branches;
   const Assignment *assignment = nullptr;
   std::optional<CallSite> result_call = std::nullopt;
@@ -477,7 +477,7 @@ void read_event(Graph &graph, Bindings &bindings, const Spans &spans, const Even
       graph.add_edge(call->second, event.point);
     }
   }
-  if (event.names->size() == 1) {
+  if (event.names->single()) {
     const auto point = bindings.source(event.names->front(), event.offset);
     if (point != none) {
       graph.add_edge(point, event.point);

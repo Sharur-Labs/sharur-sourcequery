@@ -11,6 +11,25 @@
 namespace {
 namespace fs = std::filesystem;
 
+TEST(IdentifierStorage, PreservesEmptyLongAndMultibyteNamesAcrossCopies) {
+  const sq::Identifiers none;
+  EXPECT_TRUE(none.empty());
+  EXPECT_FALSE(none.single());
+  const sq::Identifiers one{u8"café"};
+  EXPECT_TRUE(one.single());
+  EXPECT_EQ(one.front(), u8"café");
+  sq::Names expected{"", "label", std::string(127, 'x'), std::string(128, 'y'),
+                     std::string(16384, 'z'), std::string("a\0b", 3), u8"café", "label"};
+  sq::Identifiers names(expected);
+  auto copy = names;
+  names = {};
+  EXPECT_FALSE(copy.single());
+  EXPECT_EQ(copy, expected);
+  copy.append("other");
+  expected.emplace_back("other");
+  EXPECT_EQ(copy, expected);
+}
+
 class NativeMemory : public testing::Test {
 protected:
   void SetUp() override {
