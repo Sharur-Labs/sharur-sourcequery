@@ -294,6 +294,9 @@ public:
     while (callee.size() >= 2 && callee.front() == '(' && callee.back() == ')') {
       callee = trim(callee.substr(1, callee.size() - 2));
     }
+    if (source.language == "ruby") {
+      return resolve_ruby(source, caller, callee);
+    }
     auto names =
         name_parts(callee, c_family(source.language) || source.language == "rust" ? "::" : ".");
     if (names.empty()) {
@@ -351,6 +354,14 @@ private:
       if (!function.eligible) {
         continue;
       }
+      if (file.language == "ruby") {
+        if (function.scope.empty()) {
+          add_candidate(local_[{file.path, function.name}], &function);
+        } else {
+          add_candidate(shared_[{file.language, {}, function.scope + function.name}], &function);
+        }
+        continue;
+      }
       auto scope = location.prefix;
       const auto inner = name_parts(function.scope, "::");
       scope.insert(scope.end(), inner.begin(), inner.end());
@@ -380,6 +391,44 @@ private:
       }
     }
     return shared;
+  }
+
+  [[nodiscard]] Resolution resolve_ruby(const SourceFile &source, const Function &caller,
+                                        std::string_view callee) const {
+    const auto scoped = [&](const std::string &name) {
+      return find(shared_, Shared{source.language, {}, name});
+    };
+    const auto dot = callee.rfind('.');
+    const auto colon = callee.rfind("::");
+    const auto separator = dot != std::string_view::npos ? dot : colon;
+    if (separator == std::string_view::npos) {
+      return resolve_match(caller.scope.empty()
+                               ? find(local_, Symbols{source.path, std::string(callee)})
+                               : scoped(caller.scope + std::string(callee)));
+    }
+    auto receiver = trim(callee.substr(0, separator));
+    if (dot != std::string_view::npos && !receiver.empty() && receiver.back() == '&') {
+      receiver = trim(receiver.substr(0, receiver.size() - 1));
+    }
+    const auto name = std::string(trim(callee.substr(separator + (dot == separator ? 1 : 2))));
+    if (receiver == "self") {
+      return resolve_match(caller.scope.empty() ? find(local_, Symbols{source.path, name})
+                                                : scoped(caller.scope + name));
+    }
+    auto owner = name_parts(receiver, "::");
+    if (owner.empty()) {
+      return unsupported;
+    }
+    const auto key = qualified({}, owner) + "." + name;
+    auto matches = scoped(key);
+    if (!owner.front().empty() && !caller.scope.empty()) {
+      const auto local = scoped(caller.scope.substr(0, caller.scope.size() - 1) + "::" + key);
+      if (local.value != nullptr) {
+        add_candidate(matches, local.value);
+        matches.ambiguous = matches.ambiguous || local.ambiguous;
+      }
+    }
+    return resolve_match(matches);
   }
 
   [[nodiscard]] Resolution resolve_c(const SourceFile &source, const Function &caller,
@@ -652,12 +701,12 @@ private:
 
 class Signature {
 public:
-  Signature(const Function &target, bool python) : python_(python) {
+  Signature(const Function &target, bool keywords, bool ruby) : keyword_binding_(keywords), ruby_(ruby) {
     for (const auto &parameter : target.parameters) {
       if (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::positional_only) {
         positional_.emplace(parameter.position, &parameter);
       }
-      if (python &&
+      if (keyword_binding_ &&
           (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::keyword_only)) {
         keywords_.emplace(parameter.name, &parameter);
       }
@@ -668,23 +717,29 @@ public:
     std::vector<const Parameter *> parameters;
     parameters.reserve(call.arguments.size());
     std::unordered_map<const Parameter *, int> supplied;
+    // An expanded Ruby hash may replace a written keyword argument.
+    const bool expanded_keywords = ruby_ && std::any_of(
+        call.arguments.begin(), call.arguments.end(), [](const Argument &argument) {
+          return argument.kind == BindingKind::variadic_keyword ||
+                 (argument.kind == BindingKind::variadic_positional && argument.text == "...");
+        });
     bool expanded = false;
     int position = 0;
     for (const auto &argument : call.arguments) {
       const Parameter *parameter = nullptr;
-      if (python_ && argument.kind == BindingKind::keyword) {
+      if (keyword_binding_ && !expanded_keywords && argument.kind == BindingKind::keyword) {
         parameter = find(keywords_, argument_keyword(argument));
       } else if (argument.kind == BindingKind::variadic_positional) {
         expanded = true;
       } else if (argument.kind == BindingKind::positional && !expanded) {
-        parameter = find(positional_, python_ ? ++position : argument.position);
+        parameter = find(positional_, keyword_binding_ ? ++position : argument.position);
       }
-      if (parameter != nullptr && python_) {
+      if (parameter != nullptr && keyword_binding_) {
         ++supplied[parameter];
       }
       parameters.push_back(parameter);
     }
-    if (python_) {
+    if (keyword_binding_) {
       for (auto &parameter : parameters) {
         if (parameter != nullptr && supplied[parameter] > 1) {
           parameter = nullptr;
@@ -695,7 +750,7 @@ public:
   }
 
 private:
-  bool python_;
+  bool keyword_binding_, ruby_;
   std::unordered_map<int, const Parameter *> positional_;
   std::unordered_map<std::string_view, const Parameter *> keywords_;
 };
@@ -772,8 +827,9 @@ void visit_links(const std::vector<SourceFile> &files,
           }
           continue;
         }
+        const bool ruby = file.language == "ruby";
         const auto signature = signatures.try_emplace(resolution.function, *resolution.function,
-                                                      file.language == "python");
+                                                      file.language == "python" || ruby, ruby);
         const auto parameters = signature.first->second.bind(call);
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];
