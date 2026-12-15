@@ -625,6 +625,7 @@ struct QueryEngine::OverviewOffsets {
     }
   };
 
+  bool file_ids_in_path_order = false;
   Rows all;
   std::map<std::string, Rows> languages;
 
@@ -640,6 +641,7 @@ struct QueryEngine::OverviewOffsets {
     // std::string order matches SQLite's BINARY collation on path.
     if (std::is_sorted(files.begin(), files.end(),
                        [](const auto &left, const auto &right) { return left.path < right.path; })) {
+      file_ids_in_path_order = true;
       for (std::size_t index = 0; index < files.size(); ++index) {
         append(index);
       }
@@ -988,7 +990,8 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     result.full_text = query.full_text;
     return result;
   };
-  if (auto navigation = compile_navigation(sql, parameters)) {
+  if (auto navigation =
+          compile_navigation(sql, parameters, overview_offsets_->file_ids_in_path_order)) {
     if (navigation->seek_overview) {
       overview_offsets_->seek(navigation->bindings);
     }

@@ -12,6 +12,23 @@ using sq::Value;
 using Rows = std::vector<std::vector<Value>>;
 using Number = std::int64_t;
 
+TEST(NativeNavigation, OrdersSymbolLookupsIdenticallyForSortedAndUnsortedReaders) {
+  const std::string source =
+      "function render(x) { first(x); second(x); }\nfunction render(x) { third(x); }";
+  const auto a = sq::parse_file("a.js", source, "javascript");
+  const auto b = sq::parse_file("b.js", source, "javascript");
+  const auto sorted = QueryEngine({a, b}).reader();
+  const auto reversed = QueryEngine({b, a}).reader();
+  for (const std::string command : {"DEFINITIONS 'render'", "CALLS FROM 'render'"}) {
+    const auto complete = reversed->query(command);
+    ASSERT_EQ(complete.rows.size(), command.front() == 'D' ? 4U : 6U);
+    EXPECT_EQ(sorted->query(command).rows, complete.rows);
+    EXPECT_EQ(sorted->query(command + " LIMIT 3").rows,
+              Rows(complete.rows.begin(), complete.rows.begin() + 3));
+    EXPECT_TRUE(sorted->query(command + " LIMIT 0").rows.empty());
+  }
+}
+
 TEST(NativeNavigation, FindsDefinitionsAtDistinctLocations) {
   QueryEngine engine({sq::parse_file("preview.js", "function greet() {}\n", "javascript"),
                       sq::parse_file("compose.js", "\nfunction greet() {}\n", "javascript")});
