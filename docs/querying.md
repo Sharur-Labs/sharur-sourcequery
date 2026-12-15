@@ -17,6 +17,18 @@ paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
+## Run a statement from a parameter
+
+Use `-q :NAME` when a `--param NAME=VALUE` argument supplies the complete
+statement. Pass the parameter before or after `-q`. Its value must be text.
+Named parameters inside the statement still bind values in the usual way.
+This form also works with repeated `-q`, `--status-json` and `--strict`.
+
+```sh
+build/sourcequery examples/greetings -q :query \
+  --param query="DEFINITIONS :symbol" --param symbol=greet
+```
+
 ## Run a query pack
 
 Use `--pack FILE` to run a UTF-8 script and label each result with its
