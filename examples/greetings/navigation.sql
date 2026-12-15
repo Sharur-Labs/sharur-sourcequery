@@ -1,4 +1,4 @@
--- Which languages and files are in the index?
+-- Which files, functions and parameter names are in the index?
 OVERVIEW;
 
 -- Where is greet defined?

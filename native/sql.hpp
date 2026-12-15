@@ -31,10 +31,16 @@ struct Result {
   bool trace = false;
   bool trace_limited = false;       // LIMIT 0 was requested, or a positive limit hid further rows.
   std::vector<TraceRow> trace_rows; // Aligned with rows for TRACE commands.
+  bool full_text = false;          // Preserve complete text cells when rendering navigation output.
 };
 struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+namespace detail {
+enum class CompletionName;
+struct CompletionMatches;
+}
+struct CompletionResult;
 class QueryEngine {
 public:
   explicit QueryEngine(std::vector<SourceFile> files);
@@ -52,6 +58,10 @@ public:
   [[nodiscard]] static std::string schema();
 
 private:
+  friend CompletionResult complete(std::string_view, std::size_t, const QueryEngine *,
+                                   const Bindings &);
+  [[nodiscard]] detail::CompletionMatches completion_names(detail::CompletionName kind,
+                                                            std::string_view prefix) const;
   static constexpr int max_sql_bytes = 100'000;
   struct Lifetime;
   std::shared_ptr<Lifetime> lifetime_;
