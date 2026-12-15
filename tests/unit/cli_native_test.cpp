@@ -470,6 +470,117 @@ TEST_F(NativeCliTest, RepositoryRulesLabelOnlyTheSelectedTraceTree) {
   EXPECT_EQ(filtered.output.find("label [handoff]"), std::string::npos);
 }
 
+TEST_F(NativeCliTest, TraceRuleSequencesFollowVisibleParents) {
+  write("app.js", "import { process } from './route.js';\n"
+                  "function build(title) { process(title); terminal(title); }\n"
+                  "function terminal(label) { return label; }\n");
+  write("route.js", "export function process(value) { const alias = value; decorate(alias); }\n"
+                    "function decorate(label) { return wrap(label); }\n"
+                    "function wrap(text) { return text; }\n");
+  write("rules.sq",
+        "RULE 'connected' WHEN BUILTIN = 'TRACE' AND PATH = 'app.js' AND CROSSES_MODULE = TRUE\n"
+        "  THEN PATH = 'route.js' AND CALLEE = 'decorate'\n"
+        "  THEN PATH = 'route.js' AND CALLEE = 'wrap' AND STATUS = 'terminal'\n"
+        "  EMIT 'Open the wrapper';\n"
+        "RULE 'shortcut' WHEN BUILTIN = 'TRACE' AND CROSSES_MODULE = TRUE\n"
+        "  THEN STATUS = 'terminal' EMIT 'Skipped a handoff';\n");
+
+  const std::string query = "TRACE PARAMETER 'title' IN 'build'";
+  const auto result = invoke({"--strict", "--status-json", "-q", query,
+                              "-q", query + " TO 'wrap'"});
+
+  ASSERT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  EXPECT_NE(result.output.find(
+                R"("rows":4,"labels":[{"row":4,"path":"route.js","line":2,"column":35,"rule":"connected","message":"Open the wrapper"}])"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(R"("rows":1})"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, LifecycleRuleSequencesFollowEventParentsAndReload) {
+  write("app.js", "import { process } from './route.js';\n"
+                  "function build(title) { process(title); terminal(title); }\n"
+                  "function terminal(label) { return label; }\n");
+  write("route.js", "export function process(value) {\n"
+                    "  const alias = value;\n"
+                    "  return alias;\n"
+                    "}\n");
+  write("rules.sq",
+        "RULE 'returned-value' WHEN BUILTIN = 'LIFECYCLE' AND KIND = 'assignment'\n"
+        "  THEN KIND = 'return' AND PATH = 'route.js' EMIT 'Returns the alias';\n"
+        "RULE 'wrong-branch' WHEN BUILTIN = 'LIFECYCLE' AND KIND = 'assignment'\n"
+        "  THEN KIND = 'return' AND PATH = 'app.js' EMIT 'On another branch';\n");
+
+  const std::string query = "LIFECYCLE FROM 'app.js' LINE 2 COLUMN 16 SYMBOL 'title'";
+  const auto json = invoke({"--strict", "--status-json", "-q", query});
+  ASSERT_EQ(json.status, 0) << json.errors;
+  EXPECT_TRUE(json.errors.empty());
+  EXPECT_NE(json.output.find(
+                R"("labels":[{"row":8,"path":"route.js","line":3,"column":3,"rule":"returned-value","message":"Returns the alias"}])"),
+            std::string::npos);
+
+  InputWithEdit script(
+      query + ";\n",
+      [&] {
+        write("rules.sq",
+              "RULE 'caller-result' WHEN BUILTIN = 'LIFECYCLE' AND KIND = 'return'\n"
+              "  AND PATH = 'route.js' THEN KIND = 'call_result' AND PATH = 'app.js'\n"
+              "  EMIT 'Back in the caller';\n");
+      },
+      ".reload\n" + query + ";\n");
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  ASSERT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  const auto before = result.output.find("route.js:3:3 label [returned-value] Returns the alias");
+  const auto reload = result.output.find("Index reloaded.");
+  const auto after = result.output.find("app.js:2:25 label [caller-result] Back in the caller");
+  ASSERT_NE(before, std::string::npos);
+  ASSERT_NE(reload, std::string::npos);
+  ASSERT_NE(after, std::string::npos);
+  EXPECT_LT(before, reload);
+  EXPECT_LT(reload, after);
+  EXPECT_EQ(result.output.find("label [returned-value]", reload), std::string::npos);
+  EXPECT_EQ(result.output.find("label [wrong-branch]"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, InputRulesMatchScopedFormalParameterRows) {
+  write("app.js", "import { show } from './layout.js';\n"
+                  "function build(title) { const label = title; show(label); return title; }\n");
+  write("preview.js", "function build(title) { show(title); }\n");
+  write("layout.js", "export function show(item) { return item; }\n");
+  write("rules.sq",
+        "RULE 'title-field' WHEN INPUT = 'title' AND FUNCTION = 'build' AND PATH = 'app.js'\n"
+        "  EMIT 'Title shown on the card';\n"
+        "RULE 'layout-input' WHEN INPUT = '*' AND FUNCTION = 'show' AND PATH = 'layout.js'\n"
+        "  EMIT 'Layout input';\n"
+        "RULE 'wrong-path' WHEN INPUT = 'title' AND PATH = 'App.js' EMIT 'Path differs by case';\n"
+        "RULE 'local-alias' WHEN INPUT = 'label' EMIT 'Alias name';\n");
+  write("queries.sql", "TRACE PARAMETER 'title' IN 'build';\n"
+                       "LOCATE ':title';\n"
+                       "LOCATE 'app.js' LINE 2;\n"
+                       "LIFECYCLE FROM 'app.js' LINE 2 COLUMN 16 SYMBOL 'title';\n");
+
+  const auto result = invoke({"--strict", "--status-json", "--pack", (root_ / "queries.sql").string()});
+
+  ASSERT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  EXPECT_NE(result.output.find(
+                R"("rows":2,"labels":[{"row":1,"path":"app.js","line":2,"column":46,"rule":"title-field","message":"Title shown on the card"}])"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(
+                R"("rows":4,"labels":[{"row":1,"path":"app.js","line":2,"column":39,"rule":"title-field","message":"Title shown on the card"},)"
+                R"({"row":2,"path":"app.js","line":2,"column":51,"rule":"title-field","message":"Title shown on the card"},)"
+                R"({"row":3,"path":"app.js","line":2,"column":66,"rule":"title-field","message":"Title shown on the card"}])"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(R"("rows":1})"), std::string::npos);
+  EXPECT_NE(result.output.find(
+                R"("rows":7,"labels":[{"row":1,"path":"app.js","line":2,"column":16,"rule":"title-field","message":"Title shown on the card"},)"
+                R"({"row":5,"path":"layout.js","line":1,"column":22,"rule":"layout-input","message":"Layout input"}])"),
+            std::string::npos);
+}
+
 TEST_F(NativeCliTest, RepositoryRulesAnnotateNativeCommandsInPacksAndJson) {
   write("app.js", "function greet(label) { render(label); }\n");
   write("rules.sq",

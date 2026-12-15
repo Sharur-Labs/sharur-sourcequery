@@ -8,6 +8,7 @@
 #include <optional>
 #include <ostream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace sq {
 namespace {
@@ -27,9 +28,13 @@ public:
     return value == nullptr ? std::string_view{} : std::string_view(*value);
   }
 
-  std::int64_t number(const Row &row, std::string_view name) const {
-    const auto *value = std::get_if<std::int64_t>(find(row, name));
-    return value == nullptr ? 0 : *value;
+  std::optional<Id> integer(const Row &row, std::string_view name) const {
+    const auto *value = std::get_if<Id>(find(row, name));
+    return value == nullptr ? std::nullopt : std::optional(*value);
+  }
+
+  Id number(const Row &row, std::string_view name) const {
+    return integer(row, name).value_or(0);
   }
 
   bool contains(std::string_view name) const { return columns_.count(name) != 0; }
@@ -66,6 +71,7 @@ std::vector<Id> read_path(std::string_view path) {
 
 struct Node {
   std::size_t first_row = 0;
+  std::size_t parent = 0;
   std::optional<std::size_t> row;
   std::vector<std::size_t> children;
   std::unordered_map<Id, std::size_t> indices;
@@ -80,6 +86,7 @@ std::size_t child(std::vector<Node> &nodes, std::size_t parent_index, Id id,
     parent.children.push_back(index);
     nodes.emplace_back();
     nodes.back().first_row = row_index;
+    nodes.back().parent = parent_index;
   }
   return index;
 }
@@ -128,62 +135,165 @@ void function(std::ostream &output, std::string_view name, std::string_view para
   output << detail::display_text(name) << '(' << detail::display_text(parameter) << ')';
 }
 
-void visit_row_labels(const Result &result, const Fields &fields, const std::vector<Rule> &rules,
-                      std::size_t row_index, std::optional<std::size_t> fanout,
-                      const LabelVisitor &visit) {
-  const auto builtin = result.builtin;
-  const auto &row = result.rows[row_index];
+RuleFacts row_facts(Builtin builtin, const Row &row, const Fields &fields,
+                    std::optional<std::size_t> fanout = std::nullopt) {
   const auto path = fields.text(row, "path");
   const auto target = fields.text(row, "target_path");
   const bool trace = builtin == Builtin::trace;
-  const bool locate_line = builtin == Builtin::locate && fields.contains("start_line");
+  const bool lifecycle = builtin == Builtin::lifecycle;
   const auto crosses = trace && !path.empty() && !target.empty()
                            ? std::optional(path != target)
                            : std::nullopt;
-  const auto hop = trace || builtin == Builtin::lifecycle
+  const auto hop = trace || lifecycle
                        ? std::optional(static_cast<std::size_t>(fields.number(row, "hop")))
                        : std::nullopt;
   const bool calls = builtin == Builtin::calls_to || builtin == Builtin::calls_from;
   const auto name = fields.text(row, calls ? "caller" : "function_name");
-  const auto callee = fields.text(row, "callee");
-  const RuleFacts facts{builtin, hop, fanout, fields.text(row, "status"), name, callee, crosses};
-  const bool call_location = trace || (locate_line && !callee.empty());
-  const auto *line_field = locate_line ? "start_line" : "line";
-  const auto *column_field = locate_line ? "start_column" : "column";
-  if (call_location) {
-    line_field = "call_line";
-    column_field = "call_column";
+  const auto kind = fields.text(row, "kind");
+  std::string_view input;
+  if (trace || builtin == Builtin::locate) {
+    input = fields.text(row, "parameter");
+  } else if (lifecycle && kind == "parameter") {
+    input = fields.text(row, "symbol");
   }
-  const auto line = fields.number(row, line_field);
-  const auto column =
-      trace ? metadata(result, row_index).call_column : fields.number(row, column_field);
-  for (const auto &rule : rules) {
-    if (rule_matches(rule, facts)) {
-      visit({row_index, rule.name, rule.message, path, line, column});
+  return {builtin, hop, fanout, fields.text(row, "status"), name, fields.text(row, "callee"),
+          crosses, kind, input, path};
+}
+
+std::size_t trace_fanout(const std::vector<Node> &nodes, std::size_t node) {
+  return nodes[nodes[node].parent].children.size();
+}
+
+bool trace_matches(const Rule &rule, RuleFacts facts, const Result &result, const Fields &fields,
+                   const std::vector<Node> &nodes, std::size_t node) {
+  for (auto step = rule.then.rbegin(); step != rule.then.rend(); ++step) {
+    if (!rule_matches(*step, facts)) {
+      return false;
     }
+    node = nodes[node].parent;
+    const auto parent = nodes[node].row;
+    if (!parent) {
+      return false;
+    }
+    facts = row_facts(result.builtin, result.rows[*parent], fields, trace_fanout(nodes, node));
+  }
+  return rule_matches(rule, facts);
+}
+
+struct LifecycleRuleRow {
+  RuleFacts facts;
+  std::optional<Id> id, parent;
+  bool cycle;
+};
+
+using RowMatches = std::vector<std::vector<std::size_t>>;
+
+void match_lifecycle(const Rule &rule, std::size_t rule_index,
+                     const std::vector<LifecycleRuleRow> &rows, RowMatches &matches) {
+  std::unordered_set<Id> previous, next;
+  for (const auto &row : rows) {
+    if (row.id && !row.cycle && rule_matches(rule, row.facts)) {
+      previous.insert(*row.id);
+    }
+  }
+  for (std::size_t step = 0; step < rule.then.size() && !previous.empty(); ++step) {
+    const bool last = step + 1 == rule.then.size();
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+      const auto &row = rows[index];
+      if (!row.parent || previous.count(*row.parent) == 0 ||
+          !rule_matches(rule.then[step], row.facts)) {
+        continue;
+      }
+      if (last) {
+        matches[index].push_back(rule_index);
+      } else if (row.id && !row.cycle) {
+        next.insert(*row.id);
+      }
+    }
+    // Rows with the same event ID can represent different incoming edges.
+    // Merge only after the entire step so each scan follows exactly one edge.
+    previous.swap(next);
+    next.clear();
   }
 }
 
-std::vector<std::size_t> trace_fanouts(const Result &result) {
-  std::vector<std::size_t> row_nodes;
-  row_nodes.reserve(result.rows.size());
-  const auto nodes = build_tree(result, &row_nodes);
-  std::vector<std::size_t> node_fanouts(nodes.size());
-  for (const auto &parent : nodes) {
-    for (const auto child : parent.children) {
-      node_fanouts[child] = parent.children.size();
+class RuleLabels {
+public:
+  RuleLabels(const Result &result, const Fields &fields, const std::vector<Rule> &rules)
+      : result_(result), fields_(fields), rules_(rules) {
+    if (result_.builtin != Builtin::lifecycle) {
+      return;
+    }
+    std::vector<LifecycleRuleRow> rows;
+    for (std::size_t index = 0; index < rules_.size(); ++index) {
+      const auto &rule = rules_[index];
+      if (rule.then.empty() || rule.builtin != Builtin::lifecycle) {
+        continue;
+      }
+      if (lifecycle_matches_.empty()) {
+        lifecycle_matches_.resize(result_.rows.size());
+        rows.reserve(result_.rows.size());
+        for (const auto &row : result_.rows) {
+          rows.push_back({row_facts(result_.builtin, row, fields_), fields_.integer(row, "id"),
+                          fields_.integer(row, "parent"), fields_.text(row, "via") == "cycle"});
+        }
+      }
+      match_lifecycle(rule, index, rows, lifecycle_matches_);
     }
   }
-  for (auto &node : row_nodes) {
-    node = node_fanouts[node];
+
+  void visit(std::size_t row_index, const LabelVisitor &visitor,
+             const std::vector<Node> *nodes = nullptr, std::size_t node = 0) const {
+    const auto &row = result_.rows[row_index];
+    const auto fanout = nodes == nullptr ? std::nullopt : std::optional(trace_fanout(*nodes, node));
+    const auto facts = row_facts(result_.builtin, row, fields_, fanout);
+    const auto &connected = lifecycle_matches_.empty() ? no_matches_ : lifecycle_matches_[row_index];
+    auto match = connected.begin();
+    for (std::size_t index = 0; index < rules_.size(); ++index) {
+      const auto &rule = rules_[index];
+      bool applies;
+      if (rule.then.empty()) {
+        applies = rule_matches(rule, facts);
+      } else if (nodes != nullptr && rule.builtin == Builtin::trace) {
+        applies = trace_matches(rule, facts, result_, fields_, *nodes, node);
+      } else {
+        applies = match != connected.end() && *match == index;
+        if (applies) {
+          ++match;
+        }
+      }
+      if (applies) {
+        emit(row_index, row, facts, rule, visitor);
+      }
+    }
   }
-  return row_nodes;
-}
+
+private:
+  void emit(std::size_t row_index, const Row &row, const RuleFacts &facts, const Rule &rule,
+            const LabelVisitor &visit) const {
+    const bool trace = result_.builtin == Builtin::trace;
+    const bool locate_line = result_.builtin == Builtin::locate && fields_.contains("start_line");
+    const bool call_location = trace || (locate_line && !facts.callee.empty());
+    const auto *line_field = call_location ? "call_line" : locate_line ? "start_line" : "line";
+    const auto *column_field = call_location ? "call_column" : locate_line ? "start_column" : "column";
+    const auto line = fields_.number(row, line_field);
+    const auto column = trace ? metadata(result_, row_index).call_column
+                              : fields_.number(row, column_field);
+    visit({row_index, rule.name, rule.message, facts.path, line, column});
+  }
+
+  const Result &result_;
+  const Fields &fields_;
+  const std::vector<Rule> &rules_;
+  RowMatches lifecycle_matches_;
+  const std::vector<std::size_t> no_matches_;
+};
 
 class TreePrinter {
 public:
   TreePrinter(std::ostream &output, const Result &result, const std::vector<Rule> &rules)
-      : output_(&output), result_(&result), rules_(&rules), fields_(result.columns) {}
+      : output_(&output), result_(&result), show_labels_(!rules.empty() && result.builtin == Builtin::trace),
+        fields_(result.columns), labels_(result, fields_, rules) {}
 
   void print(const std::vector<Node> &nodes) {
     for (const auto root_index : nodes.front().children) {
@@ -228,13 +338,12 @@ private:
       indent += last ? "   " : "│  ";
       if (node.row) {
         call(*node.row, indent, frame.parent != root && !parent.row);
-        if (!rules_->empty() && result_->builtin == Builtin::trace) {
-          visit_row_labels(*result_, fields_, *rules_, *node.row, parent.children.size(),
-                           [&](const RuleLabel &label) {
-                             *output_ << indent;
-                             print_rule_label(*output_, label);
-                             *output_ << '\n';
-                           });
+        if (show_labels_) {
+          labels_.visit(*node.row, [&](const RuleLabel &label) {
+            *output_ << indent;
+            print_rule_label(*output_, label);
+            *output_ << '\n';
+          }, &nodes, node_index);
         }
       } else {
         omitted(nodes, node);
@@ -295,8 +404,9 @@ private:
 
   std::ostream *output_;
   const Result *result_;
-  const std::vector<Rule> *rules_;
+  bool show_labels_;
   Fields fields_;
+  RuleLabels labels_;
 };
 } // namespace
 
@@ -305,14 +415,24 @@ void visit_rule_labels(const Result &result, const std::vector<Rule> &rules,
   if (rules.empty() || result.builtin == Builtin::none || result.rows.empty()) {
     return;
   }
-  const bool wants_fanout =
-      result.builtin == Builtin::trace &&
-      std::any_of(rules.begin(), rules.end(), [](const Rule &rule) { return rule.fanout.has_value(); });
-  const auto fanouts = wants_fanout ? trace_fanouts(result) : std::vector<std::size_t>{};
   const Fields fields(result.columns);
+  const RuleLabels labels(result, fields, rules);
+  const bool needs_tree = result.builtin == Builtin::trace &&
+      std::any_of(rules.begin(), rules.end(), [](const Rule &rule) {
+        return (!rule.builtin || rule.builtin == Builtin::trace) &&
+               (rule.fanout || !rule.then.empty());
+      });
+  if (needs_tree) {
+    std::vector<std::size_t> row_nodes;
+    row_nodes.reserve(result.rows.size());
+    const auto nodes = build_tree(result, &row_nodes);
+    for (std::size_t row = 0; row < result.rows.size(); ++row) {
+      labels.visit(row, visit, &nodes, row_nodes[row]);
+    }
+    return;
+  }
   for (std::size_t row = 0; row < result.rows.size(); ++row) {
-    visit_row_labels(result, fields, rules, row,
-                     wants_fanout ? std::optional(fanouts[row]) : std::nullopt, visit);
+    labels.visit(row, visit);
   }
 }
 
