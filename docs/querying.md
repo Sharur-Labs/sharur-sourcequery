@@ -113,7 +113,7 @@ Each row has the path, line and byte column of the call, its caller and
 its written callee expression. A query for `console.log` matches that
 spelling in the greetings example. A query for `log` returns no matches.
 These commands can match the same spelling at unrelated sites and leave
-aliases as written. Use `argument_links` or `TRACE` with `DEPTH` to inspect
+aliases as written. Use `argument_links` or `TRACE` to inspect
 supported argument-to-parameter links.
 
 `FILE` selects the exact index-relative path holding the definition or call
@@ -138,15 +138,14 @@ For a specific variable, argument or return location, use the [lifecycle query](
 
 
 ```text
-TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
+TRACE PARAMETER value [IN value] [FILE value] [TO value]
 ```
 
 Values are single-quoted strings or named bindings such as `:parameter`.
 `IN` selects an exact origin function name and `FILE` selects an exact
 origin path relative to the index root, such as `src/compose.js`. `TO`
-filters output by exact callee expression and `LIMIT` accepts a
-nonnegative integer. With `DEPTH` omitted, the trace stays within its
-origin function. For example,
+filters displayed hops by exact callee expression, including matches on
+downstream calls. For example,
 `TRACE PARAMETER 'name' IN 'greet' TO 'display';` shows where a call to
 `display` receives an argument based on `greet`'s `name` parameter.
 
@@ -175,16 +174,17 @@ ORDER BY path, call_line, argument_position;
 
 ### Follow calls across files
 
-Supply `DEPTH` from 1 to 16 to follow statically resolved calls and
-their argument-to-parameter bindings. The origin's local calls count as
-hop 1. Both local and multi-hop traces display a tree rooted at each
-origin parameter. Branches show the argument, the receiving parameter when
-resolved, and the call location. Local aliases and the hop status appear
-where applicable.
+`TRACE` follows statically resolved calls and their argument-to-parameter
+bindings for as many hops as the graph permits. The origin's local calls
+count as hop 1. Each branch ends when forwarding stops, resolution fails,
+or the branch reaches a parameter already on its path. Separate branches
+can reach the same parameter. The default output shows a tree rooted at
+each origin parameter, with arguments, receiving parameters when resolved,
+call locations, local aliases and hop statuses.
 
 ```sh
 build/sourcequery examples/forwarding \
-  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
+  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js'"
 build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 ```
 
@@ -194,8 +194,7 @@ build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 `frame.js`. In the last statement of the tour, `TO 'frame'` selects the
 second hop.
 
-Use `--format classic` to print the local trace table or multi-hop records.
-The records include breadcrumbs with the earlier call locations and argument
+Use `--format classic` to print one record per hop, including breadcrumbs with the earlier call locations and argument
 positions, such as `compose.js:5:12[argument 1]`. Use `.format classic`
 or `.format tree` to switch the trace display in a running shell. SQL
 queries use tables in either mode.
@@ -205,7 +204,6 @@ queries use tables in either mode.
 | `resolved` | The destination parameter has tracked forwarding and the trace can continue |
 | `terminal` | The destination parameter has no tracked forwarding |
 | `cycle` | The destination parameter already appears on this path |
-| `depth_limit` | Continuing would exceed the requested depth |
 | `ambiguous` | More than one target matched |
 | `unresolved` | No target could be located |
 | `unsupported` | The resolver could not model this call |
@@ -265,19 +263,20 @@ direct references and lists recognized aliases separated by ` -> ` for
 indirect references. When several paths exist, the tracer reports a shortest
 one, breaking ties by reference order in the expression.
 
-`argument_links` records call-argument resolution before trace depth and
-cycle checks. Its target ID is set for `resolved` links and joins to
+`argument_links` records call-argument resolution before the trace checks
+for cycles. Its target ID is set for `resolved` links and joins to
 `parameters.id`.
 
-The engine accepts statements up to 100,000 UTF-8 bytes. During query
-execution it checks two limits, two seconds of elapsed time and roughly
-ten million SQLite virtual machine instructions. SQLite values and encoded
-rows are limited to 4 MiB.
+The engine accepts statements up to 100,000 UTF-8 bytes. SQL statements
+have execution budgets of two seconds and roughly ten million SQLite
+virtual machine instructions. SQL values and encoded rows are limited to
+4 MiB. SQL results return up to 1,000 rows and 8 MiB per statement and
+report truncation on standard error. Add `WHERE`, `ORDER BY` and `LIMIT`
+to narrow large SQL results.
 
-The shell returns up to 1,000 rows and 8 MiB of result values per
-statement. It reports result truncation on standard error, abbreviates
-cells longer than 120 characters with `…` and escapes control characters.
-Add `WHERE`, `ORDER BY` and `LIMIT` to narrow large results.
+`TRACE` returns all matching paths. Use `IN` and `FILE` to choose the
+origin, or `TO` to show selected calls along the paths. The shell
+abbreviates long display fields with `…` and escapes control characters.
 
 ## Run the tests
 

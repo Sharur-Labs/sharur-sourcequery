@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -329,6 +330,22 @@ private:
   int checks_ = 0;
 };
 
+class TraceValueLimit {
+public:
+  explicit TraceValueLimit(sqlite3 *db)
+      : db_(db),
+        previous_(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, std::numeric_limits<int>::max())) {}
+  ~TraceValueLimit() { sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, previous_); }
+  TraceValueLimit(const TraceValueLimit &) = delete;
+  TraceValueLimit &operator=(const TraceValueLimit &) = delete;
+  TraceValueLimit(TraceValueLimit &&) = delete;
+  TraceValueLimit &operator=(TraceValueLimit &&) = delete;
+
+private:
+  sqlite3 *db_;
+  int previous_;
+};
+
 void bind_parameters(sqlite3_stmt *statement, const Bindings &parameters) {
   const int count = sqlite3_bind_parameter_count(statement);
   for (int column = 1; column <= count; ++column) {
@@ -387,14 +404,15 @@ TraceRow read_trace_row(sqlite3_stmt *statement, int column) {
           std::get<std::string>(read_value(statement, column + 5))};
 }
 
-struct TraceRun {
-  bool cross_trace;
-  std::optional<std::size_t> visible_limit;
-};
-
-Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
-                 std::optional<TraceRun> trace = std::nullopt) {
-  const ProgressBudget progress(db);
+Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters, bool trace = false) {
+  std::optional<ProgressBudget> progress;
+  std::optional<TraceValueLimit> trace_value_limit;
+  if (trace) {
+    // Breadcrumbs describe the complete path and grow with each resolved hop.
+    trace_value_limit.emplace(db);
+  } else {
+    progress.emplace(db);
+  }
   const char *tail = nullptr;
   auto statement = prepare(db, sql, &tail);
   if (!statement || sqlite3_column_count(statement.get()) == 0) {
@@ -409,21 +427,15 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
   }
   bind_parameters(statement.get(), parameters);
 
-  const int column_count =
-      sqlite3_column_count(statement.get()) - (trace.has_value() ? trace_columns : 0);
+  const int column_count = sqlite3_column_count(statement.get()) - (trace ? trace_columns : 0);
   Result result;
-  result.trace = trace.has_value();
-  result.cross_trace = trace.has_value() && trace->cross_trace;
+  result.trace = trace;
   for (int column = 0; column < column_count; ++column) {
     const auto *name = sqlite3_column_name(statement.get(), column);
     if (name == nullptr) {
       fail(db, SQLITE_NOMEM);
     }
     result.columns.emplace_back(name);
-  }
-  if (trace.has_value() && trace->visible_limit == 0U) {
-    result.trace_limited = true;
-    return result;
   }
 
   std::size_t bytes = 0;
@@ -432,26 +444,23 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
     if (code != SQLITE_ROW) {
       fail(db, code);
     }
-    if (trace.has_value() && trace->visible_limit.has_value() &&
-        result.rows.size() == *trace->visible_limit) {
-      result.trace_limited = true;
-      break;
-    }
-    if (result.rows.size() == max_rows) {
-      result.truncated = true;
-      break;
-    }
-    // Reject an oversized row before copying any of its values out of SQLite.
-    for (int column = 0; column < column_count; ++column) {
-      const auto size = value_size(statement.get(), column);
-      if (size > max_result_bytes - bytes) {
+    if (!trace) {
+      if (result.rows.size() == max_rows) {
         result.truncated = true;
         break;
       }
-      bytes += size;
-    }
-    if (result.truncated) {
-      break;
+      // Reject an oversized row before copying any of its values out of SQLite.
+      for (int column = 0; column < column_count; ++column) {
+        const auto size = value_size(statement.get(), column);
+        if (size > max_result_bytes - bytes) {
+          result.truncated = true;
+          break;
+        }
+        bytes += size;
+      }
+      if (result.truncated) {
+        break;
+      }
     }
     std::vector<Value> row;
     row.reserve(static_cast<std::size_t>(column_count));
@@ -459,7 +468,7 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
       row.push_back(read_value(statement.get(), column));
     }
     result.rows.push_back(std::move(row));
-    if (trace.has_value()) {
+    if (trace) {
       result.trace_rows.push_back(read_trace_row(statement.get(), column_count));
     }
   }
@@ -698,18 +707,7 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
     return run_query(db_, navigation->sql, navigation->bindings);
   }
   if (auto trace = compile_trace(sql, parameters)) {
-    TraceRun run{trace->cross_trace, std::nullopt};
-    const auto limit = trace->bindings.find("limit");
-    if (limit != trace->bindings.end()) {
-      auto &count = std::get<std::int64_t>(limit->second);
-      if (count <= static_cast<std::int64_t>(max_rows)) {
-        run.visible_limit = static_cast<std::size_t>(count);
-        if (count > 0) {
-          ++count;
-        }
-      }
-    }
-    return run_query(db_, trace->sql, trace->bindings, run);
+    return run_query(db_, trace->sql, trace->bindings, true);
   }
   if (auto locate = compile_locate(sql, parameters)) {
     return run_query(db_, locate->sql, locate->bindings);

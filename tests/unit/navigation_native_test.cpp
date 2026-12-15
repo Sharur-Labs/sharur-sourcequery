@@ -53,7 +53,7 @@ TEST(NativeNavigation, MatchesWrittenCallsOnceWithAnyArgumentCount) {
                        std::string("screen.draw")});
   EXPECT_EQ(outgoing.rows, all_calls);
   EXPECT_EQ(engine.query("CALLS TO 'screen.draw'").rows, Rows{all_calls.back()});
-  EXPECT_FALSE(outgoing.cross_trace);
+  EXPECT_FALSE(outgoing.trace);
 }
 
 TEST(NativeNavigation, CountsEachIndexedFileDefinitionAndCallOnce) {

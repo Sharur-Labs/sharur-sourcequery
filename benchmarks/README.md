@@ -5,19 +5,18 @@ four synthetic Python fixtures using the native engine and exits nonzero
 if their forwarding rows, scoped hop order or resolution statuses differ
 from the expected results.
 
-Each fixture follows `browse(label)` from `catalog/current.py`. Local
-`TRACE` shows immediate forwarding. Workflow A starts with local `TRACE`,
-selects the intended origin path, then uses SQL to look up each callee's
-definition and to continue from the corresponding formal parameter when
-there is a unique definition. Workflow B runs one depth-three `TRACE`,
-first across all matching origins and then with `FILE` for the intended
-origin.
+Each fixture follows `browse(label)` from `catalog/current.py`. A SQL query on `flows` shows immediate forwarding. Workflow A starts
+with that query, selects the intended origin path, then uses SQL to look
+up each callee's definition and continue from the corresponding formal
+parameter when there is a unique definition. The benchmark measures two
+forms of workflow B, one `TRACE` across all matching origins and one with
+`FILE` for the intended origin.
 
 Commands count calls to the public query engine. Rows count every returned
 row, including A's intermediate definition lookups. Missing and extra
 count forwarding rows relative to the full trace from the intended origin.
 
-| Fixture | A commands | B commands | Expected rows | Missing in local TRACE | Extra in B without FILE |
+| Fixture | A commands | B commands | Expected rows | Missing in local flows | Extra in B without FILE |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Three-file chain | 6 | 1 | 3 | 2 | 0 |
 | Duplicate origin | 4 | 1 | 2 | 1 | 1 |

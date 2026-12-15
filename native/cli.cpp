@@ -59,14 +59,14 @@ Find exact function names or call expressions, or summarize the index by languag
 FILE selects the exact index-relative path of the definition or call site.
 Try CALLS TO 'display';
 
-TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
+TRACE PARAMETER value [IN value] [FILE value] [TO value]
 Use single-quoted strings or :NAME bindings for values.
 FILE selects the exact index-relative origin path.
-DEPTH 1–16 follows resolved call hops. The local call is hop 1.
+Follows resolved call hops until each branch ends or reaches a cycle.
 With examples/greetings open, run
   TRACE PARAMETER 'name' IN 'greet' TO 'display';
 With examples/forwarding open, run
-  TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
+  TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
 
 LIFECYCLE FROM path LINE n COLUMN n [SYMBOL value]
           [TO path LINE n COLUMN n [SYMBOL value]] [DEPTH n]
@@ -586,7 +586,7 @@ void print_result(std::ostream &output, std::ostream &errors, const Result &resu
                   TraceFormat format, std::string_view label = {}) {
   if (result.trace && format == TraceFormat::tree) {
     print_tree(output, result);
-  } else if (result.cross_trace) {
+  } else if (result.trace) {
     print_hops(output, result);
   } else {
     print_table(output, result);
