@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -98,8 +97,7 @@ std::string language_for(std::string_view path) {
 
 SourceFile parse_file(std::string path, std::string_view source, std::string language) {
   const auto &grammar = grammar_for(language);
-  // Keep one-based byte columns representable in the syntax records.
-  if (source.size() >= static_cast<std::size_t>(std::numeric_limits<int>::max()))
+  if (source.size() > max_source_bytes)
     throw std::length_error("Source file is too large: " + path);
 
   // Each worker reuses its parser. Trees and source text survive only until

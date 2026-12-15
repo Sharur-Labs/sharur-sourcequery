@@ -12,8 +12,10 @@ case-insensitive. Ambiguous `.h` headers use the C++ parser. Sourcequery skips
 symlinks inside the index root and directories named `.git`, `.hg`, `.svn`,
 `.venv`, `venv`, `__pycache__`, `build`, `dist`, `node_modules` or
 `target`. The scan is based on these directory and extension rules. It
-reports and skips unreadable files, files larger than 4 MiB and source or
-paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
+reports and skips unreadable files and source or paths with invalid UTF-8.
+Source files can exceed 4 MiB. The source-size limit is 2 GiB minus 2 bytes
+on platforms with 32-bit integers, so byte offsets and one-based source
+positions fit in the index. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
 
@@ -332,8 +334,9 @@ for cycles. Its target ID is set for `resolved` links and joins to
 
 The engine accepts statements up to 100,000 UTF-8 bytes. SQL statements
 have execution budgets of two seconds and roughly ten million SQLite
-virtual machine instructions. SQL values and encoded rows are limited to
-4 MiB. SQL results return up to 1,000 rows and 8 MiB per statement and
+virtual machine instructions. The 4 MiB limit on values and encoded rows
+applies to user-written SQL. Builtins such as `LOCATE` can read larger
+indexed values. SQL results return up to 1,000 rows and 8 MiB per statement and
 report truncation on standard error. Add `WHERE`, `ORDER BY` and `LIMIT`
 to narrow large SQL results.
 

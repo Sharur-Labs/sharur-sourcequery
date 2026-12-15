@@ -71,6 +71,18 @@ ORDER BY arguments.position;
   EXPECT_NE(QueryEngine::schema().find("CREATE TABLE argument_links"), std::string::npos);
 }
 
+TEST(NativeSql, LocateReadsLargeArgumentsAndRestoresTheSqlValueLimit) {
+  auto data = files();
+  constexpr std::size_t length = 5 * 1024 * 1024;
+  data.front().functions.front().calls.front().arguments.front().text.assign(length, 'x');
+  QueryEngine engine(std::move(data));
+  const auto result = engine.query("LOCATE 'app.py' LINE 4");
+  ASSERT_EQ(result.rows.size(), 2U);
+  EXPECT_FALSE(result.truncated);
+  EXPECT_EQ(std::get<std::string>(result.rows.front().back()).size(), length);
+  EXPECT_THROW(engine.query("SELECT zeroblob(5 * 1024 * 1024)"), QueryError);
+}
+
 TEST(NativeSql, PreservesSqlValuesAndNamedBindingTypes) {
   QueryEngine engine({});
   const std::string text("a\0b", 3);
