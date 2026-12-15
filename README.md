@@ -9,10 +9,10 @@ C++, Rust and Go.
 
 For the Linux binary, see the [installation guide](docs/install.md).
 
-Build with a C compiler, a C++17 compiler, GNU make, SQLite development
-headers and libraries, and `curl`, `sha256sum` and `tar` to fetch and
-verify the pinned Tree-sitter sources. On Debian or Ubuntu, the SQLite
-development package is `libsqlite3-dev`.
+Build with a C compiler, a C++17 compiler, GNU make, the SQLite and libedit
+development libraries, and `curl`, `sha256sum` and `tar` to fetch and
+verify the pinned Tree-sitter sources. On Debian or Ubuntu, install
+`libsqlite3-dev` and `libedit-dev`.
 
 ```sh
 make
