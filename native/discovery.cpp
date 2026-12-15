@@ -186,6 +186,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
       if (warnings[index] == nullptr) {
         auto language = language_for(relative);
         files[index] = parse_file(std::move(relative), source, std::move(language));
+        share_argument_source(files[index], source);
       }
     }
   };

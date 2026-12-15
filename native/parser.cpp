@@ -77,6 +77,18 @@ constexpr auto max_suffix_size = [] {
 
 using Parser = std::unique_ptr<TSParser, decltype(&ts_parser_delete)>;
 using Tree = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
+
+std::size_t argument_prefix_bytes(const Argument &argument) {
+  // Keep one byte beyond the preview limit, and include the full keyword.
+  const auto keyword_end =
+      static_cast<std::size_t>(argument.keyword_offset) + argument.keyword_length;
+  auto keep = std::max(lifecycle_preview_bytes + 1, keyword_end);
+  while (keep < argument.text.size() &&
+         (static_cast<unsigned char>(argument.text[keep]) & 0xc0) == 0x80) {
+    ++keep;
+  }
+  return std::min(keep, argument.text.size());
+}
 } // namespace
 
 std::string language_for(std::string_view path) {
@@ -130,5 +142,44 @@ SourceFile parse_file(std::string path, std::string_view source, std::string lan
   }
   file.functions.shrink_to_fit();
   return file;
+}
+
+void retain_argument_prefix(Argument &argument) {
+  const auto keep = argument_prefix_bytes(argument);
+  if (keep < argument.text.size()) {
+    argument.original_text_length = static_cast<ByteOffset>(argument.text.size());
+    argument.text = argument.text.substr(0, keep);
+  }
+}
+
+void share_argument_source(SourceFile &file, std::string &source) {
+  // Nested calls can contain the same expression bytes in several arguments.
+  // Keep a single source snapshot when it costs less than the discarded text.
+  const std::string_view bytes(source);
+  std::size_t savings = 0;
+  std::vector<Argument *> expressions;
+  for (auto &function : file.functions) {
+    for (auto &call : function.calls) {
+      for (auto &argument : call.arguments) {
+        const auto keep = argument_prefix_bytes(argument);
+        if (keep < argument.text.size() && argument.offset <= bytes.size() &&
+            bytes.substr(argument.offset, argument.text.size()) == argument.text) {
+          expressions.push_back(&argument);
+          savings += argument.text.size() - keep;
+        }
+      }
+    }
+  }
+  if (savings <= bytes.size() + sizeof(std::string)) {
+    return;
+  }
+  source.shrink_to_fit();
+  if (savings <= source.capacity() + sizeof(std::string)) {
+    return;
+  }
+  file.argument_source = std::make_shared<const std::string>(std::move(source));
+  for (auto *expression : expressions) {
+    retain_argument_prefix(*expression);
+  }
 }
 } // namespace sq

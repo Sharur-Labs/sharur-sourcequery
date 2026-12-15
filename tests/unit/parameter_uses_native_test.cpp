@@ -2,12 +2,49 @@
 #include "parser.hpp"
 #include "sql.hpp"
 
+#include <array>
 #include <gtest/gtest.h>
+#include <limits>
 
 namespace {
 using Number = std::int64_t;
 using sq::Value;
 using Rows = std::vector<std::vector<Value>>;
+
+TEST(ParameterUses, RoundTripsVarintBoundariesAndSignedCoordinates) {
+  constexpr auto max_index = std::numeric_limits<std::uint32_t>::max();
+  constexpr auto min_coordinate = std::numeric_limits<int>::min();
+  constexpr auto max_coordinate = std::numeric_limits<int>::max();
+  constexpr std::array<sq::ParameterUse, 6> expected{{
+      {0, 0, 0, 0, 0},
+      {127, 127, 128, 128, 127},
+      {128, 128, 127, 16383, 16384},
+      {16384, 16383, 16384, 0x1fffff, 0x200000},
+      {0x10000000, max_coordinate, min_coordinate, 0xfffffff, max_index},
+      {max_index, -1, -128, max_index, 0x10000000},
+  }};
+  sq::ParameterUses uses;
+  EXPECT_EQ(uses.size(), 0U);
+  uses.for_each([](sq::ParameterUse) { ADD_FAILURE() << "Empty use sequence emitted a record"; });
+  for (const auto &use : expected) {
+    uses.push_back(use);
+  }
+  uses.shrink_to_fit();
+  const auto copied = uses;
+  uses = {};
+  EXPECT_EQ(uses.size(), 0U);
+  ASSERT_EQ(copied.size(), expected.size());
+  std::size_t index = 0;
+  copied.for_each([&](const sq::ParameterUse &use) {
+    const auto &original = expected.at(index++);
+    EXPECT_EQ(use.parameter, original.parameter);
+    EXPECT_EQ(use.line, original.line);
+    EXPECT_EQ(use.column, original.column);
+    EXPECT_EQ(use.argument, original.argument);
+    EXPECT_EQ(use.alias, original.alias);
+  });
+  EXPECT_EQ(index, expected.size());
+}
 
 TEST(ParameterUses, AppendingReferencesKeepsEarlierAliasPaths) {
   sq::Function function;

@@ -326,16 +326,21 @@ struct LookupPlan {
   std::string sql, probe_sql, ordered_sql;
 };
 
+std::string symbol_lookup(const PathLookup &lookup, std::string_view order, bool limited) {
+  std::string sql(lookup.select);
+  sql += lookup.by_symbol;
+  sql += "WHERE ";
+  sql += lookup.predicate;
+  sql += order;
+  if (limited) {
+    sql += " LIMIT :limit";
+  }
+  return sql;
+}
+
 LookupPlan make_plan(const PathLookup &lookup, bool limited) {
   LookupPlan query;
-  query.sql = lookup.select;
-  query.sql += lookup.by_symbol;
-  query.sql += "WHERE ";
-  query.sql += lookup.predicate;
-  query.sql += lookup.order;
-  if (limited) {
-    query.sql += " LIMIT :limit";
-  }
+  query.sql = symbol_lookup(lookup, lookup.order, limited);
   // Estimate whether the first 1,024 paths can fill a page using only an
   // indexed probe, bounded even when both the repository and match set are huge.
   query.probe_sql = "SELECT 1 FROM ";
@@ -375,6 +380,20 @@ constexpr auto incoming_lookup = PathLookup{
 constexpr auto outgoing_lookup = PathLookup{
     calls_select, calls_by_symbol, path_calls_from, definition_name, definition_name,
     "functions WHERE name = :name", calls_order};
+
+constexpr std::string_view definitions_file_id_order =
+    " ORDER BY definition.file_id, definition.line, definition.column, definition.id";
+constexpr std::string_view calls_file_id_order =
+    " ORDER BY definition.file_id, call.line, call.column, call.id";
+
+template <const PathLookup &Lookup, const std::string_view &Order>
+TraceQuery lookup_by_file_id(Bindings bindings, Builtin builtin) {
+  // The name index already groups matches by file_id. SQLite only has
+  // to sort the matches within each file before returning them.
+  static const auto standard = symbol_lookup(Lookup, Order, false);
+  static const auto limited = symbol_lookup(Lookup, Order, true);
+  return TraceQuery{bindings.count("limit") ? limited : standard, std::move(bindings), builtin};
+}
 
 constexpr std::string_view parameter_uses_select = R"sql(
 SELECT file.path, use.line, use.column, definition.name AS function_name,
@@ -474,6 +493,7 @@ TraceQuery compile_overview(Lexer &lexer, const Bindings &parameters) {
     return {overview_summary_sql, {}};
   }
 
+  // The source-position index also orders definitions within each file.
   std::string sql = R"sql(
 SELECT file.path, file.language, definition.line, definition.column, definition.name AS function_name,
        CASE WHEN definition.id IS NOT NULL THEN
@@ -482,22 +502,35 @@ SELECT file.path, file.language, definition.line, definition.column, definition.
                                   WHERE function_id = definition.id ORDER BY position)), '') || ')'
        END AS parameters
 FROM files AS file
-LEFT JOIN functions AS definition ON definition.file_id = file.id)sql";
+LEFT JOIN functions AS definition INDEXED BY functions_by_file
+       ON definition.file_id = file.id)sql";
   const bool match_language = bindings.count("language") != 0;
   if (match_language) {
     sql += " WHERE file.language = :language";
   }
-  if (bindings.count("path") != 0) {
+  const bool match_path = bindings.count("path") != 0;
+  const auto offset = bindings.find("offset");
+  const bool seek_overview =
+      !match_path && offset != bindings.end() && std::get<std::int64_t>(offset->second) > 0;
+  if (match_path) {
     sql += match_language ? " AND file.path = :path" : " WHERE file.path = :path";
+  } else if (seek_overview) {
+    sql += match_language ? " AND " : " WHERE ";
+    sql += "file.path >= coalesce((SELECT path FROM files WHERE id = :start_file), '')";
+    bindings.emplace("start_file", std::int64_t{0});
   }
-  sql += " ORDER BY file.path, definition.line, definition.column, definition.id";
+  // Include the file rowid for the non-unique language index. The path is already
+  // unique, and SQLite can use the rowid to recognize the per-file ordering.
+  sql += " ORDER BY file.path, file.id, definition.line, definition.column, definition.id";
   if (bindings.count("limit") != 0) {
     sql += " LIMIT :limit";
     if (bindings.count("offset") != 0) {
       sql += " OFFSET :offset";
     }
   }
-  return {std::move(sql), std::move(bindings), Builtin::none, true};
+  TraceQuery query{std::move(sql), std::move(bindings), Builtin::none, true};
+  query.seek_overview = seek_overview;
+  return query;
 }
 
 } // namespace
@@ -558,7 +591,8 @@ std::optional<LifecycleQuery> compile_lifecycle(std::string_view input, const Bi
   return request;
 }
 
-std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters) {
+std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters,
+                                             bool file_ids_in_path_order) {
   Lexer lexer(input);
   const auto first = lexer.next();
   if (keyword(first, "OVERVIEW")) {
@@ -602,6 +636,13 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
                                    : calls_from ? Builtin::calls_from : Builtin::calls_to;
   const bool limited = bindings.count("limit") != 0;
   if (bindings.count("path") == 0) {
+    if (file_ids_in_path_order && definitions) {
+      return lookup_by_file_id<definitions_lookup, definitions_file_id_order>(std::move(bindings),
+                                                                            builtin);
+    }
+    if (file_ids_in_path_order && calls_from) {
+      return lookup_by_file_id<outgoing_lookup, calls_file_id_order>(std::move(bindings), builtin);
+    }
     if (definitions) {
       return unscoped_lookup<definitions_lookup>(std::move(bindings), builtin);
     }

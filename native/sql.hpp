@@ -67,11 +67,13 @@ private:
   std::shared_ptr<Lifetime> lifetime_;
   struct Storage;
   struct NavigationCache;
+  struct OverviewOffsets;
   struct ReaderTag {};
   QueryEngine(ReaderTag, const QueryEngine &source);
   void protect();
   Result navigate(std::string_view sql, const Bindings &parameters, bool trace = false);
   std::shared_ptr<Storage> storage_;
+  std::shared_ptr<const OverviewOffsets> overview_offsets_;
   std::unique_ptr<NavigationCache> navigation_cache_;
   sqlite3 *db_ = nullptr;
 };

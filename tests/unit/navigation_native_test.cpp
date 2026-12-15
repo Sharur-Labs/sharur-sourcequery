@@ -12,6 +12,23 @@ using sq::Value;
 using Rows = std::vector<std::vector<Value>>;
 using Number = std::int64_t;
 
+TEST(NativeNavigation, OrdersSymbolLookupsIdenticallyForSortedAndUnsortedReaders) {
+  const std::string source =
+      "function render(x) { first(x); second(x); }\nfunction render(x) { third(x); }";
+  const auto a = sq::parse_file("a.js", source, "javascript");
+  const auto b = sq::parse_file("b.js", source, "javascript");
+  const auto sorted = QueryEngine({a, b}).reader();
+  const auto reversed = QueryEngine({b, a}).reader();
+  for (const std::string command : {"DEFINITIONS 'render'", "CALLS FROM 'render'"}) {
+    const auto complete = reversed->query(command);
+    ASSERT_EQ(complete.rows.size(), command.front() == 'D' ? 4U : 6U);
+    EXPECT_EQ(sorted->query(command).rows, complete.rows);
+    EXPECT_EQ(sorted->query(command + " LIMIT 3").rows,
+              Rows(complete.rows.begin(), complete.rows.begin() + 3));
+    EXPECT_TRUE(sorted->query(command + " LIMIT 0").rows.empty());
+  }
+}
+
 TEST(NativeNavigation, FindsDefinitionsAtDistinctLocations) {
   QueryEngine engine({sq::parse_file("preview.js", "function greet() {}\n", "javascript"),
                       sq::parse_file("compose.js", "\nfunction greet() {}\n", "javascript")});
@@ -161,6 +178,36 @@ TEST(NativeNavigation, PagesBeyondTheResultCap) {
   EXPECT_EQ(first.rows.back()[4], sq::Value("read1000"));
   EXPECT_EQ(next.rows.front()[4], sq::Value("read1001"));
   EXPECT_EQ(next.rows.back()[4], sq::Value("read1005"));
+}
+
+TEST(NativeNavigation, SeeksAcrossSparseOverviewPagesAndLanguages) {
+  std::vector<sq::SourceFile> files;
+  for (int index = 599; index >= 0; --index) {
+    const auto path = "path" + std::to_string(1'000 + index);
+    if (index % 2 == 0) {
+      const auto *source = index % 6 == 0 ? "" : "function first() {} function next(a, b) {}\n";
+      files.push_back(sq::parse_file(path + ".js", source, "javascript"));
+    } else {
+      files.push_back(sq::parse_file(path + ".py", "def one(x): pass\n", "python"));
+    }
+  }
+  const auto reader = QueryEngine(std::move(files)).reader();
+  for (const std::string language : {"", "javascript", "python", "missing"}) {
+    const auto command = language.empty() ? "OVERVIEW" : "OVERVIEW LANGUAGE '" + language + "'";
+    const auto all = reader->query(command);
+    ASSERT_FALSE(all.truncated);
+    for (const Number offset : {0, 127, 128, 129, 254, 256, 285, 300, 420, 700, 701, 799, 800}) {
+      SCOPED_TRACE(command + " OFFSET " + std::to_string(offset));
+      const auto page = reader->query(command + " LIMIT 3 OFFSET " + std::to_string(offset));
+      const auto begin = std::min(all.rows.size(), static_cast<std::size_t>(offset));
+      const auto end = std::min(all.rows.size(), begin + 3);
+      EXPECT_EQ(page.columns, all.columns);
+      EXPECT_EQ(page.rows, Rows(all.rows.begin() + begin, all.rows.begin() + end));
+      EXPECT_FALSE(page.truncated);
+      EXPECT_TRUE(page.full_text);
+    }
+  }
+  EXPECT_TRUE(reader->query("OVERVIEW LIMIT 1 OFFSET 9223372036854775807").rows.empty());
 }
 
 TEST(NativeNavigation, CountsEachIndexedFileDefinitionAndCallOnce) {

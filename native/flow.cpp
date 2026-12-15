@@ -41,7 +41,7 @@ public:
     }
   }
 
-  Origins origins(const Names &names, std::size_t offset, const Assignment *target = nullptr) {
+  Origins origins(const Identifiers &names, std::size_t offset, const Assignment *target = nullptr) {
     Origins result;
     for (const auto &name : names) {
       const auto *binding = lookup(name, offset);

@@ -1,7 +1,14 @@
 #pragma once
 
+#include "identifiers.hpp"
+#include "varint.hpp"
+
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -55,13 +62,13 @@ struct Argument {
   std::string text;
   int position = 0, line = 0, column = 0;
   ByteOffset offset = 0;
-  Names identifiers;
+  Identifiers identifiers;
   BindingKind kind = BindingKind::positional;
   // A named argument keyword is part of the owned argument text. Store byte offsets so
   // moving the record cannot invalidate the name.
   ByteOffset keyword_offset = 0, keyword_length = 0;
-  // Nonzero when the SQL index kept the full expression and this record keeps
-  // only the prefix needed by lifecycle previews and named-argument binding.
+  // Nonzero when this record keeps only the prefix needed by lifecycle previews
+  // and named-argument binding. The source snapshot or SQL holds the full text.
   ByteOffset original_text_length = 0;
 };
 
@@ -79,7 +86,7 @@ struct Call {
 };
 struct Assignment {
   std::string name;
-  Names identifiers;
+  Identifiers identifiers;
   ByteOffset offset = 0,
              scope_end = 0; // zero scope_end for updates, nonzero for lexical declarations
   int line = 0, column = 0;
@@ -89,7 +96,7 @@ struct Assignment {
 struct ReturnValue {
   int line, column;
   ByteOffset offset;
-  Names identifiers;
+  Identifiers identifiers;
   std::optional<CallSite> result_call;
   BranchPath branches;
   ByteOffset end_offset = 0;
@@ -105,6 +112,57 @@ struct ParameterUse {
   // One-based indices within the function. Zero means no argument or alias.
   std::uint32_t argument, alias;
 };
+
+// These facts are appended during extraction, then read sequentially once to
+// populate the SQL index. Small values take one byte each.
+class ParameterUses {
+public:
+  void push_back(const ParameterUse &use) {
+    std::array<char, field_count * detail::max_varint_bytes> record{};
+    auto *end = detail::encode_varint(record.data(), use.parameter);
+    end = detail::encode_varint(end, static_cast<std::uint32_t>(use.line));
+    end = detail::encode_varint(end, static_cast<std::uint32_t>(use.column));
+    end = detail::encode_varint(end, use.argument);
+    end = detail::encode_varint(end, use.alias);
+    bytes_.insert(bytes_.end(), record.data(), end);
+  }
+
+  [[nodiscard]] std::size_t size() const {
+    // Only the small-index backend check needs a count. Each field has one
+    // terminating byte, so counting those avoids a counter per function.
+    const auto fields = std::count_if(bytes_.begin(), bytes_.end(), [](char byte) {
+      return static_cast<unsigned char>(byte) < detail::varint_continuation;
+    });
+    return static_cast<std::size_t>(fields) / field_count;
+  }
+
+  void shrink_to_fit() { bytes_.shrink_to_fit(); }
+
+  template <typename Visitor> void for_each(Visitor visit) const {
+    const auto *cursor = bytes_.data();
+    const auto *end = cursor + bytes_.size();
+    while (cursor != end) {
+      visit(ParameterUse{detail::decode_varint(cursor), decode_position(cursor),
+                         decode_position(cursor), detail::decode_varint(cursor),
+                         detail::decode_varint(cursor)});
+    }
+  }
+
+private:
+  static constexpr std::size_t field_count = 5;
+
+  static int decode_position(const char *&cursor) {
+    static_assert(std::numeric_limits<int>::digits <= 31);
+    const auto value = detail::decode_varint(cursor);
+    if (value <= static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+      return static_cast<int>(value);
+    }
+    return -1 - static_cast<int>(std::numeric_limits<std::uint32_t>::max() - value);
+  }
+
+  std::vector<char> bytes_;
+};
+
 struct Function {
   std::string name;
   int line = 0, column = 0, end_line = 0;
@@ -117,7 +175,7 @@ struct Function {
   std::string scope;                     // lexical scope or Ruby method owner
   Names exports;                         // JS/TS exported names including default
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
-  std::vector<ParameterUse> parameter_uses = {}; // NOLINT(readability-redundant-member-init)
+  ParameterUses parameter_uses = {}; // NOLINT(readability-redundant-member-init)
   std::vector<ParameterAlias> parameter_use_aliases = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Import {
@@ -129,5 +187,8 @@ struct SourceFile {
   bool has_errors = false;
   std::vector<Import> imports;
   std::string package; // Go or Java package name
+  // For cropped arguments, use their offsets and original lengths to read the
+  // full expression until it has been inserted into SQL.
+  std::shared_ptr<const std::string> argument_source = nullptr;
 };
 } // namespace sq
