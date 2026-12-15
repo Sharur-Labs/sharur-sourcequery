@@ -874,6 +874,7 @@ void extract_script(SourceFile &file, TSNode root, std::string_view source) {
                       {},
                       module_binding(start, statement),
                       false,
+                      false,
                       {},
                       {}};
     if (function.eligible) {

@@ -1,4 +1,5 @@
 #include "flow.hpp"
+#include "csharp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -263,7 +264,7 @@ Location rust_location(const fs::path &path, const RustRoots &roots) {
 
 class Resolver {
 public:
-  explicit Resolver(const std::vector<SourceFile> &files) {
+  explicit Resolver(const std::vector<SourceFile> &files) : csharp_(files) {
     RustRoots rust_roots;
     for (const auto &file : files) {
       if (ecmascript(file.language)) {
@@ -282,6 +283,10 @@ public:
 
   [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
+    if (source.language == "csharp") {
+      const auto result = csharp_.resolve(caller, call);
+      return {result.function, result.status};
+    }
     return resolve(source, caller, call.callee, call.supported);
   }
 
@@ -320,6 +325,9 @@ private:
   using Visited = std::set<Symbols>;
 
   void index(const SourceFile &file, const RustRoots &rust_roots) {
+    if (file.language == "csharp") {
+      return;
+    }
     Location location;
     if (file.language == "rust") {
       location = rust_location(repository_path(file.path), rust_roots);
@@ -639,6 +647,7 @@ private:
     return from_module(source, binding.module, rest, std::move(visited));
   }
 
+  CSharpResolver csharp_;
   std::map<std::string, const SourceFile *> files_;
   std::map<const SourceFile *, Location> locations_;
   std::map<Names, Candidates<SourceFile>> python_modules_, python_src_modules_;
@@ -652,12 +661,13 @@ private:
 
 class Signature {
 public:
-  Signature(const Function &target, bool python) : python_(python) {
+  Signature(const Function &target, std::string_view language)
+      : python_(language == "python"), named_(python_ || language == "csharp") {
     for (const auto &parameter : target.parameters) {
       if (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::positional_only) {
         positional_.emplace(parameter.position, &parameter);
       }
-      if (python &&
+      if (named_ &&
           (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::keyword_only)) {
         keywords_.emplace(parameter.name, &parameter);
       }
@@ -672,19 +682,19 @@ public:
     int position = 0;
     for (const auto &argument : call.arguments) {
       const Parameter *parameter = nullptr;
-      if (python_ && argument.kind == BindingKind::keyword) {
+      if (named_ && argument.kind == BindingKind::keyword) {
         parameter = find(keywords_, argument_keyword(argument));
       } else if (argument.kind == BindingKind::variadic_positional) {
         expanded = true;
       } else if (argument.kind == BindingKind::positional && !expanded) {
         parameter = find(positional_, python_ ? ++position : argument.position);
       }
-      if (parameter != nullptr && python_) {
+      if (parameter != nullptr && named_) {
         ++supplied[parameter];
       }
       parameters.push_back(parameter);
     }
-    if (python_) {
+    if (named_) {
       for (auto &parameter : parameters) {
         if (parameter != nullptr && supplied[parameter] > 1) {
           parameter = nullptr;
@@ -695,7 +705,7 @@ public:
   }
 
 private:
-  bool python_;
+  bool python_, named_;
   std::unordered_map<int, const Parameter *> positional_;
   std::unordered_map<std::string_view, const Parameter *> keywords_;
 };
@@ -773,7 +783,7 @@ void visit_links(const std::vector<SourceFile> &files,
           continue;
         }
         const auto signature = signatures.try_emplace(resolution.function, *resolution.function,
-                                                      file.language == "python");
+                                                      file.language);
         const auto parameters = signature.first->second.bind(call);
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];

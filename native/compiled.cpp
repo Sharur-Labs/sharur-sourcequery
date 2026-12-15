@@ -497,6 +497,7 @@ private:
                       {},
                       true,
                       false,
+                      false,
                       {},
                       {}};
     auto scope = function_scope(ancestors, function);
