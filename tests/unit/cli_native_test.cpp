@@ -165,6 +165,66 @@ TEST_F(NativeCliTest, StandaloneQueryKeepsPlainOutput) {
   EXPECT_EQ(standalone.output, "value\n-----\n3\n");
 }
 
+TEST_F(NativeCliTest, InlineQueryParametersWorkBeforeAndAfterTheQueryOption) {
+  const auto before = invoke({"--param", "query=SELECT :label AS value", "--query=:query",
+                              "--param", "label=bound"});
+  const auto after = invoke({"-q", ":statement", "--param", R"(statement="SELECT :label AS value")",
+                             "--param", "label=bound"});
+  EXPECT_EQ(before.status, 0) << before.errors;
+  EXPECT_EQ(after.status, 0) << after.errors;
+  EXPECT_EQ(before.output, "value\n-----\nbound\n");
+  EXPECT_EQ(after.output, before.output);
+
+  const auto binding = invoke({"-q", ":query", "--param", "query=SELECT :query AS value"});
+  EXPECT_EQ(binding.status, 0) << binding.errors;
+  EXPECT_NE(binding.output.find("SELECT :query AS value"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, InlineQueryParametersUseNormalBuiltinAndStrictBatchDispatch) {
+  write("card.js", "function browse(label) { return label; }\n");
+  const auto builtin = invoke({"-q", ":overview", "--param", "overview=OVERVIEW"});
+  EXPECT_EQ(builtin.status, 0) << builtin.errors;
+  EXPECT_EQ(builtin.output, invoke({"-q", "OVERVIEW"}).output);
+
+  const auto batch = invoke({"-q", ":overview", "-q", "SELECT 2", "-q", ":filtered", "--strict",
+                             "--status-json", "--jobs", "2", "--param", "overview=OVERVIEW",
+                             "--param", "filtered=SELECT path FROM files WHERE path=:path",
+                             "--param", "path=other.js"});
+  const auto direct = invoke({"-q", "OVERVIEW", "-q", "SELECT 2", "-q",
+                              "SELECT path FROM files WHERE path=:path", "--strict",
+                              "--status-json", "--jobs", "2", "--param", "path=other.js"});
+  EXPECT_EQ(batch.status, 0) << batch.errors;
+  EXPECT_EQ(batch.output, direct.output);
+  EXPECT_EQ(batch.errors, direct.errors);
+}
+
+TEST_F(NativeCliTest, InlineQueryParametersRequireExplicitTextAndResolveOnce) {
+  write("query.sq", "SELECT 42;\n");
+  const auto missing = invoke({"-q", ":query"}, ".param query=SELECT 42\n");
+  EXPECT_EQ(missing.status, 2);
+  EXPECT_NE(missing.errors.find("missing --param query"), std::string::npos);
+  EXPECT_TRUE(missing.output.empty());
+
+  for (const std::string value : {"null", "42", "true"}) {
+    const auto invalid = invoke({"-q", ":query", "--param", "query=" + value});
+    EXPECT_EQ(invalid.status, 2);
+    EXPECT_NE(invalid.errors.find("query parameter :query must be text"), std::string::npos);
+    EXPECT_TRUE(invalid.output.empty());
+  }
+
+  for (const std::string value : {":other", ".help", "query.sq"}) {
+    const auto invalid =
+        invoke({"-q", ":query", "--param", "query=" + value, "--param", "other=SELECT 42"});
+    EXPECT_EQ(invalid.status, 1);
+    EXPECT_TRUE(invalid.output.empty());
+  }
+
+  const auto nul = invoke({"-q", ":query", "--param", R"(query="SELECT 42\u0000")"});
+  EXPECT_EQ(nul.status, 1);
+  EXPECT_NE(nul.errors.find("without NUL bytes"), std::string::npos);
+  EXPECT_TRUE(nul.output.empty());
+}
+
 TEST_F(NativeCliTest, JsonStatusesKeepIdsCoverageAndZeroRowSuccessDistinct) {
   write("card.js", "function browse(label) { return label; }\n");
   write("statuses pack.sql", "-- id: inventory\nSELECT path FROM files;\n"

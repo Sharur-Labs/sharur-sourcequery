@@ -28,11 +28,11 @@
 namespace sq {
 namespace {
 constexpr auto usage =
-    R"(Usage: sq [PATH] [-q SQL ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
+    R"(Usage: sq [PATH] [-q SQL|:NAME ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
           [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
-  -q, --query SQL       Add one statement (repeatable)
+  -q, --query SQL|:NAME  Add one statement, directly or from a text parameter (repeatable)
   --pack FILE           Add statements from a query script
   --jobs N              Run up to N queries in parallel (1–8, default: 1)
   --strict              Fail a batch on incomplete indexing or truncated results
@@ -351,9 +351,27 @@ std::size_t parse_jobs(std::string_view value) {
 }
 
 struct QueryInput {
-  std::string_view value;
+  std::string value;
   bool pack_file;
 };
+
+void resolve_inline_query(QueryInput &query, const Bindings &bindings) {
+  const std::string_view value = query.value;
+  if (query.pack_file || value.empty() || value.front() != ':' ||
+      !parameter_name(value.substr(1))) {
+    return;
+  }
+  const std::string name(value.substr(1));
+  const auto binding = bindings.find(name);
+  if (binding == bindings.end()) {
+    throw std::invalid_argument("missing --param " + name + "=VALUE for -q " + query.value);
+  }
+  const auto *statement = std::get_if<std::string>(&binding->second);
+  if (statement == nullptr) {
+    throw std::invalid_argument("query parameter " + query.value + " must be text");
+  }
+  query.value = *statement;
+}
 
 struct Options {
   std::filesystem::path path{"."};
@@ -409,7 +427,7 @@ Options parse_options(int argc, char **argv) {
       const std::string_view value = equals == std::string_view::npos ? std::string_view(argv[++i])
                                                                       : argument.substr(equals + 1);
       if (query || pack) {
-        options.queries.push_back({value, pack});
+        options.queries.push_back({std::string(value), pack});
       } else if (format) {
         options.format = parse_format(value);
       } else if (jobs) {
@@ -427,6 +445,9 @@ Options parse_options(int argc, char **argv) {
   }
   if (options.queries.empty() && (options.jobs || options.strict || options.status_json)) {
     throw std::invalid_argument("--jobs, --strict and --status-json require -q or --pack");
+  }
+  for (auto &query : options.queries) {
+    resolve_inline_query(query, options.bindings);
   }
   return options;
 }
@@ -446,7 +467,7 @@ std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
       if (queries.size() == max_pack_queries) {
         throw std::invalid_argument("query batch exceeds 256 statements");
       }
-      queries.push_back({std::string(input.value), {}, 0, {}});
+      queries.push_back({input.value, {}, 0, {}});
     }
   }
   return queries;
@@ -914,9 +935,9 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
                             !options.strict && !options.status_json;
     const auto queries = standalone ? std::vector<PackQuery>{} : expand_queries(options.queries);
     if (standalone) {
-      const auto query = options.queries.front().value;
-      if (!detail::valid_utf8(query)) {
-        throw QueryError("query must be valid UTF-8");
+      const auto &query = options.queries.front().value;
+      if (!detail::valid_utf8(query) || query.find('\0') != std::string::npos) {
+        throw QueryError("query must be valid UTF-8 without NUL bytes");
       }
       if (const auto answer = QueryEngine::reference(query, options.bindings)) {
         print_result(output, errors, *answer, options.format);
