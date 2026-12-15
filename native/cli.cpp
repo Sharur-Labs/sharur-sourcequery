@@ -583,13 +583,22 @@ void print_truncation(std::ostream &errors, const Result &result, std::string_vi
 }
 
 void print_result(std::ostream &output, std::ostream &errors, const Result &result,
-                  TraceFormat format, std::string_view label = {}) {
+                  TraceFormat format, const std::vector<Rule> &rules,
+                  std::string_view label = {}) {
   if (result.trace && format == TraceFormat::tree) {
-    print_tree(output, result);
-  } else if (result.trace) {
-    print_hops(output, result);
+    print_tree(output, result, rules);
   } else {
-    print_table(output, result);
+    if (result.trace) {
+      print_hops(output, result);
+    } else {
+      print_table(output, result);
+    }
+    visit_rule_labels(result, rules, [&](const RuleLabel &annotation) {
+      output << detail::display_text(annotation.path) << ':' << annotation.line << ':'
+             << annotation.column << ' ';
+      print_rule_label(output, annotation);
+      output << '\n';
+    });
   }
   print_truncation(errors, result, label);
 }
@@ -616,7 +625,7 @@ std::string json_string(std::string_view text) {
 }
 
 void print_status_json(std::ostream &output, std::size_t index, const PackQuery &query,
-                       const PackOutcome &outcome) {
+                       const PackOutcome &outcome, const std::vector<Rule> &rules) {
   output << R"({"type":"query","id":)" << json_string(pack_query_id(query, index)) << R"(,"index":)"
          << index + 1 << R"(,"status":)" << json_string(pack_status_name(pack_status(outcome)));
   if (query.source.empty()) {
@@ -626,6 +635,18 @@ void print_status_json(std::ostream &output, std::size_t index, const PackQuery 
   }
   if (const auto *result = std::get_if<Result>(&outcome)) {
     output << R"(,"rows":)" << result->rows.size();
+    bool first = true;
+    visit_rule_labels(*result, rules, [&](const RuleLabel &label) {
+      output << (first ? R"(,"labels":[)" : ",");
+      first = false;
+      output << R"({"row":)" << label.row + 1 << R"(,"path":)" << json_string(label.path)
+             << R"(,"line":)" << label.line << R"(,"column":)" << label.column
+             << R"(,"rule":)" << json_string(label.name) << R"(,"message":)"
+             << json_string(label.message) << '}';
+    });
+    if (!first) {
+      output << ']';
+    }
   } else {
     output << R"(,"rows":null,"error":)" << json_string(std::get<std::string>(outcome));
   }
@@ -645,11 +666,12 @@ std::string query_label(std::size_t index, const PackQuery &query) {
 }
 
 void print_pack_outcome(std::ostream &output, std::ostream &errors, const Options &options,
-                        std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
+                        std::size_t index, const PackQuery &query, const PackOutcome &outcome,
+                        const std::vector<Rule> &rules) {
   const auto label = query_label(index, query);
   const auto *result = std::get_if<Result>(&outcome);
   if (options.status_json) {
-    print_status_json(output, index, query, outcome);
+    print_status_json(output, index, query, outcome, rules);
     if (result != nullptr) {
       print_truncation(errors, *result, label);
     }
@@ -659,7 +681,7 @@ void print_pack_outcome(std::ostream &output, std::ostream &errors, const Option
     }
     output << "== " << label << " ==\n";
     if (result != nullptr) {
-      print_result(output, errors, *result, options.format, label);
+      print_result(output, errors, *result, options.format, rules, label);
       output << "Status: " << pack_status_name(pack_status(outcome)) << " (" << result->rows.size()
              << " rows)\n";
     } else {
@@ -674,7 +696,8 @@ void print_pack_outcome(std::ostream &output, std::ostream &errors, const Option
 
 int print_query_pack(QueryEngine &engine, const Options &options,
                      const std::vector<PackQuery> &queries, const PackCoverage &coverage,
-                     std::ostream &output, std::ostream &errors) {
+                     const std::vector<Rule> &rules, std::ostream &output,
+                     std::ostream &errors) {
   const bool complete = pack_coverage_complete(coverage);
   if (options.status_json) {
     output << R"({"type":"coverage","indexed_files":)" << coverage.indexed_files
@@ -693,7 +716,7 @@ int print_query_pack(QueryEngine &engine, const Options &options,
   }
   run_query_pack(engine, options.bindings, queries, options.jobs.value_or(1),
                  [&](std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
-                   print_pack_outcome(output, errors, options, index, query, outcome);
+                   print_pack_outcome(output, errors, options, index, query, outcome, rules);
                    const auto status = pack_status(outcome);
                    failed = failed || status == PackStatus::error ||
                             (options.strict && status == PackStatus::truncated);
@@ -705,16 +728,17 @@ int query_pack(const std::filesystem::path &root, const Options &options,
                const std::vector<PackQuery> &queries, std::ostream &output, std::ostream &errors) {
   std::unique_ptr<QueryEngine> engine;
   PackCoverage coverage;
+  std::vector<Rule> rules;
   {
     std::ostringstream discovery;
-    auto files = discover(root, discovery);
+    auto files = discover(root, discovery, &rules);
     const auto warnings = discovery.str();
     errors << warnings;
     coverage = pack_coverage(
         files, static_cast<std::size_t>(std::count(warnings.begin(), warnings.end(), '\n')));
     engine = std::make_unique<QueryEngine>(std::move(files));
   }
-  return print_query_pack(*engine, options, queries, coverage, output, errors);
+  return print_query_pack(*engine, options, queries, coverage, rules, output, errors);
 }
 
 bool empty_sql(std::string_view text) {
@@ -770,8 +794,8 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
 }
 
 int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
-          Bindings &bindings, TraceFormat format, std::istream &input, std::ostream &output,
-          std::ostream &errors, bool interactive) {
+          Bindings &bindings, TraceFormat format, std::vector<Rule> rules, std::istream &input,
+          std::ostream &output, std::ostream &errors, bool interactive) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
@@ -780,7 +804,7 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
   const auto execute = [&](std::string_view sql) {
     if (!empty_sql(sql)) {
       try {
-        print_result(output, errors, engine->query(sql, bindings), format);
+        print_result(output, errors, engine->query(sql, bindings), format, rules);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -817,8 +841,11 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
       if (trimmed == ".reload") {
         try {
-          auto replacement = std::make_unique<QueryEngine>(discover(root, errors));
+          std::vector<Rule> replacement_rules;
+          auto replacement =
+              std::make_unique<QueryEngine>(discover(root, errors, &replacement_rules));
           engine.swap(replacement);
+          rules.swap(replacement_rules);
         } catch (const std::exception &error) {
           fail("could not reload index: " + std::string(error.what()));
           continue;
@@ -921,7 +948,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
         throw QueryError("query must be valid UTF-8");
       }
       if (const auto answer = QueryEngine::reference(query, options.bindings)) {
-        print_result(output, errors, *answer, options.format);
+        print_result(output, errors, *answer, options.format, {});
         return 0;
       }
     }
@@ -929,14 +956,15 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     if (!queries.empty()) {
       return query_pack(root, options, queries, output, errors);
     }
-    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
+    std::vector<Rule> rules;
+    auto engine = std::make_unique<QueryEngine>(discover(root, errors, &rules));
     if (standalone) {
       print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
-                   options.format);
+                   options.format, rules);
       return 0;
     }
-    return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
-                 interactive);
+    return shell(std::move(engine), root, options.bindings, options.format, std::move(rules), input,
+                 output, errors, interactive);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;

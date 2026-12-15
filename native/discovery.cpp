@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 
 namespace sq {
@@ -22,7 +23,9 @@ void warn(std::ostream &errors, const fs::path &root, const fs::path &path,
                          std::string(reason));
 }
 
-std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors) {
+bool is_rule_file(const fs::path &path) { return path.extension() == ".sq"; }
+
+std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors, bool include_rules) {
   std::vector<fs::path> paths;
   std::vector<fs::path> pending{root};
   while (!pending.empty()) {
@@ -46,7 +49,8 @@ std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors) {
             skipped_directories.end()) {
           pending.push_back(path);
         }
-      } else if (fs::is_regular_file(status) && !language_for(path.filename().string()).empty()) {
+      } else if (fs::is_regular_file(status) && ((include_rules && is_rule_file(path)) ||
+                                                 !language_for(path.filename().string()).empty())) {
         paths.push_back(path);
       }
     }
@@ -60,7 +64,8 @@ std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors) {
 
 } // namespace
 
-std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
+std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
+                                 std::vector<Rule> *rules) {
   const auto root = fs::canonical(path);
   if (!fs::is_directory(root)) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
@@ -68,7 +73,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
 
   std::vector<SourceFile> files;
   std::array<char, std::size_t{16} * 1024> buffer{};
-  for (const auto &source_path : list_sources(root, errors)) {
+  for (const auto &source_path : list_sources(root, errors, rules != nullptr)) {
     auto relative = source_path.lexically_relative(root).generic_string();
     if (!detail::valid_utf8(relative)) {
       warn(errors, root, source_path, "path is not UTF-8");
@@ -92,6 +97,14 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
       warn(errors, root, source_path, "cannot read file");
     } else if (!detail::valid_utf8(source)) {
       warn(errors, root, source_path, "source is not UTF-8");
+    } else if (rules != nullptr && is_rule_file(source_path)) {
+      try {
+        auto parsed = parse_rules(source, relative);
+        rules->insert(rules->end(), std::make_move_iterator(parsed.begin()),
+                      std::make_move_iterator(parsed.end()));
+      } catch (const std::invalid_argument &error) {
+        detail::diagnostic(errors, "warning", error.what());
+      }
     } else {
       auto language = language_for(relative);
       files.push_back(parse_file(std::move(relative), source, std::move(language)));
