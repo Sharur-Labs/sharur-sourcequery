@@ -209,19 +209,14 @@ template <class Map, class Key> typename Map::mapped_type find(const Map &index,
   return entry == index.end() ? typename Map::mapped_type{} : entry->second;
 }
 
-struct Resolution {
-  const Function *function = nullptr;
-  const char *status = "unresolved";
-};
+constexpr CallResolution ambiguous{nullptr, "ambiguous"};
+constexpr CallResolution unsupported{nullptr, "unsupported"};
 
-constexpr Resolution ambiguous{nullptr, "ambiguous"};
-constexpr Resolution unsupported{nullptr, "unsupported"};
-
-Resolution resolve_match(Candidates<Function> candidates) {
+CallResolution resolve_match(Candidates<Function> candidates) {
   if (candidates.ambiguous) {
     return ambiguous;
   }
-  return candidates.value == nullptr ? Resolution{} : Resolution{candidates.value, "resolved"};
+  return candidates.value == nullptr ? CallResolution{} : CallResolution{candidates.value, "resolved"};
 }
 
 struct Location {
@@ -282,24 +277,22 @@ public:
     }
   }
 
-  [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
     if (source.language == "java") {
       const auto names = name_parts(call.callee, ".");
       if (!call.supported || names.empty()) {
         return unsupported;
       }
-      const auto result = java_.resolve(source, caller, call, names);
-      return {result.function, result.status};
+      return java_.resolve(source, caller, call, names);
     }
     if (source.language == "csharp") {
-      const auto result = csharp_.resolve(caller, call);
-      return {result.function, result.status};
+      return csharp_.resolve(caller, call);
     }
     return resolve(source, caller, call.callee, call.supported);
   }
 
-  [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                    std::string_view callee, bool supported) const {
     if (!supported) {
       return unsupported;
@@ -410,7 +403,7 @@ private:
     return shared;
   }
 
-  [[nodiscard]] Resolution resolve_ruby(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve_ruby(const SourceFile &source, const Function &caller,
                                         std::string_view callee) const {
     const auto scoped = [&](const std::string &name) {
       return find(shared_, Shared{source.language, {}, name});
@@ -448,7 +441,7 @@ private:
     return resolve_match(matches);
   }
 
-  [[nodiscard]] Resolution resolve_c(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve_c(const SourceFile &source, const Function &caller,
                                      Names names) const {
     if (names.front().empty()) {
       names.erase(names.begin());
@@ -464,7 +457,7 @@ private:
     }
   }
 
-  [[nodiscard]] Resolution resolve_rust(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve_rust(const SourceFile &source, const Function &caller,
                                         Names names) const {
     const auto scope = name_parts(caller.scope, "::");
     const auto &location = locations_.at(&source);
@@ -511,7 +504,7 @@ private:
     return resolve_match(lookup(source, location.group, name));
   }
 
-  [[nodiscard]] Resolution resolve_go(const SourceFile &source, const Names &names) const {
+  [[nodiscard]] CallResolution resolve_go(const SourceFile &source, const Names &names) const {
     const auto &location = locations_.at(&source);
     if (names.size() == 1) {
       const auto name = qualified(location.prefix, names);
@@ -613,7 +606,7 @@ private:
     return paths;
   }
 
-  [[nodiscard]] Resolution from_module(const SourceFile &source, const std::string &specifier,
+  [[nodiscard]] CallResolution from_module(const SourceFile &source, const std::string &specifier,
                                        const Names &names, Visited visited) const {
     const auto paths = python_module(source, specifier);
     if (paths.ambiguous) {
@@ -625,7 +618,7 @@ private:
     return resolve_script(*paths.value, names, std::move(visited));
   }
 
-  [[nodiscard]] Resolution from_js_import(const SourceFile &source, const Import &binding,
+  [[nodiscard]] CallResolution from_js_import(const SourceFile &source, const Import &binding,
                                           const Names &names) const {
     const auto [entry, inserted] = js_modules_.try_emplace(&binding);
     if (inserted) {
@@ -646,7 +639,7 @@ private:
     return resolve_match(find(exports_, Symbols{paths.value->path, name}));
   }
 
-  [[nodiscard]] Resolution resolve_script(const SourceFile &source, const Names &names,
+  [[nodiscard]] CallResolution resolve_script(const SourceFile &source, const Names &names,
                                           Visited visited) const {
     const Symbols symbol{source.path, names.front()};
     if (visited.size() >= 64) {
@@ -662,7 +655,7 @@ private:
       return names.size() == 1 ? resolve_match(local) : unsupported;
     }
     if (import.value == nullptr) {
-      return names.size() == 1 ? Resolution{} : unsupported;
+      return names.size() == 1 ? CallResolution{} : unsupported;
     }
     const auto &binding = *import.value;
     if (ecmascript(source.language)) {

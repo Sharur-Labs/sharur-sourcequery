@@ -151,6 +151,23 @@ TEST(SmokeExample, AgendaTourRunsInShellAndCi) {
       << pack.output;
 }
 
+TEST_F(SmokeTest, RepositoryRuleLabelsCallsInEveryNewLanguage) {
+  const auto typed = "class Card { void show(int title) { display(title); } }\n";
+  std::ofstream(src_ / "Card.java") << typed;
+  std::ofstream(src_ / "Card.cs") << typed;
+  std::ofstream(src_ / "card.rb") << "class Card\n  def show(title)\n    display title\n  end\nend\n";
+  std::ofstream(src_ / "tour.sq")
+      << "RULE 'display-call' WHEN BUILTIN = 'CALLS FROM' AND CALLEE = 'display' "
+         "EMIT 'Look at the title';\n";
+
+  const auto result = run({src_.string(), "--strict", "--status-json", "-q", "CALLS FROM 'show'"});
+  ASSERT_EQ(result.exit_status, 0) << result.output;
+  for (const std::string path : {"Card.java", "Card.cs", "card.rb"}) {
+    EXPECT_NE(result.output.find("\"path\":\"" + path + "\""), std::string::npos) << result.output;
+  }
+  EXPECT_NE(result.output.find(R"("rule":"display-call")"), std::string::npos) << result.output;
+}
+
 TEST_F(SmokeTest, UnknownArgumentIsRejected) {
   const RunResult r = run({"--bogus"});
   EXPECT_EQ(r.exit_status, 2) << r.output;

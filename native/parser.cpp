@@ -1,8 +1,7 @@
 #include "parser.hpp"
 #include "extract.hpp"
-#include "java.hpp"
 
-#include <array>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -31,7 +30,7 @@ struct Grammar {
   void (*extract)(SourceFile &, TSNode, std::string_view);
 };
 
-constexpr std::array<Grammar, 11> grammars{{
+constexpr Grammar grammars[]{
     {"python", tree_sitter_python, extract_script},
     {"javascript", tree_sitter_javascript, extract_script},
     {"typescript", tree_sitter_typescript, extract_script},
@@ -43,7 +42,7 @@ constexpr std::array<Grammar, 11> grammars{{
     {"go", tree_sitter_go, extract_compiled},
     {"java", tree_sitter_java, extract_java},
     {"ruby", tree_sitter_ruby, extract_ruby},
-}};
+};
 
 const Grammar &grammar_for(std::string_view language) {
   for (const auto &grammar : grammars) {
@@ -58,7 +57,7 @@ struct Extension {
   std::string_view language;
 };
 
-constexpr std::array<Extension, 29> extensions{{
+constexpr Extension extensions[]{
     {"py", "python"},      {"pyw", "python"},     {"pyi", "python"},     {"js", "javascript"},
     {"jsx", "javascript"}, {"mjs", "javascript"}, {"cjs", "javascript"}, {"ts", "typescript"},
     {"mts", "typescript"}, {"cts", "typescript"}, {"tsx", "tsx"},        {"c", "c"},
@@ -67,7 +66,15 @@ constexpr std::array<Extension, 29> extensions{{
     {"hxx", "cpp"},        {"h++", "cpp"},        {"ipp", "cpp"},        {"tpp", "cpp"},
     {"rs", "rust"},        {"go", "go"},         {"java", "java"},     {"cs", "csharp"},
     {"rb", "ruby"},
-}};
+};
+
+constexpr auto max_suffix_size = [] {
+  std::size_t length = 0;
+  for (const auto &extension : extensions) {
+    length = std::max(length, extension.suffix.size());
+  }
+  return length;
+}();
 
 using Parser = std::unique_ptr<TSParser, decltype(&ts_parser_delete)>;
 using Tree = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
@@ -75,7 +82,7 @@ using Tree = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
 
 std::string language_for(std::string_view path) {
   const auto dot = path.find_last_of("./\\");
-  if (dot == std::string_view::npos || path[dot] != '.' || path.size() - dot > 5)
+  if (dot == std::string_view::npos || path[dot] != '.' || path.size() - dot - 1 > max_suffix_size)
     return {};
   std::string suffix(path.substr(dot + 1));
   for (char &ch : suffix) {

@@ -7,7 +7,7 @@ with `build/sourcequery PATH`. The default directory is `.`. Use
 
 The shell and source queries build a temporary index from source files. The index uses
 relative paths with forward slashes and supports Python, JavaScript (including
-JSX), TypeScript, TSX, C, C++, Rust and Go. Extension matching is
+JSX), TypeScript, TSX, C, C++, Rust, Go, Java, Ruby and C#. Extension matching is
 case-insensitive. Ambiguous `.h` headers use the C++ parser. Sourcequery skips
 symlinks inside the index root and directories named `.git`, `.hg`, `.svn`,
 `.venv`, `venv`, `__pycache__`, `build`, `dist`, `node_modules` or
@@ -260,6 +260,12 @@ such as modules beside both roots. Cargo target metadata is outside this
 model. Go resolves same-package functions and supported directory-relative
 package imports. Dynamic calls, arbitrary package resolution, overload
 selection and type inference are outside this model.
+
+The [Java](languages/java.md), [C#](languages/csharp.md) and
+[Ruby/Rails](languages/rails.md) guides describe which method calls resolve
+statically. Their file extensions and `files.language` values are
+`.java` (`java`), `.cs` (`csharp`) and `.rb` (`ruby`). You can index them in
+one directory. Each resolver looks up methods within its own language.
 
 ## Schema
 

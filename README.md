@@ -3,7 +3,8 @@
 Sharur Sourcequery indexes a local repository so you can find function
 definitions, inspect call sites and follow named parameters into call
 arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
-C++, Rust and Go.
+C++, Rust, Go, [Java](docs/languages/java.md), [C#](docs/languages/csharp.md)
+and [Ruby, including Rails application code](docs/languages/rails.md).
 
 ## Live demo
 
@@ -82,6 +83,18 @@ sq examples/forwarding \
 
 See the [query guide](docs/querying.md) for navigation commands, named bindings,
 schema joins, and the scope and stop statuses of parameter tracing.
+
+## Try the new languages
+
+Each tour runs against a small checkout and prints the call sites and
+parameter handoffs it finds. You can run these from the repository root
+without a JVM, the .NET SDK or a running Rails application.
+
+| Run a tour | What to look for |
+| --- | --- |
+| `sq examples/java --pack examples/java/tour.sql` | A [Java](docs/languages/java.md) alias passes through `this.render` to an imported formatter. |
+| `sq examples/rails --pack examples/rails/tour.sql` | A [Rails controller](docs/languages/rails.md) passes a positional argument and a keyword argument to a service. |
+| `sq examples/csharp --pack examples/csharp/tour.sql` | A [C#](docs/languages/csharp.md) named argument binds to a formatter parameter in another file. |
 
 ## Label query results with repository rules
 

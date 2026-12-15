@@ -363,7 +363,7 @@ private:
 
 enum class Receiver : std::uint8_t { implicit, instance, qualified, constructor };
 
-CSharpCallResolution select(const std::vector<const Function *> &matches, Receiver receiver,
+CallResolution select(const std::vector<const Function *> &matches, Receiver receiver,
                             bool in_static_method) {
   const Function *selected = nullptr;
   bool unsupported = false;
@@ -383,8 +383,8 @@ CSharpCallResolution select(const std::vector<const Function *> &matches, Receiv
   if (selected == nullptr) {
     return {nullptr, unsupported ? "unsupported" : "unresolved"};
   }
-  return selected->eligible ? CSharpCallResolution{selected, "resolved"}
-                            : CSharpCallResolution{nullptr, "unsupported"};
+  return selected->eligible ? CallResolution{selected, "resolved"}
+                            : CallResolution{nullptr, "unsupported"};
 }
 } // namespace
 
@@ -405,7 +405,7 @@ CSharpResolver::CSharpResolver(const std::vector<SourceFile> &files) {
   }
 }
 
-CSharpCallResolution CSharpResolver::resolve(const Function &caller, const Call &call) const {
+CallResolution CSharpResolver::resolve(const Function &caller, const Call &call) const {
   if (!call.supported) {
     return {nullptr, "unsupported"};
   }

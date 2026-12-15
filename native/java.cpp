@@ -426,7 +426,7 @@ JavaResolver::JavaResolver(const std::vector<SourceFile> &files) {
   }
 }
 
-JavaResolution JavaResolver::match(const Methods &methods, std::string_view name, std::size_t arity,
+CallResolution JavaResolver::match(const Methods &methods, std::string_view name, std::size_t arity,
                                    bool static_only, bool same_file) {
   const auto entries = methods.find(name);
   if (entries == methods.end()) {
@@ -449,10 +449,10 @@ JavaResolution JavaResolver::match(const Methods &methods, std::string_view name
     }
     target = function;
   }
-  return target == nullptr ? JavaResolution{} : JavaResolution{target, "resolved"};
+  return target == nullptr ? CallResolution{} : CallResolution{target, "resolved"};
 }
 
-JavaResolution JavaResolver::static_match(const Declarations &types, const SourceFile &source,
+CallResolution JavaResolver::static_match(const Declarations &types, const SourceFile &source,
                                           std::string_view name, std::size_t arity) {
   const auto own = types.find(&source);
   if (own != types.end()) {
@@ -464,7 +464,7 @@ JavaResolution JavaResolver::static_match(const Declarations &types, const Sourc
   return match(types.begin()->second, name, arity, true, false);
 }
 
-JavaResolution JavaResolver::resolve(const SourceFile &source, const Function &caller,
+CallResolution JavaResolver::resolve(const SourceFile &source, const Function &caller,
                                      const Call &call, const Names &names) const {
   const auto arity = call.arguments.size();
   const auto &method = names.back();
@@ -502,13 +502,13 @@ JavaResolution JavaResolver::resolve(const SourceFile &source, const Function &c
     if (names.size() != 2 || caller.static_member) {
       return {nullptr, "unsupported"};
     }
-    return own == nullptr ? JavaResolution{} : match(*own, method, arity, false, true);
+    return own == nullptr ? CallResolution{} : match(*own, method, arity, false, true);
   }
 
   return resolve_static(source, caller_type, names, arity);
 }
 
-JavaResolution JavaResolver::resolve_static(const SourceFile &source, std::string scope,
+CallResolution JavaResolver::resolve_static(const SourceFile &source, std::string scope,
                                             const Names &names, std::size_t arity) const {
   const auto &method = names.back();
   std::string qualifier;
@@ -539,7 +539,7 @@ JavaResolution JavaResolver::resolve_static(const SourceFile &source, std::strin
   }
   if (!imported.empty()) {
     const auto type = types_.find(imported);
-    return type == types_.end() ? JavaResolution{}
+    return type == types_.end() ? CallResolution{}
                                 : static_match(type->second, source, method, arity);
   }
 
@@ -550,7 +550,7 @@ JavaResolution JavaResolver::resolve_static(const SourceFile &source, std::strin
     return {nullptr, "ambiguous"};
   }
   const auto type = package_type == types_.end() ? qualified_type : package_type;
-  return type == types_.end() ? JavaResolution{}
+  return type == types_.end() ? CallResolution{}
                               : static_match(type->second, source, method, arity);
 }
 } // namespace sq
