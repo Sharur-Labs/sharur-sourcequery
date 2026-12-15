@@ -1,5 +1,6 @@
 #include "java.hpp"
 #include "extract.hpp"
+#include "uses.hpp"
 
 #include <unordered_map>
 #include <unordered_set>
@@ -305,6 +306,21 @@ private:
     });
   }
 
+  [[nodiscard]] static bool parameter_read(TSNode node, const Nodes &ancestors, bool target) {
+    const auto parent = syntax::parent(ancestors);
+    if ((target && kind(parent) != "assignment_expression") ||
+        (kind(parent) == "assignment_expression" && ts_node_eq(node, child(parent, "left")) &&
+         kind(child(parent, "operator")) == "=")) {
+      return false;
+    }
+    if (kind(parent) == "method_reference" && !ts_node_eq(node, first_named(parent))) {
+      return false;
+    }
+    return !ts_node_eq(node, child(parent, "name")) && !ts_node_eq(node, child(parent, "type")) &&
+           !ts_node_eq(node, child(parent, "field")) &&
+           !among(parent, {"break_statement", "continue_statement", "labeled_statement"});
+  }
+
   void gather(TSNode body, Function &function, const Nodes &owners, bool owned) {
     ShadowScopes shadows;
     for (const auto &parameter : function.parameters) {
@@ -349,6 +365,20 @@ private:
       }
       return true;
     });
+    if (!function.parameters.empty()) {
+      ParameterReferences references(function, source_);
+      syntax::walk(body, [&](TSNode node, const Nodes &ancestors) {
+        if (identifier(node)) {
+          references.add(node, [&](std::string_view /*name*/, bool target) {
+            return parameter_read(node, ancestors, target);
+          });
+        }
+        return !definition(node) && !type_declaration(node) &&
+               !among(node, {"class_body", "lambda_expression", "type_arguments", "annotation",
+                             "marker_annotation"});
+      });
+      references.resolve(function, {});
+    }
     for (std::size_t index = 0; index < receivers.size(); ++index) {
       auto &call = function.calls[index];
       const auto receiver = receivers[index];

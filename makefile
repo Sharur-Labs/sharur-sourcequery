@@ -17,6 +17,10 @@ OBJ   := $(BUILD)/obj
 BIN   := $(BUILD)/sourcequery
 PREFIX ?= /usr/local
 
+TERMINAL_OBJ := $(OBJ)/terminal/repl.o
+ifneq ($(OS),Windows_NT)
+EDITLINE_LIBS ?= -ledit
+endif
 NATIVE_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard native/*.cpp))
 NATIVE_TEST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard tests/unit/*_native_test.cpp))
 TEST_OBJS := $(NATIVE_TEST_OBJS) $(OBJ)/tests/smoke/smoke_test.o
@@ -43,8 +47,9 @@ smoke: $(SMOKE_TEST)
 install: $(BIN)
 	SOURCEQUERY_INSTALL_BINARY="$(abspath $<)" ./install.sh --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
 
-$(BIN): LDLIBS += $(SQLITE_LIBS) -pthread
-$(BIN): $(OBJ)/main.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
+$(TERMINAL_OBJ): CPPFLAGS += -I. $(EDITLINE_CPPFLAGS)
+$(BIN): LDLIBS += $(SQLITE_LIBS) $(EDITLINE_LIBS) -pthread
+$(BIN): $(OBJ)/main.o $(TERMINAL_OBJ) $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 $(NATIVE_OBJS) $(NATIVE_TEST_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS)
@@ -54,6 +59,7 @@ $(UNIT_TEST): $(NATIVE_TEST_OBJS) $(NATIVE_OBJS) $(GTEST_OBJS) $(GRAMMAR_LIB)
 $(UNIT_TEST): LDLIBS += $(SQLITE_LIBS)
 # The smoke tests run the real binary, so building them builds it as well.
 $(SMOKE_TEST): $(OBJ)/tests/smoke/smoke_test.o $(GTEST_OBJS) | $(BIN)
+$(SMOKE_TEST): private LDLIBS += -lutil
 $(UNIT_TEST) $(SMOKE_TEST):
 	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) -o $@
@@ -80,7 +86,7 @@ $(GTEST_TARBALL):
 	curl -fsSL -o $@ $(GTEST_URL)
 	echo '$(GTEST_SHA256)  $@' | sha256sum --check --quiet -
 
--include $(OBJ)/main.d $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+-include $(OBJ)/main.d $(TERMINAL_OBJ:.o=.d) $(NATIVE_OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
 # Compare navigation workflows on deterministic synthetic fixtures.
 BENCHMARK := $(BUILD)/benchmarks/parameter_navigation

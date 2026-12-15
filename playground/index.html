@@ -66,12 +66,16 @@
           <div class="choice presets">Try a query<svg><use href="#down"/></svg>
             <select id="preset" aria-label="Try a query"></select></div>
         </div>
-        <div class="editor" id="query-editor">
-          <pre aria-hidden="true" class="numbers"></pre><pre aria-hidden="true" class="paint"></pre>
-          <textarea id="query" wrap="off" aria-label="Query" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+        <div class="query-area">
+          <div class="editor" id="query-editor">
+            <pre aria-hidden="true" class="numbers"></pre><pre aria-hidden="true" class="paint"></pre>
+            <textarea id="query" wrap="off" aria-label="Query" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-autocomplete="list" aria-controls="query-suggestions" aria-describedby="shortcut"></textarea>
+          </div>
+          <ul id="query-suggestions" role="listbox" aria-label="Query suggestions" hidden></ul>
+          <span id="suggestion-status" role="status"></span>
         </div>
         <div class="runbar">
-          <span id="shortcut">Ctrl + Enter</span>
+          <span id="shortcut">Tab for suggestions · <span id="run-shortcut">Ctrl + Enter</span> to run</span>
           <button id="run" disabled><svg><use href="#play"/></svg><span>Run query</span></button>
         </div>
         <div class="bar outputbar"><h2>Results</h2><span id="timing" role="status"></span>
@@ -88,11 +92,14 @@
   <h2 id="dialog-title"></h2>
   <div id="help">
     <p>Choose a sample or paste your own code into a file. Run one statement at a time. Select a file location in a trace to jump to that line.</p>
+    <p>In the query editor, press Tab for suggestions. Use Up or Down to choose a suggestion and Enter to insert it. Escape dismisses the list. Tab again or Shift + Tab moves focus out of the editor. Alt + Up or Alt + Down recalls queries from this example.</p>
     <h3>Try these on the current example</h3>
     <div id="guide-examples"></div>
     <p><strong>TRACE</strong> follows a parameter into call arguments. Add <code>FILE</code> to pick a starting file or <code>TO</code> to show only calls to a named destination.</p>
     <p><strong>LIFECYCLE</strong> follows a value from a source location, including assignments and returns. Try the Return values example.</p>
-    <p><strong>LOCATE</strong> shows the function and calls at a line. <strong>CALLS TO</strong>, <strong>CALLS FROM</strong> and <strong>DEFINITIONS</strong> match exact names.</p>
+    <p><strong>OVERVIEW</strong> lists indexed files and function signatures. Filter by <code>LANGUAGE</code> or <code>FILE</code>, and page through results with <code>LIMIT</code> and <code>OFFSET</code>. <code>OVERVIEW SUMMARY</code> shows counts by language.</p>
+    <p><code>LOCATE 'compose.js' LINE 5</code> shows the function and calls at that line. <code>LOCATE ':name'</code> finds uses of parameter <code>name</code>, including local aliases.</p>
+    <p><strong>CALLS TO</strong>, <strong>CALLS FROM</strong> and <strong>DEFINITIONS</strong> match exact names. <strong>CALL TO</strong> and <strong>CALL FROM</strong> also work.</p>
     <p>Read-only SQL can query <code>files</code>, <code>functions</code>, <code>parameters</code>, <code>calls</code>, <code>arguments</code>, <code>argument_links</code> and <code>flows</code>.</p>
     <p>Edit the <code>.sq</code> file in Agenda labels to annotate matching results. Source is parsed locally and never executed. Refreshing the page clears your edits.</p>
   </div>

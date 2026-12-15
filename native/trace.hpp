@@ -16,6 +16,7 @@ struct TraceQuery {
   std::string sql;
   Bindings bindings;
   Builtin builtin = Builtin::none;
+  bool full_text = false;
 };
 
 std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters);

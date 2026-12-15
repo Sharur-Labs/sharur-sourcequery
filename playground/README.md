@@ -6,6 +6,19 @@ one `-q` statement. The worker stops after 15 seconds so a large query can
 be retried without reloading the page. Edits live in memory until refresh.
 Only the example paths listed in `bundle.py` are packaged.
 
+## Query editor
+
+Tab calls the native completion engine with the current files and query.
+Choose a suggestion with the arrow keys and Enter. Escape dismisses the
+list. Tab again or Shift+Tab moves focus out of the editor. Alt+Up and
+Alt+Down recall queries for the current example, including multiline
+statements. The history holds the last 100 entries in memory.
+
+The **Input greeting** example uses the C and JavaScript files and the
+three LIFECYCLE queries from the CLI tour. The second query is a negative
+control. All examples include parameter lookup, signatures and summary
+counts. Start with **Parameter forwarding** for pagination and CALL aliases.
+
 ## Build and test
 
 Use Emscripten 3.1.69, Python 3.10+, Bash, GNU Make 4.3+, curl, sha256sum and tar.

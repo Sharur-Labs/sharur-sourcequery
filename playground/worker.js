@@ -16,7 +16,7 @@ async function bootstrap() {
 }
 const engine = bootstrap();
 let written = [];
-self.onmessage = async ({data: {query, files}}) => {
+self.onmessage = async ({data: {query, files, completionId, cursor}}) => {
   try {
     const {FS, ccall} = await engine;
     const start = performance.now();
@@ -31,10 +31,23 @@ self.onmessage = async ({data: {query, files}}) => {
     }
     output.length = diagnostics.length = 0;
     if (query.includes('\0')) throw new Error('Remove the NUL character from the query.');
+    if (completionId !== undefined) {
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
+      const bytes = encoder.encode(query);
+      const offset = encoder.encode(query.slice(0, cursor)).length;
+      const result = JSON.parse(ccall('sq_complete', 'string', ['string', 'number'], [query, offset]));
+      // The index uses UTF-8 byte offsets. The textarea uses UTF-16 code units.
+      const toTextOffset = end => decoder.decode(bytes.subarray(0, end)).length;
+      result.begin = toTextOffset(result.begin);
+      result.end = toTextOffset(result.end);
+      postMessage({completionId, ...result});
+      return;
+    }
     const code = ccall('sq_query', 'number', ['string'], [query]);
     postMessage({code, output: output.join('\n'), diagnostic: diagnostics.join('\n'),
                  ms: performance.now() - start});
   } catch (error) {
-    postMessage({fatal: String(error)});
+    postMessage({completionId, fatal: String(error)});
   }
 };

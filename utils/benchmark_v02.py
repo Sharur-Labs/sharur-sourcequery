@@ -225,7 +225,7 @@ DEFINITIONS :entry FILE :file;
 CALLS TO :following;
 CALLS FROM :entry FILE :file;
 LOCATE :file LINE {first_line};
-OVERVIEW;
+{summary};
 """
 
 SHELL_COMMANDS = """\
@@ -239,7 +239,7 @@ SHELL_COMMANDS = """\
 """
 
 
-def workload_scripts(groups, repeats, trace_suffix):
+def workload_scripts(groups, repeats, trace_suffix, summary="OVERVIEW SUMMARY"):
     sql = []
     trace = []
     navigation = []
@@ -252,7 +252,7 @@ def workload_scripts(groups, repeats, trace_suffix):
         trace.append(f"TRACE PARAMETER 'payload' IN '{entry}'{trace_suffix};\n")
         navigation.append(NAVIGATION_BATCH.format(
             entry=entry, following=following, path=f"catalog_{group:04}/render.{extension}",
-            first_line=3 if extension == "go" else 1,
+            first_line=3 if extension == "go" else 1, summary=summary,
         ))
     return {
         "cold index": "SELECT count(*) AS total_files, sum(has_errors) AS parse_errors FROM files;\n",
@@ -286,6 +286,9 @@ def compare(name, baseline, candidate):
 
 def compare_workload(name, baseline, candidate):
     if name == "warm shell":
+        # v0.1.1 added a table to .schema. Compare the common schema with v0.1.
+        if "CREATE TABLE parameter_uses (" not in baseline:
+            candidate = re.sub(r"CREATE TABLE parameter_uses \(\n[^;]+;\n\n", "", candidate)
         # The v0.2 flows view also constrains the function via the parameter.
         candidate = candidate.replace(
             "JOIN functions ON functions.id = parameters.function_id\n"
@@ -311,7 +314,7 @@ def check_small_corpus(binary, root):
     return output
 
 
-def check_example_queries(binary, checkout, trace_suffix):
+def check_example_queries(binary, checkout, trace_suffix, summary):
     greetings = checkout / "examples" / "greetings"
     forwarding = checkout / "examples" / "forwarding"
     lifecycle = checkout / "examples" / "lifecycle"
@@ -321,13 +324,20 @@ def check_example_queries(binary, checkout, trace_suffix):
         WHERE functions.name = 'greet';
     """])
     require(output.splitlines()[-1].strip() == "8", "expected greet definitions in eight example languages")
-    navigation = run_cli(binary, [greetings], script=(greetings / "navigation.sql").read_text(encoding="utf-8"))
+    def example_text(name):
+        text = (greetings / name).read_text(encoding="utf-8")
+        return re.sub(r"^OVERVIEW(?: SUMMARY)?;", summary + ";", text, flags=re.MULTILINE)
+
+    navigation = run_cli(binary, [greetings], script=example_text("navigation.sql"))
     lifecycle_output = run_cli(binary, [
         lifecycle, "-q", "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22",
     ])
-    statuses = run_cli(binary, [
-        greetings, "--pack", greetings / "ci.sql", "--jobs", "2", "--strict", "--status-json",
-    ])
+    with TemporaryDirectory(prefix="sq-pack-") as directory:
+        pack = Path(directory) / "ci.sql"
+        pack.write_text(example_text("ci.sql"), encoding="utf-8")
+        statuses = run_cli(binary, [
+            greetings, "--pack", pack, "--jobs", "2", "--strict", "--status-json",
+        ]).replace(str(pack), "ci.sql")
     coverage, *queries = [json.loads(line) for line in statuses.splitlines()]
     require(coverage.get("complete") is True, f"incomplete greeting example coverage: {coverage}")
     require(len(queries) == 4 and all(query.get("status") == "ok" for query in queries), f"unexpected query pack status: {queries}")
@@ -451,7 +461,14 @@ def main():
         require(os.access(binary, os.X_OK) and binary.is_file(), f"not an executable file: {binary}")
 
     suffixes = {label: trace_suffix(binary) for label, binary in binaries.items()}
-    scripts = {label: workload_scripts(args.groups, args.repeats, suffix) for label, suffix in suffixes.items()}
+    # v0.1 returned language totals for bare OVERVIEW. Detect the signature
+    # listing by capability so older v0.2 snapshots can still serve as baselines.
+    summaries = {}
+    for label, binary in binaries.items():
+        help_text = run_cli(binary, [args.baseline_checkout / "examples/forwarding"], script=".help\n")
+        summaries[label] = "OVERVIEW SUMMARY" if "OVERVIEW SUMMARY" in help_text else "OVERVIEW"
+    scripts = {label: workload_scripts(args.groups, args.repeats, suffix, summaries[label])
+               for label, suffix in suffixes.items()}
     samples = {workload: {label: [] for label in binaries} for workload in scripts["baseline"]}
     reference = {workload: {} for workload in samples}
     failures = {}
@@ -462,7 +479,7 @@ def main():
         mixed_baseline = verify(failures, "baseline mixed-language fixture", check_small_corpus, binaries["baseline"], small)
         baseline_examples = verify(
             failures, "baseline example queries", check_example_queries, binaries["baseline"],
-            args.baseline_checkout, suffixes["baseline"],
+            args.baseline_checkout, suffixes["baseline"], summaries["baseline"],
         )
         verify(failures, "baseline example tours", check_example_tours, binaries["baseline"], args.baseline_checkout)
         if "candidate" in binaries:
@@ -471,7 +488,7 @@ def main():
                 verify(failures, "mixed-language fixture parity", compare, "mixed-language SQL", mixed_baseline, mixed_candidate)
             candidate_examples = verify(
                 failures, "candidate example queries", check_example_queries, binaries["candidate"],
-                args.baseline_checkout, suffixes["candidate"],
+                args.baseline_checkout, suffixes["candidate"], summaries["candidate"],
             )
             if baseline_examples is not None and candidate_examples is not None:
                 for name, output in candidate_examples.items():

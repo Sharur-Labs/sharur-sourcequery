@@ -56,6 +56,11 @@ including `.git`, `build`, `dist` and `node_modules`. A malformed rule file
 produces a warning with its location, and Sourcequery skips its declarations.
 Other files continue to load.
 
+A parameter query such as `LOCATE ':name'` applies `LOCATE` rules at each
+use of the parameter or its alias. A `CALLEE` condition can match a use
+inside a call argument. The short forms `CALL TO` and `CALL FROM` trigger
+the same rules as `CALLS TO` and `CALLS FROM`.
+
 ## Use labels in CI
 
 ```sh

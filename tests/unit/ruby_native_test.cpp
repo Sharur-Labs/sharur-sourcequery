@@ -32,7 +32,7 @@ TEST(Ruby, DiscoversRailsSourceFiles) {
   EXPECT_EQ(files[0].language, "ruby");
   EXPECT_FALSE(files[0].has_errors);
   sq::QueryEngine engine(files);
-  EXPECT_EQ(engine.query("OVERVIEW").rows,
+  EXPECT_EQ(engine.query("OVERVIEW SUMMARY").rows,
             (Rows{{"ruby", std::int64_t{1}, std::int64_t{1}, std::int64_t{0}, std::int64_t{0}}}));
 }
 

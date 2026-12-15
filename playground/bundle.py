@@ -13,8 +13,10 @@ projects = []
 
 def project(name, title, language, paths, hint, *queries):
     files = {path: (examples / name / path).read_text() for path in paths}
+    parameter = {"agenda": "title", "lifecycle": "title", "input-greeting": "value"}.get(name, "name")
     projects.append(dict(title=title, language=language, files=files, hint=hint,
-                         queries=[*queries, "OVERVIEW;", "SELECT path, language FROM files;"]))
+                         queries=[*queries, f"LOCATE ':{parameter}';", "OVERVIEW;",
+                                  "OVERVIEW SUMMARY;", "SELECT path, language FROM files;"]))
 
 
 project("forwarding", "Parameter forwarding", "JavaScript",
@@ -22,7 +24,9 @@ project("forwarding", "Parameter forwarding", "JavaScript",
         "Change compose.js to preview.js in the query to see the shorter path.",
         "TRACE PARAMETER 'name' IN 'greet'\n  FILE 'compose.js';",
         "DEFINITIONS 'greet';", "CALLS TO 'frame';",
-        "CALLS FROM 'greet' FILE 'compose.js';", "LOCATE 'compose.js' LINE 5;")
+        "CALLS FROM 'greet' FILE 'compose.js';", "LOCATE 'compose.js' LINE 5;",
+        "OVERVIEW FILE 'compose.js';", "OVERVIEW LANGUAGE 'javascript' LIMIT 2 OFFSET 1;",
+        "CALL TO 'frame';", "CALL FROM 'greet' FILE 'compose.js';")
 project("agenda", "Agenda labels", "JavaScript + rules",
         ["agenda.js", "caption.js", "board.js", "rules/navigation.sq"],
         "Edit the message in navigation.sq and rerun the trace to see your label.",
@@ -53,6 +57,13 @@ for ext, language in [("py", "Python"), ("ts", "TypeScript"), ("tsx", "TSX"),
             "Rename the local alias in both places, then run the query again.",
             "TRACE PARAMETER 'name' IN 'greet';", "DEFINITIONS 'greet';",
             "CALLS TO 'display';", "CALLS FROM 'greet';")
+
+# Keep the two input paths and their negative control in sync with the CLI tour.
+tour = (examples / "input-greeting/tour.sql").read_text()
+input_queries = ["\n".join(block.splitlines()[1:]) for block in tour.strip().split("\n\n")]
+project("input-greeting", "Input greeting", "C + JavaScript", ["greet.c", "display.js"],
+        "Compare the first two queries. Only the second argument receives the greeting name.",
+        *input_queries)
 
 deps = root / "build/deps"
 notices = ["SQLite is in the public domain."]

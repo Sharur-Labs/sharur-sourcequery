@@ -6,11 +6,14 @@ const project = byId('project'), preset = byId('preset'), tabs = byId('tabs');
 const source = byId('source'), query = byId('query'), run = byId('run');
 const output = byId('output'), timing = byId('timing'), copy = byId('copy-output');
 const dialog = byId('dialog');
+const suggestions = byId('query-suggestions'), suggestionStatus = byId('suggestion-status');
 const drafts = new Map();
 let sample, draft, filename, worker, workerURL, timeout, version = 0;
+let completion, completionId = 0, skipNextTab = false;
+let historyIndex = null, historyDraft;
 const label = item => item.language + ' · ' + item.title;
 for (const item of data.projects) project.add(new Option(label(item)));
-if (navigator.platform.includes('Mac')) byId('shortcut').textContent = '⌘ + Enter';
+if (navigator.platform.includes('Mac')) byId('run-shortcut').textContent = '⌘ + Enter';
 
 function append(parent, tag, text, className) {
   const el = document.createElement(tag);
@@ -21,7 +24,7 @@ function append(parent, tag, text, className) {
 }
 
 // Highlight a non-interactive copy. The native textarea owns selection and editing.
-const token = /(?<comment>\/\/[^\n]*|--[^\n]*|#[ \t][^\n]*)|(?<str>'(?:''|[^'\n])*'|"[^"\n]*"|`[^`\n]*`)|(?<kw>\b(?:TRACE|PARAMETER|IN|FILE|TO|FROM|CALLS|DEFINITIONS|LOCATE|LINE|COLUMN|SYMBOL|LIFECYCLE|OVERVIEW|SELECT|WHERE|JOIN|AS|RULE|WHEN|BUILTIN|EMIT|AND|import|from|export|function|const|let|var|def|return|class|public|private|static|void|package|namespace|internal|fn|func|end|if|else)\b)|(?<fn>[\w$]+(?=\())|(?<num>\b\d+\b)/gi;
+const token = /(?<comment>\/\/[^\n]*|--[^\n]*|#[ \t][^\n]*)|(?<str>'(?:''|[^'\n])*'|"[^"\n]*"|`[^`\n]*`)|(?<kw>\b(?:TRACE|PARAMETER|IN|FILE|TO|FROM|CALLS?|DEFINITIONS|LOCATE|LINE|COLUMN|SYMBOL|LIFECYCLE|OVERVIEW|SUMMARY|LANGUAGE|LIMIT|OFFSET|SELECT|WHERE|JOIN|AS|RULE|WHEN|BUILTIN|EMIT|AND|import|from|export|function|const|let|var|def|return|class|public|private|static|void|package|namespace|internal|fn|func|end|if|else)\b)|(?<fn>[\w$]+(?=\())|(?<num>\b\d+\b)/gi;
 function paint(input) {
   const [numbers, layer] = input.parentElement.children;
   const value = input.value;
@@ -82,20 +85,27 @@ source.oninput = () => {
   position();
   edited();
 };
-query.oninput = () => {
+function updateQuery() {
+  closeSuggestions();
   draft.query = query.value;
   paint(query);
   edited();
+}
+query.oninput = () => {
+  historyIndex = null;
+  updateQuery();
 };
-function choose(text) {
+function choose(text, remember = true) {
   query.value = draft.query = text;
   paint(query);
-  execute();
+  execute(remember);
 }
 function loadProject() {
   version++;
   sample = data.projects[project.selectedIndex];
-  if (!drafts.has(sample)) drafts.set(sample, {files: {...sample.files}, query: sample.queries[0]});
+  if (!drafts.has(sample)) {
+    drafts.set(sample, {files: {...sample.files}, query: sample.queries[0], history: []});
+  }
   draft = drafts.get(sample);
   byId('project-name').textContent = label(sample);
   byId('hint').textContent = sample.hint;
@@ -121,7 +131,7 @@ function loadProject() {
   });
   // The surrounding label supplies the prompt. Leave every preset selectable.
   preset.selectedIndex = -1;
-  choose(draft.query);
+  choose(draft.query, false);
 }
 project.onchange = loadProject;
 preset.onchange = () => {
@@ -133,6 +143,126 @@ byId('reset').onclick = () => {
     path => draft.files[path] !== sample.files[path])) && !confirm('Reset the query and files in this example?')) return;
   drafts.delete(sample);
   loadProject();
+};
+
+function closeSuggestions() {
+  completion = null;
+  skipNextTab = false;
+  suggestions.hidden = true;
+  suggestions.replaceChildren();
+  query.removeAttribute('aria-activedescendant');
+  suggestionStatus.textContent = '';
+}
+function selectSuggestion(index) {
+  completion.index = index;
+  for (const [i, option] of Array.from(suggestions.children).entries()) {
+    option.setAttribute('aria-selected', i === index);
+  }
+  const option = suggestions.children[index];
+  query.setAttribute('aria-activedescendant', option.id);
+  option.scrollIntoView({block: 'nearest'});
+}
+function acceptSuggestion(choice) {
+  const {begin, end} = completion;
+  query.setRangeText(choice.replacement, begin, end, 'end');
+  query.oninput();
+  skipNextTab = true;
+  suggestionStatus.textContent = 'Inserted ' + choice.display;
+}
+function showSuggestions(result) {
+  if (result.completionId !== completion?.id) return;
+  if (completion.version !== version || root.activeElement !== query ||
+      query.selectionStart !== completion.cursor || query.selectionEnd !== completion.cursor) {
+    closeSuggestions();
+    return;
+  }
+  const choices = result.suggestions || [];
+  if (!choices.length) {
+    closeSuggestions();
+    if (!run.disabled) run.focus();
+    suggestionStatus.textContent = result.fatal ? 'Suggestions unavailable' : 'No suggestions';
+    return;
+  }
+  Object.assign(completion, result);
+  if (choices.length === 1 && !result.incomplete) {
+    if (choices[0].replacement === query.value.slice(result.begin, result.end) &&
+        result.end === completion.cursor) {
+      closeSuggestions();
+      if (!run.disabled) run.focus();
+    } else {
+      acceptSuggestion(choices[0]);
+    }
+    return;
+  }
+  for (const [index, choice] of choices.entries()) {
+    const option = append(suggestions, 'li', choice.display);
+    option.id = 'query-suggestion-' + index;
+    option.setAttribute('role', 'option');
+    option.onmousedown = event => event.preventDefault();
+    option.onclick = () => acceptSuggestion(choice);
+  }
+  suggestions.hidden = false;
+  const count = choices.length === 1 ? '1 suggestion' : choices.length + ' suggestions';
+  suggestionStatus.textContent = count +
+    (result.incomplete ? ' shown. Type more to narrow the list.' : '.');
+  selectSuggestion(0);
+}
+function recallQuery(direction) {
+  const entries = draft.history;
+  if (!entries.length || (historyIndex === null && direction > 0)) return;
+  if (historyIndex === null) {
+    historyDraft = query.value;
+    historyIndex = entries.length;
+  }
+  historyIndex = Math.max(0, historyIndex + direction);
+  query.value = entries[historyIndex] ?? historyDraft;
+  if (historyIndex === entries.length) historyIndex = null;
+  query.setSelectionRange(query.value.length, query.value.length);
+  updateQuery();
+}
+query.onblur = query.onclick = closeSuggestions;
+query.onkeydown = event => {
+  if (event.isComposing) return;
+  const {key, altKey, ctrlKey, metaKey, shiftKey} = event;
+  const direction = key === 'ArrowUp' ? -1 : key === 'ArrowDown' ? 1 : 0;
+  if (direction && altKey && !ctrlKey && !metaKey && !shiftKey) {
+    event.preventDefault();
+    recallQuery(direction);
+    return;
+  }
+  if (key === 'Tab') {
+    if (shiftKey || altKey || ctrlKey || metaKey || skipNextTab || completion ||
+        !worker || run.disabled || query.selectionStart !== query.selectionEnd ||
+        query.value.trimStart().startsWith('.')) {
+      closeSuggestions();
+      return;
+    }
+    event.preventDefault();
+    completion = {id: ++completionId, version, cursor: query.selectionStart};
+    worker.postMessage({query: query.value, files: draft.files, completionId,
+                        cursor: completion.cursor});
+    return;
+  }
+  if (completion && key === 'Escape') {
+    event.preventDefault();
+    closeSuggestions();
+    skipNextTab = true;
+    return;
+  }
+  if (!suggestions.hidden && !altKey && !ctrlKey && !metaKey && !shiftKey) {
+    const {suggestions: choices, index} = completion;
+    if (key === 'Enter') {
+      event.preventDefault();
+      acceptSuggestion(choices[index]);
+      return;
+    }
+    if (direction) {
+      event.preventDefault();
+      selectSuggestion((index + direction + choices.length) % choices.length);
+      return;
+    }
+  }
+  closeSuggestions();
 };
 
 function display(result) {
@@ -166,13 +296,21 @@ function stop() {
 }
 function failure(message) {
   stop();
+  closeSuggestions();
   run.disabled = false;
   display({code: 1, diagnostic: message, output: ''});
 }
-function execute() {
+function execute(remember = true) {
+  closeSuggestions();
+  historyIndex = null;
   if (!workerURL) return;
   if (run.disabled && worker) stop();
   if (!query.value.trim()) return failure('Enter a query or choose one from Try a query.');
+  const entries = draft.history;
+  if (remember && entries.at(-1) !== query.value) {
+    entries.push(query.value);
+    if (entries.length > 100) entries.shift();
+  }
   if (!worker) {
     worker = new Worker(workerURL);
     worker.onerror = () => failure('The browser engine stopped. Run the query again to restart it.');
@@ -183,6 +321,7 @@ function execute() {
   run.disabled = copy.disabled = true;
   output.textContent = '';
   worker.onmessage = ({data: result}) => {
+    if (result.completionId !== undefined) return showSuggestions(result);
     clearTimeout(timeout);
     run.disabled = false;
     if (result.fatal) return failure(result.fatal);
@@ -192,7 +331,7 @@ function execute() {
   timeout = setTimeout(() => failure('The query took over 15 seconds. Try a narrower query.'), 15000);
   worker.postMessage({query: query.value, files: draft.files});
 }
-run.onclick = execute;
+run.onclick = () => execute();
 document.addEventListener('keydown', event => {
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !dialog.open) {
     event.preventDefault();
@@ -225,7 +364,7 @@ byId('licenses').onclick = () => openDialog(true);
 async function boot() {
   if (host) {
     workerURL = new URL('worker.js', document.currentScript.src);
-    execute();
+    execute(false);
     return;
   }
   const encoded = byId('bundle').textContent;
@@ -233,7 +372,7 @@ async function boot() {
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
   const code = await new Response(stream).arrayBuffer();
   workerURL = URL.createObjectURL(new Blob([code], {type:'text/javascript'}));
-  execute();
+  execute(false);
 }
 loadProject();
 boot().catch(() => {

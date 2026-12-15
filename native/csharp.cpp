@@ -1,5 +1,6 @@
 #include "csharp.hpp"
 #include "extract.hpp"
+#include "uses.hpp"
 
 #include <cctype>
 #include <cstdint>
@@ -341,6 +342,19 @@ private:
     });
   }
 
+  [[nodiscard]] bool parameter_read(TSNode node, const Nodes &ancestors, bool target) const {
+    const auto parent = syntax::parent(ancestors);
+    if ((target && kind(parent) != "assignment_expression") ||
+        (kind(parent) == "assignment_expression" && ts_node_eq(node, child(parent, "left")) &&
+         text(child(parent, "operator")) == "=") ||
+        (kind(parent) == "argument" && has_token(parent, "out"))) {
+      return false;
+    }
+    return !ts_node_eq(node, child(parent, "name")) && !ts_node_eq(node, child(parent, "type")) &&
+           !among(parent, {"alias_qualified_name", "qualified_name", "generic_name",
+                           "name_colon", "name_equals", "goto_statement"});
+  }
+
   void collect(Function &function, TSNode body, Values values) const {
     local_bindings(function, body, values);
     syntax::walk(body, [&](TSNode node, const Nodes &ancestors) {
@@ -356,6 +370,19 @@ private:
       }
       return true;
     });
+    if (!function.parameters.empty()) {
+      ParameterReferences references(function, source_);
+      syntax::walk(body, [&](TSNode node, const Nodes &ancestors) {
+        if (kind(node) == "identifier") {
+          references.add(node, [&](std::string_view /*name*/, bool target) {
+            return parameter_read(node, ancestors, target);
+          }, name(node));
+        }
+        return !declaration(node) &&
+               !among(node, {"lambda_expression", "anonymous_method_expression", "type_argument_list"});
+      });
+      references.resolve(function, {});
+    }
   }
 
   std::string_view source_;

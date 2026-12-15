@@ -40,6 +40,17 @@ class IndexTests(unittest.TestCase):
             self.assertEqual(refreshed.query(statement, {"symbol": "edited"}).rows,
                              (("app.js", "edited"),))
 
+    def test_navigation_signatures_and_parameter_uses(self):
+        with Index(self.root) as index:
+            overview = index.query("OVERVIEW FILE 'app.js' LIMIT 1 OFFSET 1")
+            self.assertEqual(overview.rows[0][-2:], ("display", "(text)"))
+            self.assertEqual(index.query("OVERVIEW SUMMARY").rows, (("javascript", 1, 2, 1, 0),))
+            uses = index.query("LOCATE ':name'")
+            self.assertEqual(uses.rows[0][3:7], ("greet", "name", "display", 1))
+            self.assertEqual(index.query("LOCATE :param", {"param": "name"}), uses)
+            self.assertEqual(index.query("CALL TO 'display'"), index.query("CALLS TO 'display'"))
+            self.assertEqual(index.query("CALL FROM 'greet'"), index.query("CALLS FROM 'greet'"))
+
     def test_preserves_sql_types_and_duplicate_column_names(self):
         with Index(bytes(self.root)) as index:
             result = index.query(

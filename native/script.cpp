@@ -1,4 +1,5 @@
 #include "extract.hpp"
+#include "uses.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -249,6 +250,7 @@ public:
   }
 
   [[nodiscard]] bool python() const { return python_; }
+  [[nodiscard]] std::string_view source() const { return source_; }
 
 private:
   static bool comprehension(TSNode node) {
@@ -476,6 +478,13 @@ TSNode assignment_target(TSNode node) {
   return {};
 }
 
+TSNode javascript_lexical_scope(const std::vector<TSNode> &ancestors) {
+  const auto scope = std::find_if(ancestors.rbegin(), ancestors.rend(), [](TSNode parent) {
+    return is(parent, {"statement_block", "for_statement", "for_in_statement", "switch_body"});
+  });
+  return scope == ancestors.rend() ? TSNode{} : *scope;
+}
+
 void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax,
                  const std::vector<TSNode> &ancestors) {
   const auto target = assignment_target(node);
@@ -488,11 +497,9 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   if (type(node) == "variable_declarator") {
     value = field(node, "value");
     if (type(sq::syntax::parent(ancestors)) == "lexical_declaration") {
-      const auto scope = std::find_if(ancestors.rbegin() + 1, ancestors.rend(), [](TSNode parent) {
-        return is(parent, {"statement_block", "for_statement", "for_in_statement", "switch_body"});
-      });
-      if (scope != ancestors.rend()) {
-        scope_end = ts_node_end_byte(*scope);
+      const auto scope = javascript_lexical_scope(ancestors);
+      if (present(scope)) {
+        scope_end = ts_node_end_byte(scope);
       }
     } else if (!present(value)) {
       return;
@@ -707,6 +714,71 @@ std::vector<std::string> binding_names(TSNode node, const ScriptSyntax &syntax) 
   return names;
 }
 
+bool script_parameter_read(TSNode node, std::string_view name, bool target,
+                           const ScriptSyntax &syntax, const std::vector<TSNode> &ancestors) {
+  const auto reference = node;
+  auto parent = ancestors.rbegin();
+  if (target) {
+    auto assignment = parent;
+    while (assignment != ancestors.rend() && type(*assignment) == "parenthesized_expression") {
+      ++assignment;
+    }
+    if (assignment == ancestors.rend() ||
+        !is(*assignment, {"augmented_assignment", "augmented_assignment_expression", "update_expression"})) {
+      return false;
+    }
+  }
+  for (; parent != ancestors.rend() && !is(*parent, {"block", "statement_block"}) &&
+         !syntax.nested_scope(*parent); node = *parent++) {
+    if (ts_node_eq(node, field(*parent, "type")) ||
+        ts_node_eq(node, field(*parent, "type_arguments")) ||
+        ts_node_eq(node, field(*parent, "attribute")) ||
+        is(*parent, {"global_statement", "nonlocal_statement", "import_statement",
+                    "import_from_statement", "type_annotation", "case_pattern"})) {
+      return false;
+    }
+    if ((is(*parent, {"keyword_argument", "named_expression", "variable_declarator"}) &&
+         ts_node_eq(node, field(*parent, "name"))) ||
+        (is(*parent, {"for_in_clause", "for_in_statement", "for_statement", "pair_pattern",
+                     "assignment_pattern", "object_assignment_pattern"}) &&
+         ts_node_eq(node, field(*parent, "left"))) ||
+        ts_node_eq(node, field(*parent, "alias"))) {
+      return false;
+    }
+    if (is(*parent, {"jsx_opening_element", "jsx_self_closing_element", "jsx_closing_element"}) &&
+        ts_node_eq(node, field(*parent, "name"))) {
+      return false;
+    }
+  }
+  if (syntax.python()) {
+    const auto shadowed = syntax.comprehension_bindings(reference, ancestors);
+    return std::find(shadowed.begin(), shadowed.end(), name) == shadowed.end();
+  }
+  return true;
+}
+
+void javascript_shadows(std::vector<Assignment> &shadows, TSNode node, const ScriptSyntax &syntax,
+                        const std::vector<TSNode> &ancestors) {
+  auto target = TSNode{};
+  auto scope = TSNode{};
+  if (type(node) == "variable_declarator" && type(sq::syntax::parent(ancestors)) == "lexical_declaration") {
+    target = field(node, "name");
+    scope = javascript_lexical_scope(ancestors);
+  } else if (type(node) == "for_in_statement" && is(field(node, "kind"), {"const", "let"})) {
+    target = field(node, "left");
+    scope = node;
+  } else if (is(node, {"class_declaration", "abstract_class_declaration", "function_declaration",
+                       "generator_function_declaration"})) {
+    target = field(node, "name");
+    scope = javascript_lexical_scope(ancestors);
+  }
+  if (present(scope)) {
+    for (auto name : syntax.bindings(target)) {
+      shadows.push_back({std::move(name), {}, ts_node_start_byte(scope), ts_node_end_byte(scope)});
+    }
+  }
+}
+
 void collect_function(Function &function, TSNode declaration, TSNode body, bool module_scope,
                       const ScriptSyntax &syntax) {
   std::unordered_set<std::string> local_names;
@@ -721,9 +793,14 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     }
   }
   std::vector<std::string> heads;
+  std::vector<Assignment> shadows;
   sq::syntax::walk(body, [&](TSNode node, const std::vector<TSNode> &ancestors) {
     const auto locals = binding_names(node, syntax);
     local_names.insert(locals.begin(), locals.end());
+    if (!function.parameters.empty() && !syntax.python() &&
+        (!locals.empty() || type(node) == "for_in_statement")) {
+      javascript_shadows(shadows, node, syntax, ancestors);
+    }
     const auto earlier = function.assignments.size();
     implicit_bindings(function.assignments, node, syntax, ancestors);
     for (auto index = earlier; index < function.assignments.size(); ++index) {
@@ -750,6 +827,18 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
   });
   std::stable_sort(function.assignments.begin(), function.assignments.end(),
                    [](const auto &a, const auto &b) { return a.offset < b.offset; });
+  if (!function.parameters.empty()) {
+    ParameterReferences references(function, syntax.source());
+    sq::syntax::walk(body, [&](TSNode node, const std::vector<TSNode> &ancestors) {
+      if (is(node, {"identifier", "shorthand_property_identifier"})) {
+        references.add(node, [&](std::string_view name, bool target) {
+          return script_parameter_read(node, name, target, syntax, ancestors);
+        });
+      }
+      return !syntax.nested_scope(node);
+    });
+    references.resolve(function, shadows);
+  }
   for (std::size_t index = 0; index < function.calls.size(); ++index) {
     auto &call = function.calls[index];
     call.supported = call.supported && module_scope && local_names.count(heads[index]) == 0;
