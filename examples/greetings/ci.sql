@@ -1,6 +1,6 @@
 -- Inspect index coverage before interpreting definition or call lookups.
 -- id: overview
-OVERVIEW;
+OVERVIEW SUMMARY;
 
 -- id: partial-files
 SELECT path, language

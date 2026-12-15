@@ -74,9 +74,10 @@ as `Error: <message>` and the program exits with status 1.
 
 ## Building
 
-Use a C++17 compiler, a C11 compiler, GNU make and the SQLite development
-package (`libsqlite3-dev` on Debian and Ubuntu). To use a local installation,
-set `SQLITE_DIR` to a directory containing the header and library.
+Use a C++17 compiler, a C11 compiler, GNU make and the SQLite and libedit
+development packages (`libsqlite3-dev` and `libedit-dev` on Debian and Ubuntu).
+For a local SQLite installation, set `SQLITE_DIR` to a directory containing
+the header and library.
 
 `make native-deps` builds the Tree-sitter runtime and generated C parsers
 for all eight grammars. The first build fetches pinned sources, verifies the
