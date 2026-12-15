@@ -17,6 +17,9 @@ struct TraceQuery {
   Bindings bindings;
   Builtin builtin = Builtin::none;
   bool full_text = false;
+  // Optional views into immutable, process-lifetime lookup plans.
+  std::string_view probe_sql{};
+  std::string_view ordered_sql{};
 };
 
 std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters);

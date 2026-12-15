@@ -240,21 +240,164 @@ ORDER BY origin.path, origin.line, origin.column, origin.position, origin.id, wa
   return sql;
 }
 
-constexpr std::string_view definitions_sql = R"sql(
+constexpr std::string_view definitions_select = R"sql(
 SELECT file.path, definition.line, definition.column, definition.end_line,
        definition.name AS function_name
+)sql";
+
+constexpr std::string_view definitions_from = R"sql(
 FROM functions AS definition
 JOIN files AS file ON file.id = definition.file_id
-WHERE definition.name = :name)sql";
+)sql";
 
-constexpr std::string_view calls_sql =
+constexpr std::string_view calls_select =
     "SELECT file.path, call.line, call.column, definition.name AS caller, call.callee\n";
 
-constexpr std::string_view calls_unscoped = R"sql(
+constexpr std::string_view calls_by_symbol = R"sql(
 FROM calls AS call
 JOIN functions AS definition ON definition.id = call.function_id
 JOIN files AS file ON file.id = definition.file_id
-WHERE )sql";
+)sql";
+
+constexpr std::string_view path_definitions_from = R"sql(
+FROM files AS file
+CROSS JOIN functions AS definition ON definition.file_id = file.id
+)sql";
+
+constexpr std::string_view path_calls_from = R"sql(
+FROM files AS file
+CROSS JOIN functions AS definition ON definition.file_id = file.id
+CROSS JOIN calls AS call ON call.function_id = definition.id
+)sql";
+
+constexpr std::string_view definitions_order =
+    " ORDER BY file.path, definition.line, definition.column, definition.id";
+constexpr std::string_view calls_order = " ORDER BY file.path, call.line, call.column, call.id";
+constexpr std::string_view definition_name = "definition.name = :name";
+constexpr std::string_view callee_name = "call.callee = :name";
+
+struct PathLookup {
+  std::string_view select, by_symbol, by_path, predicate, path_predicate, probe, order;
+};
+
+std::string ordered_lookup(const PathLookup &lookup, bool limited) {
+  // Start with a bounded scan in path order so SQLite can sort one file's
+  // matches at a time. The remaining paths still use the symbol index.
+  std::string sql = R"sql(WITH prefix_end AS (
+    SELECT max(path) AS path FROM (SELECT path FROM files ORDER BY path LIMIT 1024)
+),
+first_paths AS (
+)sql";
+  sql += lookup.select;
+  sql += lookup.by_path;
+  sql += "WHERE ";
+  sql += lookup.path_predicate;
+  sql += " AND file.path <= (SELECT path FROM prefix_end)";
+  sql += lookup.order;
+  // Keep each half ordered as SQLite emits the left side of UNION ALL first.
+  const auto branch_limit = limited ? " LIMIT :limit" : " LIMIT -1";
+  sql += branch_limit;
+  sql += R"sql(
+),
+remaining_paths AS (
+)sql";
+  sql += lookup.select;
+  sql += lookup.by_symbol;
+  sql += "WHERE ";
+  sql += lookup.predicate;
+  sql += " AND file.path > (SELECT path FROM prefix_end)";
+  sql += lookup.order;
+  sql += branch_limit;
+  sql += "\n) SELECT * FROM first_paths UNION ALL SELECT * FROM remaining_paths";
+  if (limited) {
+    sql += " LIMIT :limit";
+  }
+  return sql;
+}
+
+struct LookupPlan {
+  std::string sql, probe_sql, ordered_sql;
+};
+
+LookupPlan make_plan(const PathLookup &lookup, bool limited) {
+  LookupPlan query;
+  query.sql = lookup.select;
+  query.sql += lookup.by_symbol;
+  query.sql += "WHERE ";
+  query.sql += lookup.predicate;
+  query.sql += lookup.order;
+  if (limited) {
+    query.sql += " LIMIT :limit";
+  }
+  // Estimate whether the first 1,024 paths can fill a page using only an
+  // indexed probe, bounded even when both the repository and match set are huge.
+  query.probe_sql = "SELECT 1 FROM ";
+  query.probe_sql += lookup.probe;
+  query.probe_sql +=
+      " LIMIT 1 OFFSET min(32767, max(1023, (SELECT coalesce(sum(files), 0) FROM language_totals)";
+  if (limited) {
+    query.probe_sql += " * min(:limit, 1024) / 1024";
+  }
+  query.probe_sql += " - 1))";
+  query.ordered_sql = ordered_lookup(lookup, limited);
+  return query;
+}
+
+// Generate each SQL shape once. Only the bound values belong to the caller.
+template <const PathLookup &Lookup>
+TraceQuery unscoped_lookup(Bindings bindings, Builtin builtin) {
+  static const auto standard = make_plan(Lookup, false);
+  static const auto limited = make_plan(Lookup, true);
+  const auto limit = bindings.find("limit");
+  const auto &plan = limit == bindings.end() ? standard : limited;
+  const bool empty = limit != bindings.end() && std::get<std::int64_t>(limit->second) == 0;
+  TraceQuery result{plan.sql, std::move(bindings), builtin};
+  if (!empty) {
+    result.probe_sql = plan.probe_sql;
+    result.ordered_sql = plan.ordered_sql;
+  }
+  return result;
+}
+
+constexpr auto definitions_lookup = PathLookup{
+    definitions_select, definitions_from, path_definitions_from, definition_name, definition_name,
+    "functions WHERE name = :name", definitions_order};
+constexpr auto incoming_lookup = PathLookup{
+    calls_select, calls_by_symbol, path_calls_from, callee_name, callee_name,
+    "calls WHERE callee = :name", calls_order};
+constexpr auto outgoing_lookup = PathLookup{
+    calls_select, calls_by_symbol, path_calls_from, definition_name, definition_name,
+    "functions WHERE name = :name", calls_order};
+
+constexpr std::string_view parameter_uses_select = R"sql(
+SELECT file.path, use.line, use.column, definition.name AS function_name,
+       parameter.name AS parameter, call.callee, argument.position AS argument_position, use.via
+)sql";
+
+constexpr std::string_view parameter_uses_from = R"sql(
+FROM parameters AS parameter
+JOIN parameter_uses AS use ON use.parameter_id = parameter.id
+JOIN functions AS definition ON definition.id = parameter.function_id
+JOIN files AS file ON file.id = definition.file_id
+LEFT JOIN arguments AS argument ON argument.id = use.argument_id
+LEFT JOIN calls AS call ON call.id = argument.call_id
+)sql";
+
+constexpr std::string_view path_parameter_uses_from = R"sql(
+FROM files AS file
+CROSS JOIN functions AS definition ON definition.file_id = file.id
+CROSS JOIN parameters AS parameter ON parameter.function_id = definition.id
+CROSS JOIN parameter_uses AS use ON use.parameter_id = parameter.id
+LEFT JOIN arguments AS argument ON argument.id = use.argument_id
+LEFT JOIN calls AS call ON call.id = argument.call_id
+)sql";
+
+// Unary + keeps the per-file parameter lookup on function_id for common names.
+constexpr auto parameter_uses_lookup = PathLookup{
+    parameter_uses_select, parameter_uses_from, path_parameter_uses_from,
+    "parameter.name = :parameter", "+parameter.name = :parameter",
+    "parameters WHERE name = :parameter",
+    " ORDER BY file.path, use.line, use.column, definition.id, parameter.position"};
 
 // The index loader inserts a file's functions together. Bound the callee
 // lookup to that function ID range, then verify each matching call's file.
@@ -455,27 +598,37 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
     throw QueryError("Expected " + std::string(command) + " value [FILE value] [LIMIT n].");
   }
 
-  const bool scoped_calls = !definitions && !calls_from && bindings.count("path") != 0;
+  const auto &lookup = definitions ? definitions_lookup
+                                   : calls_from ? outgoing_lookup : incoming_lookup;
+  const auto builtin = definitions ? Builtin::definitions
+                                   : calls_from ? Builtin::calls_from : Builtin::calls_to;
+  const bool limited = bindings.count("limit") != 0;
+  if (bindings.count("path") == 0) {
+    if (definitions) {
+      return unscoped_lookup<definitions_lookup>(std::move(bindings), builtin);
+    }
+    return calls_from ? unscoped_lookup<outgoing_lookup>(std::move(bindings), builtin)
+                      : unscoped_lookup<incoming_lookup>(std::move(bindings), builtin);
+  }
+
   std::string sql;
-  if (scoped_calls) {
+  const bool scope_callee = !definitions && !calls_from;
+  if (scope_callee) {
     sql = call_file_range;
   }
-  sql += definitions ? definitions_sql : calls_sql;
-  if (!definitions) {
-    sql += scoped_calls ? calls_to_file : calls_unscoped;
-    sql += calls_from ? "definition.name = :name" : "call.callee = :name";
-  }
-  if (!scoped_calls && bindings.count("path") != 0) {
+  sql += lookup.select;
+  if (scope_callee) {
+    sql += calls_to_file;
+    sql += lookup.predicate;
+  } else {
+    sql += lookup.by_symbol;
+    sql += "WHERE ";
+    sql += lookup.predicate;
     sql += " AND file.path = :path";
   }
-  sql += definitions ? " ORDER BY file.path, definition.line, definition.column, definition.id"
-                     : " ORDER BY file.path, call.line, call.column, call.id";
-  if (bindings.count("limit") != 0) {
+  sql += lookup.order;
+  if (limited) {
     sql += " LIMIT :limit";
-  }
-  auto builtin = calls_from ? Builtin::calls_from : Builtin::calls_to;
-  if (definitions) {
-    builtin = Builtin::definitions;
   }
   return TraceQuery{std::move(sql), std::move(bindings), builtin};
 }
@@ -532,19 +685,8 @@ std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings 
     if (value.empty() || value.find('\0') != std::string::npos) {
       throw QueryError("LOCATE requires a nonempty parameter name without null bytes.");
     }
-    return TraceQuery{R"sql(
-SELECT files.path, use.line, use.column, functions.name AS function_name,
-       parameters.name AS parameter, calls.callee, arguments.position AS argument_position, use.via
-FROM parameters
-JOIN parameter_uses AS use ON use.parameter_id = parameters.id
-JOIN functions ON functions.id = parameters.function_id
-JOIN files ON files.id = functions.file_id
-LEFT JOIN arguments ON arguments.id = use.argument_id
-LEFT JOIN calls ON calls.id = arguments.call_id
-WHERE parameters.name = :parameter
-ORDER BY files.path, use.line, use.column, functions.id, parameters.position
-)sql",
-                      {{"parameter", std::move(value)}}, Builtin::locate};
+    return unscoped_lookup<parameter_uses_lookup>({{"parameter", std::move(value)}},
+                                                  Builtin::locate);
   }
   if (value.empty() || value.find('\0') != std::string::npos) {
     throw QueryError("LOCATE requires a nonempty path without null bytes.");

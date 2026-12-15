@@ -77,6 +77,43 @@ TEST(NativeNavigation, RebindsFileScopedCallsAfterLimitedAndEmptyResults) {
   EXPECT_EQ(lookup("a.js", 10).rows.size(), 2U);
 }
 
+TEST(NativeNavigation, BroadLookupsContinueInPathOrderPastTheFirstFiles) {
+  std::vector<sq::SourceFile> files;
+  for (int file = 0; file < 1'024; ++file) {
+    files.push_back(sq::parse_file("middle" + std::to_string(file) + ".js", "", "javascript"));
+  }
+  const std::string definition = "function repeat(value) { emit(value); }\n";
+  std::string tail;
+  for (int index = 0; index < 1'030; ++index) {
+    tail += definition;
+  }
+  files.push_back(sq::parse_file("tail.js", tail, "javascript"));
+  files.push_back(sq::parse_file("first.js", "\n" + definition, "javascript"));
+  QueryEngine engine(std::move(files));
+
+  for (const auto *query : {"DEFINITIONS 'repeat'", "CALLS TO 'emit'", "CALL FROM 'repeat'",
+                            "LOCATE 'value'"}) {
+    SCOPED_TRACE(query);
+    const auto result = engine.query(query);
+    EXPECT_TRUE(result.truncated);
+    ASSERT_EQ(result.rows.size(), 1'000U);
+    EXPECT_EQ(result.rows[0][0], Value{std::string("first.js")});
+    EXPECT_EQ(result.rows[1][0], Value{std::string("tail.js")});
+    EXPECT_EQ(result.rows[1][1], Value{Number{1}});
+    EXPECT_EQ(result.rows.back()[1], Value{Number{999}});
+  }
+
+  const auto limited = engine.query("CALL TO 'emit' LIMIT 2");
+  EXPECT_FALSE(limited.truncated);
+  EXPECT_EQ(limited.rows, engine.query("SELECT files.path, calls.line, calls.column, "
+                                       "functions.name AS caller, calls.callee "
+                                       "FROM files JOIN functions ON functions.file_id = files.id "
+                                       "JOIN calls ON calls.function_id = functions.id "
+                                       "WHERE calls.callee = 'emit' "
+                                       "ORDER BY files.path, calls.line, calls.column, calls.id "
+                                       "LIMIT 2").rows);
+}
+
 TEST(NativeNavigation, ListsFilesAndFunctionSignaturesInSourceOrder) {
   QueryEngine engine({sq::parse_file("z.py", "def browse(label):\n    publish(label)\n", "python"),
                       sq::parse_file("app/main's.js", "function greet(zeta, alpha) {}\n"
