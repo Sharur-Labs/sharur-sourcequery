@@ -30,26 +30,7 @@ TSNode field(TSNode node, std::string_view name) {
              : TSNode{};
 }
 
-class Cursor {
-public:
-  explicit Cursor(TSNode node) : cursor_(ts_tree_cursor_new(node)) {}
-  ~Cursor() { ts_tree_cursor_delete(&cursor_); }
-  Cursor(const Cursor &) = delete;
-  Cursor &operator=(const Cursor &) = delete;
-  Cursor(Cursor &&) = delete;
-  Cursor &operator=(Cursor &&) = delete;
-
-  bool first_child() { return ts_tree_cursor_goto_first_child(&cursor_); }
-  bool next_sibling() { return ts_tree_cursor_goto_next_sibling(&cursor_); }
-  [[nodiscard]] TSNode node() const { return ts_tree_cursor_current_node(&cursor_); }
-  [[nodiscard]] std::string_view field_name() const {
-    const auto *name = ts_tree_cursor_current_field_name(&cursor_);
-    return name != nullptr ? std::string_view(name) : std::string_view{};
-  }
-
-private:
-  TSTreeCursor cursor_;
-};
+using syntax::Cursor;
 
 std::vector<TSNode> named_children(TSNode node) {
   std::vector<TSNode> children;
@@ -126,16 +107,18 @@ public:
     return python_ ? type(node) == "call" : is(node, {"call_expression", "new_expression"});
   }
 
-  [[nodiscard]] std::optional<std::pair<std::string, TSNode>> definition(TSNode node) const {
+  [[nodiscard]] std::optional<std::pair<std::string, TSNode>>
+  definition(TSNode node, const std::vector<TSNode> &ancestors) const {
     if (is(node, {"lambda", "arrow_function", "function_expression", "generator_function"})) {
       auto wrapper = node;
-      auto parent = ts_node_parent(wrapper);
-      while (type(parent) == "parenthesized_expression") {
-        wrapper = parent;
-        parent = ts_node_parent(wrapper);
+      auto parent = ancestors.rbegin();
+      while (parent != ancestors.rend() && type(*parent) == "parenthesized_expression") {
+        wrapper = *parent++;
       }
-      if (const auto binding = function_binding(parent, wrapper)) {
-        return binding;
+      if (parent != ancestors.rend()) {
+        if (const auto binding = function_binding(*parent, wrapper)) {
+          return binding;
+        }
       }
     }
     const auto name = field(node, "name");
@@ -196,10 +179,13 @@ public:
     return names;
   }
 
-  [[nodiscard]] std::vector<std::string> comprehension_bindings(TSNode node) const {
+  [[nodiscard]] Names comprehension_bindings(TSNode node,
+                                              const std::vector<TSNode> &ancestors) const {
     std::vector<std::string> names;
-    auto parent = ts_node_parent(node);
-    while (present(parent) && !nested_scope(parent)) {
+    for (auto ancestor = ancestors.rbegin();
+         ancestor != ancestors.rend() && !nested_scope(*ancestor);
+         ++ancestor) {
+      const auto parent = *ancestor;
       if (comprehension(parent)) {
         // Earlier clauses are visible to later clauses. The body runs last.
         const auto in_body = ts_node_eq(node, field(parent, "body"));
@@ -214,12 +200,11 @@ public:
         }
       }
       node = parent;
-      parent = ts_node_parent(parent);
     }
     return names;
   }
 
-  [[nodiscard]] std::vector<std::string> identifiers(TSNode expression, TSNode owner) const {
+  [[nodiscard]] Names identifiers(TSNode expression, const Names &shadowed) const {
     std::vector<std::string> names;
     std::vector<TSNode> pending{expression};
     while (!pending.empty()) {
@@ -252,8 +237,7 @@ public:
         append_children(pending, node);
       }
     }
-    if (python_ && !names.empty()) {
-      const auto shadowed = comprehension_bindings(owner);
+    if (!shadowed.empty()) {
       names.erase(std::remove_if(names.begin(), names.end(),
                                  [&](const auto &name) {
                                    return std::find(shadowed.begin(), shadowed.end(), name) !=
@@ -318,20 +302,23 @@ std::optional<CallSite> result_call(TSNode value, const ScriptSyntax &syntax) {
   return CallSite{ts_node_start_byte(value), ts_node_end_byte(value)};
 }
 
-ReturnValue return_value(TSNode node, TSNode value, const ScriptSyntax &syntax) {
+ReturnValue return_value(TSNode node, TSNode value, const ScriptSyntax &syntax,
+                         const std::vector<TSNode> &ancestors) {
   const auto offset = present(value) ? ts_node_start_byte(value) : ts_node_end_byte(node);
+  const auto shadowed = syntax.python() ? syntax.comprehension_bindings(node, ancestors) : Names{};
   return {line(node),
           column(node),
           offset,
-          syntax.identifiers(value, node),
+          syntax.identifiers(value, shadowed),
           result_call(value, syntax),
-          lifecycle_syntax::branches(present(value) ? value : node),
+          lifecycle_syntax::branches_below(node, present(value) ? value : node, ancestors),
           ts_node_end_byte(present(value) ? value : node)};
 }
 
-void append_returns(Function &function, TSNode node, TSNode value, const ScriptSyntax &syntax) {
+void append_returns(Function &function, TSNode node, TSNode value, const ScriptSyntax &syntax,
+                    const std::vector<TSNode> &ancestors) {
   lifecycle_syntax::returned_expressions(value, [&](TSNode expression) {
-    function.returns.push_back(return_value(node, expression, syntax));
+    function.returns.push_back(return_value(node, expression, syntax, ancestors));
   });
 }
 
@@ -420,7 +407,9 @@ std::optional<std::string> call_head(TSNode callee, const ScriptSyntax &syntax) 
   return syntax.text(callee);
 }
 
-std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax) {
+std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax,
+                             const std::vector<TSNode> &ancestors, const Names &shadowed,
+                             std::string &head) {
   const bool constructor = type(node) == "new_expression";
   const auto callee = field(node, constructor ? "constructor" : "function");
   if (!present(callee) || ts_node_is_missing(callee)) {
@@ -429,10 +418,14 @@ std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax) {
   Call result{syntax.text(callee), line(node), column(node), {}};
   result.offset = ts_node_start_byte(node);
   result.end_offset = ts_node_end_byte(node);
-  result.branches = lifecycle_syntax::branches(node);
+  result.branches = lifecycle_syntax::branches(node, ancestors);
   const auto arguments = field(node, "arguments");
-  result.supported = !constructor && !ts_node_has_error(node) &&
-                     type(arguments) != "template_string" && call_head(callee, syntax).has_value();
+  auto name = constructor || ts_node_has_error(node) || type(arguments) == "template_string"
+                  ? std::nullopt
+                  : call_head(callee, syntax);
+  result.supported = name.has_value() &&
+                     std::find(shadowed.begin(), shadowed.end(), *name) == shadowed.end();
+  head = std::move(name).value_or(std::string{});
   if (!present(arguments)) {
     return result;
   }
@@ -448,7 +441,7 @@ std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax) {
                       line(child),
                       column(child),
                       ts_node_start_byte(child),
-                      syntax.identifiers(child, node),
+                      syntax.identifiers(child, shadowed),
                       "positional",
                       {}};
     if (type(child) == "keyword_argument") {
@@ -484,7 +477,8 @@ TSNode assignment_target(TSNode node) {
   return {};
 }
 
-void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax) {
+void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax,
+                 const std::vector<TSNode> &ancestors) {
   const auto target = assignment_target(node);
   if (!present(target) || type(node) == "as_pattern_target") {
     return;
@@ -494,15 +488,12 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   std::size_t scope_end = 0;
   if (type(node) == "variable_declarator") {
     value = field(node, "value");
-    const auto declaration = ts_node_parent(node);
-    if (type(declaration) == "lexical_declaration") {
-      auto scope = ts_node_parent(declaration);
-      while (present(scope) &&
-             !is(scope, {"statement_block", "for_statement", "for_in_statement", "switch_body"})) {
-        scope = ts_node_parent(scope);
-      }
-      if (present(scope)) {
-        scope_end = ts_node_end_byte(scope);
+    if (type(sq::syntax::parent(ancestors)) == "lexical_declaration") {
+      const auto scope = std::find_if(ancestors.rbegin() + 1, ancestors.rend(), [](TSNode parent) {
+        return is(parent, {"statement_block", "for_statement", "for_in_statement", "switch_body"});
+      });
+      if (scope != ancestors.rend()) {
+        scope_end = ts_node_end_byte(*scope);
       }
     } else if (!present(value)) {
       return;
@@ -517,16 +508,20 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
     while (type(value) == "assignment") {
       value = field(value, "right");
     }
-    while (type(ts_node_parent(owner)) == "assignment") {
-      owner = ts_node_parent(owner);
+    for (auto parent = ancestors.rbegin();
+         parent != ancestors.rend() && type(*parent) == "assignment";
+         ++parent) {
+      owner = *parent;
     }
   }
   const auto augmented =
       is(node, {"augmented_assignment", "augmented_assignment_expression", "update_expression"});
   const auto simple = type(unparenthesize(target)) == "identifier";
-  const auto references = simple ? syntax.identifiers(value, node) : Names{};
+  const auto shadowed =
+      simple && syntax.python() ? syntax.comprehension_bindings(node, ancestors) : Names{};
+  const auto references = simple ? syntax.identifiers(value, shadowed) : Names{};
   const auto call = simple && !augmented ? result_call(value, syntax) : std::nullopt;
-  const auto branches = lifecycle_syntax::branches(node);
+  const auto branches = lifecycle_syntax::branches(node, ancestors);
   for (auto name : syntax.bindings(target)) {
     auto inputs = references;
     if (augmented && std::find(inputs.begin(), inputs.end(), name) == inputs.end()) {
@@ -537,7 +532,8 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   }
 }
 
-void implicit_bindings(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax) {
+void implicit_bindings(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax,
+                       const std::vector<TSNode> &ancestors) {
   TSNode target{};
   TSNode start{};
   std::size_t scope_end = 0;
@@ -571,7 +567,7 @@ void implicit_bindings(std::vector<Assignment> &records, TSNode node, const Scri
                          line(target),
                          column(target),
                          std::nullopt,
-                         lifecycle_syntax::branches(node)});
+                         lifecycle_syntax::branches(node, ancestors)});
     }
   }
 }
@@ -666,13 +662,23 @@ std::vector<Import> imports(TSNode node, const ScriptSyntax &syntax) {
   return syntax.python() ? python_imports(node, syntax) : javascript_imports(node, syntax);
 }
 
-TSNode module_statement(TSNode node, TSNode root) {
-  while (
-      is(ts_node_parent(node), {"decorated_definition", "expression_statement", "export_statement",
-                                "lexical_declaration", "variable_declaration"})) {
-    node = ts_node_parent(node);
+TSNode module_statement(TSNode node, TSNode definition, const std::vector<TSNode> &ancestors) {
+  auto parent = ancestors.rbegin();
+  if (!ts_node_eq(node, definition)) {
+    parent = std::find_if(parent, ancestors.rend(), [&](TSNode ancestor) {
+      return ts_node_eq(node, ancestor);
+    });
+    if (parent == ancestors.rend()) {
+      return {};
+    }
+    ++parent;
   }
-  return ts_node_eq(ts_node_parent(node), root) ? node : TSNode{};
+  while (parent != ancestors.rend() &&
+         is(*parent, {"decorated_definition", "expression_statement", "export_statement",
+                      "lexical_declaration", "variable_declaration"})) {
+    node = *parent++;
+  }
+  return parent != ancestors.rend() && parent + 1 == ancestors.rend() ? node : TSNode{};
 }
 
 bool module_binding(TSNode node, TSNode statement) {
@@ -707,7 +713,7 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
   std::unordered_set<std::string> local_names;
   parameters(function, local_names, declaration, syntax);
   if (type(declaration) == "arrow_function" && type(body) != "statement_block") {
-    append_returns(function, body, body, syntax);
+    append_returns(function, body, body, syntax, {});
   }
   if (is(declaration, {"function_expression", "generator_function"})) {
     const auto inner = field(declaration, "name");
@@ -716,38 +722,33 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     }
   }
   std::vector<std::string> heads;
-  std::vector<TSNode> pending{body};
-  while (!pending.empty()) {
-    const auto node = pending.back();
-    pending.pop_back();
+  sq::syntax::walk(body, [&](TSNode node, const std::vector<TSNode> &ancestors) {
     const auto locals = binding_names(node, syntax);
     local_names.insert(locals.begin(), locals.end());
     const auto earlier = function.assignments.size();
-    implicit_bindings(function.assignments, node, syntax);
+    implicit_bindings(function.assignments, node, syntax, ancestors);
     for (auto index = earlier; index < function.assignments.size(); ++index) {
       local_names.insert(function.assignments[index].name);
     }
     if (syntax.nested_scope(node)) {
-      continue;
+      return false;
     }
     if (syntax.is_call(node)) {
-      if (auto call = make_call(node, syntax)) {
-        auto head = call_head(field(node, "function"), syntax).value_or(std::string{});
-        if (call->supported && syntax.python()) {
-          const auto shadowed = syntax.comprehension_bindings(node);
-          call->supported = std::find(shadowed.begin(), shadowed.end(), head) == shadowed.end();
-        }
+      const auto shadowed =
+          syntax.python() ? syntax.comprehension_bindings(node, ancestors) : Names{};
+      std::string head;
+      if (auto call = make_call(node, syntax, ancestors, shadowed, head)) {
         heads.push_back(std::move(head));
         function.calls.push_back(std::move(*call));
       }
     } else {
-      assignments(function.assignments, node, syntax);
+      assignments(function.assignments, node, syntax, ancestors);
       if (type(node) == "return_statement") {
-        append_returns(function, node, first_child(node), syntax);
+        append_returns(function, node, first_child(node), syntax, ancestors);
       }
     }
-    append_children(pending, node);
-  }
+    return true;
+  });
   std::stable_sort(function.assignments.begin(), function.assignments.end(),
                    [](const auto &a, const auto &b) { return a.offset < b.offset; });
   for (std::size_t index = 0; index < function.calls.size(); ++index) {
@@ -808,12 +809,8 @@ void module_imports(SourceFile &file, TSNode root, const ScriptSyntax &syntax,
                     const std::unordered_set<std::size_t> &known_bindings) {
   std::unordered_set<std::string> rebound;
   bool wildcard = false;
-  std::vector<TSNode> pending{root};
-  while (!pending.empty()) {
-    const auto node = pending.back();
-    pending.pop_back();
-    if (is(node, {"import_statement", "import_from_statement"}) &&
-        ts_node_eq(ts_node_parent(node), root)) {
+  sq::syntax::walk(root, [&](TSNode node, const std::vector<TSNode> &ancestors) {
+    if (is(node, {"import_statement", "import_from_statement"}) && ancestors.size() == 1) {
       for (auto binding : imports(node, syntax)) {
         file.imports.push_back(std::move(binding));
       }
@@ -822,10 +819,8 @@ void module_imports(SourceFile &file, TSNode root, const ScriptSyntax &syntax,
       rebound.insert(names.begin(), names.end());
     }
     wildcard = wildcard || type(node) == "wildcard_import";
-    if (!syntax.nested_scope(node)) {
-      append_children(pending, node);
-    }
-  }
+    return !syntax.nested_scope(node);
+  });
   std::unordered_set<std::string> functions;
   for (const auto &function : file.functions) {
     if (function.eligible) {
@@ -859,22 +854,18 @@ void module_imports(SourceFile &file, TSNode root, const ScriptSyntax &syntax,
 
 void extract_script(SourceFile &file, TSNode root, std::string_view source) {
   const ScriptSyntax syntax(source, file.language == "python");
-  std::vector<TSNode> pending{root};
   std::unordered_set<std::size_t> known_bindings;
-  while (!pending.empty()) {
-    const auto node = pending.back();
-    pending.pop_back();
-    append_children(pending, node);
+  sq::syntax::walk(root, [&](TSNode node, const std::vector<TSNode> &ancestors) {
     if (!syntax.function_node(node)) {
-      continue;
+      return true;
     }
-    const auto definition = syntax.definition(node);
+    const auto definition = syntax.definition(node, ancestors);
     const auto body = field(node, "body");
     if (!definition || !present(body) || ts_node_is_missing(body)) {
-      continue;
+      return true;
     }
     const auto &[name, start] = *definition;
-    const auto statement = module_statement(start, root);
+    const auto statement = module_statement(start, node, ancestors);
     Function function{name,
                       line(start),
                       column(start),
@@ -894,7 +885,8 @@ void extract_script(SourceFile &file, TSNode root, std::string_view source) {
     }
     collect_function(function, node, body, present(statement), syntax);
     file.functions.push_back(std::move(function));
-  }
+    return true;
+  });
   module_imports(file, root, syntax, known_bindings);
   if (!syntax.python()) {
     alias_exports(file, root, syntax);

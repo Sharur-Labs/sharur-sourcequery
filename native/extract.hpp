@@ -12,6 +12,72 @@ namespace sq {
 void extract_script(SourceFile &file, TSNode root, std::string_view source);
 void extract_compiled(SourceFile &file, TSNode root, std::string_view source);
 
+namespace syntax {
+
+class Cursor {
+public:
+  explicit Cursor(TSNode root) : cursor_(ts_tree_cursor_new(root)) {}
+  ~Cursor() { ts_tree_cursor_delete(&cursor_); }
+  Cursor(const Cursor &) = delete;
+  Cursor &operator=(const Cursor &) = delete;
+
+  bool first_child() { return ts_tree_cursor_goto_first_child(&cursor_); }
+  bool next_sibling() { return ts_tree_cursor_goto_next_sibling(&cursor_); }
+  void parent() { ts_tree_cursor_goto_parent(&cursor_); }
+  [[nodiscard]] TSNode node() const { return ts_tree_cursor_current_node(&cursor_); }
+  [[nodiscard]] std::string_view field_name() const {
+    const char *name = ts_tree_cursor_current_field_name(&cursor_);
+    return name == nullptr ? std::string_view{} : std::string_view(name);
+  }
+
+private:
+  TSTreeCursor cursor_;
+};
+
+// Keep the ancestor path as the cursor walks. Tree-sitter's ts_node_parent
+// starts its search at the tree root, which repeatedly scans wide sibling lists.
+template <typename Visitor> void walk(TSNode root, Visitor visit) {
+  if (ts_node_is_null(root)) {
+    return;
+  }
+  Cursor cursor(root);
+  std::vector<TSNode> ancestors;
+  for (;;) {
+    const auto node = cursor.node();
+    if ((!ts_node_is_named(node) || visit(node, ancestors)) && cursor.first_child()) {
+      ancestors.push_back(node);
+      continue;
+    }
+    while (!ancestors.empty() && !cursor.next_sibling()) {
+      cursor.parent();
+      ancestors.pop_back();
+    }
+    if (ancestors.empty()) {
+      break;
+    }
+  }
+}
+
+inline TSNode parent(const std::vector<TSNode> &ancestors) {
+  return ancestors.empty() ? TSNode{} : ancestors.back();
+}
+
+inline TSNode parent_below(TSNode root, TSNode node) {
+  while (!ts_node_eq(root, node)) {
+    const auto next = ts_node_child_with_descendant(root, node);
+    if (ts_node_eq(next, node)) {
+      return root;
+    }
+    if (ts_node_is_null(next)) {
+      break;
+    }
+    root = next;
+  }
+  return {};
+}
+
+} // namespace syntax
+
 namespace lifecycle_syntax {
 
 inline std::string_view kind(TSNode node) {
@@ -118,7 +184,7 @@ inline std::size_t exhaustive_if_arms(TSNode node) {
   return 0;
 }
 
-inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node) {
+inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node, TSNode grandparent) {
   if (among(parent,
             {"if_statement", "if_expression", "conditional_expression", "ternary_expression"})) {
     if (ts_node_eq(node, child(parent, "consequence"))) {
@@ -148,7 +214,7 @@ inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node) {
                    "expression_case", "type_case", "default_case", "communication_case"})) {
     const auto control =
         among(parent, {"block", "compound_statement", "match_block", "switch_body"})
-            ? ts_node_parent(parent)
+            ? grandparent
             : parent;
     if (among(control,
               {"match_expression", "match_statement", "switch_statement",
@@ -163,21 +229,45 @@ inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node) {
   return std::nullopt;
 }
 
-inline BranchPath branches(TSNode node) {
+inline BranchPath branches(TSNode node, const std::vector<TSNode> &ancestors,
+                           std::size_t ancestor_count) {
   BranchPath path;
-  for (auto parent = ts_node_parent(node); !ts_node_is_null(parent);
-       node = parent, parent = ts_node_parent(parent)) {
-    if (among(parent, {"function_definition", "function_declaration", "function_expression",
-                       "generator_function", "generator_function_declaration", "function_item",
-                       "method_definition", "method_declaration", "arrow_function", "lambda",
-                       "lambda_expression", "closure_expression", "func_literal"})) {
-      break;
-    }
-    if (auto branch = branch_arm(parent, node)) {
+  for (std::size_t index = 1; index <= ancestor_count; ++index) {
+    const auto parent = ancestors[index - 1];
+    const auto next = index == ancestor_count ? node : ancestors[index];
+    if (auto branch = branch_arm(parent, next, index < 2 ? TSNode{} : ancestors[index - 2])) {
       path.push_back(std::move(*branch));
     }
   }
-  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+inline BranchPath branches(TSNode node, const std::vector<TSNode> &ancestors) {
+  return branches(node, ancestors, ancestors.size());
+}
+
+// A narrowed return expression can contribute additional branch arms below
+// its containing statement (for example, the two values of a ternary).
+inline BranchPath branches_below(TSNode root, TSNode node, const std::vector<TSNode> &ancestors) {
+  auto count = ancestors.size();
+  // A Rust let condition binds inside the sibling consequence or loop body.
+  while (count != 0 && (ts_node_start_byte(node) < ts_node_start_byte(root) ||
+                        ts_node_end_byte(node) > ts_node_end_byte(root))) {
+    root = ancestors[--count];
+  }
+  auto path = branches(root, ancestors, count);
+  auto previous = count == 0 ? TSNode{} : ancestors[count - 1];
+  while (!ts_node_eq(root, node)) {
+    const auto next = ts_node_child_with_descendant(root, node);
+    if (ts_node_is_null(next)) {
+      break;
+    }
+    if (auto branch = branch_arm(root, next, previous)) {
+      path.push_back(std::move(*branch));
+    }
+    previous = root;
+    root = next;
+  }
   return path;
 }
 
