@@ -306,11 +306,12 @@ def compare_workload(name, baseline, candidate):
         if "CREATE TABLE parameter_uses (" not in baseline:
             candidate = re.sub(r"CREATE TABLE parameter_uses \(\n[^;]+;\n\n", "", candidate)
         # The v0.2 flows view also constrains the function via the parameter.
-        candidate = candidate.replace(
-            "JOIN functions ON functions.id = parameters.function_id\n"
-            "              AND functions.id = calls.function_id\n",
-            "JOIN functions ON functions.id = calls.function_id\n",
-        )
+        if "JOIN functions ON functions.id = parameters.function_id" not in baseline:
+            candidate = candidate.replace(
+                "JOIN functions ON functions.id = parameters.function_id\n"
+                "              AND functions.id = calls.function_id\n",
+                "JOIN functions ON functions.id = calls.function_id\n",
+            )
     compare(name, baseline, candidate)
 
 
