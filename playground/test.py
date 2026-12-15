@@ -83,6 +83,14 @@ def exercise(browser):
     ready()
     expect(output).to_contain_text("recipient")
     expect(output).to_contain_text("welcomeGuest")
+    position = page.locator("#position")
+    for text, coordinates in [
+        ("function f(café, x) {}", "Ln 1, Col 19"),
+        ("function f(café,\n  /* 🌱 */ x) {}", "Ln 2, Col 14"),
+    ]:
+        source.fill(text)
+        source.evaluate("el => { const offset = el.value.indexOf('x'); el.setSelectionRange(offset, offset); }")
+        expect(position).to_have_text(coordinates)
     # A path longer than v0.1.1's 16-hop ceiling must reach the last call.
     source.fill("\n".join(f"function hop{i}(x) {{ return hop{i+1}(x); }}" for i in range(24))
                 + "\nfunction hop24(x) { return x; }")

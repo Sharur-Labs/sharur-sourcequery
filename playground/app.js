@@ -46,10 +46,12 @@ function paint(input) {
   };
   input.onscroll();
 }
+const utf8 = new TextEncoder();
 function position() {
   const prefix = source.value.slice(0, source.selectionStart);
-  byId('position').textContent = 'Ln ' + prefix.split('\n').length + ', Col ' +
-    (prefix.length - prefix.lastIndexOf('\n'));
+  const linePrefix = prefix.slice(prefix.lastIndexOf('\n') + 1);
+  const column = utf8.encode(linePrefix).length + 1;
+  byId('position').textContent = 'Ln ' + prefix.split('\n').length + ', Col ' + column;
 }
 source.onkeyup = source.onclick = source.onselect = position;
 function showFile(path, line) {
