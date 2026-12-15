@@ -229,14 +229,14 @@ public:
 };
 
 struct Binding {
-  std::size_t end;
+  ByteOffset end;
   Id point;
 };
 
 using Stack = std::vector<Binding>;
 using Environment = std::map<std::string_view, Stack>;
 
-void expire(Stack &values, std::size_t offset) {
+void expire(Stack &values, ByteOffset offset) {
   while (!values.empty() && values.back().end != 0 && values.back().end <= offset) {
     values.pop_back();
   }
@@ -297,7 +297,7 @@ public:
     }
   }
 
-  [[nodiscard]] Id source(std::string_view name, std::size_t offset) {
+  [[nodiscard]] Id source(std::string_view name, ByteOffset offset) {
     auto *stack = find(name);
     if (stack == nullptr) {
       return none;
@@ -343,7 +343,7 @@ private:
     branches_.pop_back();
     branch.alternatives.push_back(std::move(branch.active));
     const auto &first = *branch.alternatives.front().arm;
-    std::size_t end = first.end_offset;
+    ByteOffset end = first.end_offset;
     const bool exhaustive =
         first.label == "do" || first.exhaustive_arms == branch.alternatives.size();
     bool continues = false;
@@ -369,8 +369,8 @@ private:
   }
 
   void merge_name(std::string_view name, const std::vector<ArmState> &arms, const BranchArm &first,
-                  std::size_t end, bool exhaustive) {
-    std::map<std::size_t, std::vector<Id>, std::greater<>> versions;
+                  ByteOffset end, bool exhaustive) {
+    std::map<ByteOffset, std::vector<Id>, std::greater<>> versions;
     const auto collect = [&](const Stack &stack) {
       for (const auto &binding : stack) {
         if (binding.end == 0 || binding.end > end) {
@@ -423,7 +423,7 @@ private:
 };
 
 struct Event {
-  std::size_t offset;
+  ByteOffset offset;
   Id point;
   const Names *names;
   const BranchPath *branches;
@@ -440,7 +440,7 @@ bool same_path(const BranchPath &left, const BranchPath &right) {
          std::equal(left.begin(), left.end(), right.begin(), same_arm);
 }
 
-using Spans = std::map<std::pair<std::size_t, std::size_t>, Id>;
+using Spans = std::map<std::pair<ByteOffset, ByteOffset>, Id>;
 
 void read_event(Graph &graph, Bindings &bindings, const Spans &spans, const Event &event) {
   if (event.result_call) {
@@ -507,7 +507,7 @@ struct ArgumentPoints {
 };
 
 struct ReturnExit {
-  std::size_t offset;
+  ByteOffset offset;
   BranchPath branches;
 };
 
@@ -587,7 +587,8 @@ private:
                                              symbol, preview, branch, argument.position);
         arguments_.push_back({point, result});
         // Only an exact span models the argument as the complete nested call result.
-        const CallSite span{argument.offset, argument.offset + argument.text.size()};
+        const auto end = argument.offset + static_cast<ByteOffset>(argument.text.size());
+        const CallSite span{argument.offset, end};
         events.push_back(
             {argument.offset, point, &argument.identifiers, &call.branches, nullptr, span});
       }

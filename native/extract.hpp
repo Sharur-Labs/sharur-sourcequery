@@ -29,15 +29,15 @@ inline TSNode child(TSNode node, std::string_view name) {
 }
 
 inline BranchArm arm(TSNode control, TSNode body, std::string_view label,
-                     std::size_t exhaustive_arms = 0) {
+                     std::uint32_t exhaustive_arms = 0) {
   const auto point = ts_node_start_point(body);
   return {ts_node_start_byte(control),
           ts_node_start_byte(body),
           ts_node_end_byte(body),
           static_cast<int>(point.row) + 1,
           static_cast<int>(point.column) + 1,
-          label,
-          exhaustive_arms};
+          exhaustive_arms,
+          label};
 }
 
 inline std::optional<std::pair<TSNode, TSNode>> conditional_values(TSNode node) {
@@ -97,7 +97,7 @@ template <typename Visitor> void returned_expressions(TSNode value, Visitor visi
   }
 }
 
-inline std::size_t exhaustive_if_arms(TSNode node) {
+inline std::uint32_t exhaustive_if_arms(TSNode node) {
   const auto alternative = child(node, "alternative");
   if (ts_node_is_null(alternative)) {
     return 0;
@@ -106,7 +106,7 @@ inline std::size_t exhaustive_if_arms(TSNode node) {
     return 2;
   }
   // Python exposes each elif and else directly on the same if statement.
-  std::size_t arms = 1;
+  std::uint32_t arms = 1;
   for (uint32_t index = 0; index < ts_node_named_child_count(node); ++index) {
     const auto clause = ts_node_named_child(node, index);
     if (kind(clause) == "elif_clause") {
