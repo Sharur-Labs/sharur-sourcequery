@@ -43,6 +43,9 @@ private:
   struct Statement;
   struct Request;
 
+  void installEditorTools();
+  void suggest();
+  bool completionPending_ = false;
   void openScript();
   void buildQuery();
   void configureBindings();
