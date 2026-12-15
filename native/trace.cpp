@@ -364,7 +364,9 @@ LEFT JOIN functions AS definition ON definition.file_id = file.id)sql";
   if (bindings.count("offset") != 0) {
     sql += " OFFSET :offset";
   }
-  return {std::move(sql), std::move(bindings), false};
+  TraceQuery query{std::move(sql), std::move(bindings), false};
+  query.full_text = true;
+  return query;
 }
 
 } // namespace
