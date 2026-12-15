@@ -22,8 +22,26 @@ void warn(std::ostream &errors, const fs::path &root, const fs::path &path,
                          std::string(reason));
 }
 
-std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors) {
-  std::vector<fs::path> paths;
+// Preserve filesystem::path ordering for the index IDs while storing only the
+// relative spelling of each path. Compare complete components before descending.
+bool path_less(std::string_view left, std::string_view right) {
+  for (;;) {
+    const auto left_end = left.find('/');
+    const auto right_end = right.find('/');
+    const int order = left.substr(0, left_end).compare(right.substr(0, right_end));
+    if (order != 0) {
+      return order < 0;
+    }
+    if (left_end == std::string_view::npos || right_end == std::string_view::npos) {
+      return left_end == std::string_view::npos && right_end != std::string_view::npos;
+    }
+    left.remove_prefix(left_end + 1);
+    right.remove_prefix(right_end + 1);
+  }
+}
+
+std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors) {
+  std::vector<std::string> paths;
   std::vector<fs::path> pending{root};
   while (!pending.empty()) {
     auto directory = std::move(pending.back());
@@ -47,14 +65,14 @@ std::vector<fs::path> list_sources(const fs::path &root, std::ostream &errors) {
           pending.push_back(path);
         }
       } else if (fs::is_regular_file(status) && !language_for(path.filename().string()).empty()) {
-        paths.push_back(path);
+        paths.push_back(path.lexically_relative(root).generic_string());
       }
     }
     if (error) {
       warn(errors, root, directory, error.message());
     }
   }
-  std::sort(paths.begin(), paths.end());
+  std::sort(paths.begin(), paths.end(), path_less);
   return paths;
 }
 
@@ -68,8 +86,10 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors) {
 
   std::vector<SourceFile> files;
   std::array<char, std::size_t{16} * 1024> buffer{};
-  for (const auto &source_path : list_sources(root, errors)) {
-    auto relative = source_path.lexically_relative(root).generic_string();
+  auto paths = list_sources(root, errors);
+  files.reserve(paths.size());
+  for (auto &relative : paths) {
+    const auto source_path = root / relative;
     if (!detail::valid_utf8(relative)) {
       warn(errors, root, source_path, "path is not UTF-8");
       continue;
