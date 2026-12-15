@@ -67,6 +67,22 @@ TSNode unparenthesize(TSNode node) {
   return node;
 }
 
+bool binding_pattern_container(TSNode node) {
+  return is(node, {"list_pattern", "tuple_pattern", "pattern_list", "expression_list",
+                   "array_pattern", "object_pattern", "rest_pattern", "as_pattern_target",
+                   "list_splat_pattern"});
+}
+
+TSNode binding_pattern_child(TSNode node) {
+  if (type(node) == "pair_pattern") {
+    return field(node, "value");
+  }
+  if (is(node, {"assignment_pattern", "object_assignment_pattern"})) {
+    return field(node, "left");
+  }
+  return type(node) == "parenthesized_expression" ? first_child(node) : TSNode{};
+}
+
 bool token(TSNode node, std::string_view value) {
   Cursor cursor(node);
   for (bool valid = cursor.first_child(); valid; valid = cursor.next_sibling()) {
@@ -158,25 +174,25 @@ public:
     return node;
   }
 
-  [[nodiscard]] std::vector<std::string> bindings(TSNode target) const {
-    std::vector<std::string> names;
+  template <class Visit> static void for_each_binding(TSNode target, Visit visit) {
     std::vector<TSNode> pending{target};
     while (!pending.empty()) {
-      const auto node = unparenthesize(pending.back());
+      const auto node = pending.back();
       pending.pop_back();
       if (is(node, {"identifier", "shorthand_property_identifier_pattern"}) &&
           !ts_node_is_missing(node)) {
-        names.push_back(text(node));
-      } else if (is(node, {"list_pattern", "tuple_pattern", "pattern_list", "expression_list",
-                           "array_pattern", "object_pattern", "rest_pattern", "as_pattern_target",
-                           "list_splat_pattern"})) {
+        visit(node);
+      } else if (binding_pattern_container(node)) {
         append_children(pending, node);
-      } else if (type(node) == "pair_pattern") {
-        pending.push_back(field(node, "value"));
-      } else if (is(node, {"assignment_pattern", "object_assignment_pattern"})) {
-        pending.push_back(field(node, "left"));
+      } else if (const auto child = binding_pattern_child(node); present(child)) {
+        pending.push_back(child);
       }
     }
+  }
+
+  [[nodiscard]] std::vector<std::string> bindings(TSNode target) const {
+    std::vector<std::string> names;
+    for_each_binding(target, [&](TSNode node) { names.push_back(text(node)); });
     return names;
   }
 
@@ -528,14 +544,15 @@ void assignments(std::vector<Assignment> &records, TSNode node, const ScriptSynt
   const auto references = simple ? syntax.identifiers(value, shadowed) : Names{};
   const auto call = simple && !augmented ? result_call(value, syntax) : std::nullopt;
   const auto branches = lifecycle_syntax::branches(node, ancestors);
-  for (auto name : syntax.bindings(target)) {
+  ScriptSyntax::for_each_binding(target, [&](TSNode binding) {
+    auto name = syntax.text(binding);
     auto inputs = references;
     if (augmented && std::find(inputs.begin(), inputs.end(), name) == inputs.end()) {
       inputs.insert(inputs.begin(), name);
     }
     records.push_back({std::move(name), std::move(inputs), ts_node_end_byte(owner), scope_end,
-                       line(target), column(target), call, branches});
-  }
+                       line(binding), column(binding), call, branches});
+  });
 }
 
 void implicit_bindings(std::vector<Assignment> &records, TSNode node, const ScriptSyntax &syntax,
@@ -565,16 +582,16 @@ void implicit_bindings(std::vector<Assignment> &records, TSNode node, const Scri
     target = field(node, "name");
   }
   if (present(target) && present(start)) {
-    for (auto name : syntax.bindings(target)) {
-      records.push_back({std::move(name),
+    ScriptSyntax::for_each_binding(target, [&](TSNode binding) {
+      records.push_back({syntax.text(binding),
                          {},
                          ts_node_end_byte(start),
                          scope_end,
-                         line(target),
-                         column(target),
+                         line(binding),
+                         column(binding),
                          std::nullopt,
                          lifecycle_syntax::branches(node, ancestors)});
-    }
+    });
   }
 }
 std::string static_specifier(TSNode statement, const ScriptSyntax &syntax) {
@@ -728,6 +745,8 @@ bool script_parameter_read(TSNode node, std::string_view name, bool target,
       return false;
     }
   }
+  // Only binding edges can lead to a write inside a declaration or comprehension.
+  bool binding = true;
   for (; parent != ancestors.rend() && !is(*parent, {"block", "statement_block"}) &&
          !syntax.nested_scope(*parent); node = *parent++) {
     if (ts_node_eq(node, field(*parent, "type")) ||
@@ -737,17 +756,22 @@ bool script_parameter_read(TSNode node, std::string_view name, bool target,
                     "import_from_statement", "type_annotation", "case_pattern"})) {
       return false;
     }
-    if ((is(*parent, {"keyword_argument", "named_expression", "variable_declarator"}) &&
+    if ((is(*parent, {"keyword_argument", "named_expression"}) &&
          ts_node_eq(node, field(*parent, "name"))) ||
-        (is(*parent, {"for_in_clause", "for_in_statement", "for_statement", "pair_pattern",
-                     "assignment_pattern", "object_assignment_pattern"}) &&
-         ts_node_eq(node, field(*parent, "left"))) ||
         ts_node_eq(node, field(*parent, "alias"))) {
       return false;
     }
     if (is(*parent, {"jsx_opening_element", "jsx_self_closing_element", "jsx_closing_element"}) &&
         ts_node_eq(node, field(*parent, "name"))) {
       return false;
+    }
+    if (binding) {
+      if ((type(*parent) == "variable_declarator" && ts_node_eq(node, field(*parent, "name"))) ||
+          (is(*parent, {"for_in_clause", "for_in_statement", "for_statement"}) &&
+           ts_node_eq(node, field(*parent, "left")))) {
+        return false;
+      }
+      binding = binding_pattern_container(*parent) || ts_node_eq(node, binding_pattern_child(*parent));
     }
   }
   if (syntax.python()) {
