@@ -23,7 +23,9 @@ TEST(NativeCompletion, SuggestsKeywordsAtTheCurrentGrammarPosition) {
   EXPECT_EQ(replacements("CALLS t"), Names{"TO"});
   EXPECT_EQ(replacements("TRACE\n/* comment */ Pa"), Names{"PARAMETER"});
   EXPECT_EQ(replacements("TRACE PARAMETER 'a' FI"), Names{"FILE"});
-  EXPECT_EQ(replacements("TRACE PARAMETER 'a' DEPTH 2 "), Names{"LIMIT"});
+  EXPECT_TRUE(replacements("TRACE PARAMETER 'a' D").empty());
+  EXPECT_TRUE(replacements("TRACE PARAMETER 'a' L").empty());
+  EXPECT_TRUE(replacements("TRACE PARAMETER 'a' TO 'draw' ").empty());
   EXPECT_TRUE(replacements("TRACE PARAMETER 'a' DEPTH 2 T").empty());
   EXPECT_EQ(replacements("LIFECYCLE FROM 'app.js' LINE 2 C"), Names{"COLUMN"});
   EXPECT_EQ(replacements("LIFECYCLE FROM 'app.js' LINE 2 COLUMN 3 TO 'next.js' L"), Names{"LINE"});

@@ -7,15 +7,22 @@ directory with `build/sourcequery PATH`. The default directory is `.`. Use
 
 The shell and source queries build a temporary index from source files. The index uses
 relative paths with forward slashes and supports Python, JavaScript (including
-JSX), TypeScript, TSX, C, C++, Rust and Go. Extension matching is
+JSX), TypeScript, TSX, C, C++, Rust, Go, Java, Ruby and C#. Extension matching is
 case-insensitive. Ambiguous `.h` headers use the C++ parser. Sourcequery skips
 symlinks inside the index root and directories named `.git`, `.hg`, `.svn`,
 `.venv`, `venv`, `__pycache__`, `build`, `dist`, `node_modules` or
 `target`. The scan is based on these directory and extension rules. It
-reports and skips unreadable files, files larger than 4 MiB and source or
-paths with invalid UTF-8. Use `.reload` at the shell prompt to index edits.
+reports and skips unreadable files and source or paths with invalid UTF-8.
+Source files can exceed 4 MiB. The source-size limit is 2 GiB minus 2 bytes
+on platforms with 32-bit integers, so byte offsets and one-based source
+positions fit in the index. Use `.reload` at the shell prompt to index edits.
 It rescans the original directory and keeps named bindings. If the rebuild
 fails, the shell reports the error and keeps the previous index available.
+
+The shell reuses up to four complete builtin responses of at most 32 KiB
+each for identical commands up to 2 KiB. Dot commands clear those responses,
+including changes to bindings, display format or the index. SQL statements
+always run again.
 
 In an interactive terminal, press Tab to complete query keywords and dot
 commands. Try `LOC` for `LOCATE`, `OVERVIEW S` for `OVERVIEW SUMMARY` or
@@ -30,6 +37,23 @@ to edit text, Ctrl+A and Ctrl+E to move to the start and end of the line, and Up
 and Down to recall previous input. History includes continuation lines and is
 available for the current session. Ctrl+D on an empty line closes the shell.
 Terminals with `TERM=dumb` use plain line input.
+
+The CLI also reads [repository rules](rules.md) from `*.sq` files under the
+index root. For a remote repository, check it out first and run `sq` against
+the working tree. The same discovery step runs in CI, in the shell and
+with `-q`.
+
+## Run a statement from a parameter
+
+Use `-q :NAME` when a `--param NAME=VALUE` argument supplies the complete
+statement. Pass the parameter before or after `-q`. Its value must be text.
+Named parameters inside the statement still bind values in the usual way.
+This form also works with repeated `-q`, `--status-json` and `--strict`.
+
+```sh
+build/sourcequery examples/greetings -q :query \
+  --param query="DEFINITIONS :symbol" --param symbol=greet
+```
 
 ## Run a query pack
 
@@ -74,8 +98,8 @@ build/sourcequery examples/greetings --pack examples/greetings/ci.sql \
 discovery warnings and whether coverage is complete. Each following record
 has `type: "query"`, a stable `id`, a 1-based `index`, `source` and
 `line` when read from a pack, a `status`, and a row count. Query errors
-include error text and a null row count. The output contains statuses and
-counts. Human tables remain the default without `--status-json`, and
+include error text and a null row count. Matches from repository rules add a
+`labels` array to the query record. Human tables remain the default without `--status-json`, and
 diagnostics go to stderr in both modes.
 
 Place a `-- id: name` comment before a statement to give it a stable ID
@@ -150,7 +174,7 @@ Each row has the path, line and byte column of the call, its caller and
 its written callee expression. A query for `console.log` matches that
 spelling in the greetings example. A query for `log` returns no matches.
 These commands can match the same spelling at unrelated sites and leave
-aliases as written. Use `argument_links` or `TRACE` with `DEPTH` to inspect
+aliases as written. Use `argument_links` or `TRACE` to inspect
 supported argument-to-parameter links.
 
 `FILE` selects the exact index-relative path holding the definition or call
@@ -175,15 +199,14 @@ For a specific variable, argument or return location, use the [lifecycle query](
 
 
 ```text
-TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
+TRACE PARAMETER value [IN value] [FILE value] [TO value]
 ```
 
 Values are single-quoted strings or named bindings such as `:parameter`.
 `IN` selects an exact origin function name and `FILE` selects an exact
 origin path relative to the index root, such as `src/compose.js`. `TO`
-filters output by exact callee expression and `LIMIT` accepts a
-nonnegative integer. With `DEPTH` omitted, the trace stays within its
-origin function. For example,
+filters displayed hops by exact callee expression, including matches on
+downstream calls. For example,
 `TRACE PARAMETER 'name' IN 'greet' TO 'display';` shows where a call to
 `display` receives an argument based on `greet`'s `name` parameter.
 
@@ -212,16 +235,17 @@ ORDER BY path, call_line, argument_position;
 
 ### Follow calls across files
 
-Supply `DEPTH` from 1 to 16 to follow statically resolved calls and
-their argument-to-parameter bindings. The origin's local calls count as
-hop 1. Both local and multi-hop traces display a tree rooted at each
-origin parameter. Branches show the argument, the receiving parameter when
-resolved, and the call location. Local aliases and the hop status appear
-where applicable.
+`TRACE` follows statically resolved calls and their argument-to-parameter
+bindings for as many hops as the graph permits. The origin's local calls
+count as hop 1. Each branch ends when forwarding stops, resolution fails,
+or the branch reaches a parameter already on its path. Separate branches
+can reach the same parameter. The default output shows a tree rooted at
+each origin parameter, with arguments, receiving parameters when resolved,
+call locations, local aliases and hop statuses.
 
 ```sh
 build/sourcequery examples/forwarding \
-  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2"
+  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js'"
 build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 ```
 
@@ -231,9 +255,38 @@ build/sourcequery examples/forwarding < examples/forwarding/tour.sql
 `frame.js`. In the last statement of the tour, `TO 'frame'` selects the
 second hop.
 
-Use `--format classic` to print the local trace table or multi-hop records.
-The records include breadcrumbs with the earlier call locations and argument
-positions, such as `compose.js:5:12[argument 1]`. Use `.format classic`
+To see both sides of the middle parameter, start there.
+
+```sql
+TRACE PARAMETER 'person' IN 'addSalutation';
+```
+
+```text
+salutation.js:3:8 addSalutation(person)
+   parameter person at salutation.js:3:31
+   from greet argument 1: recipient at compose.js:5:26
+└─ frame.js:1 frame(text) ← argument 1: message [terminal]
+   at salutation.js:5:12  via message
+   assigned message at salutation.js:4:11
+   argument at salutation.js:5:18 → parameter text at frame.js:1:23
+```
+
+Each `from` line identifies one direct caller whose argument resolves to
+the selected parameter. Here `greet` supplies `recipient`. Inside
+`addSalutation`, line 4 assigns `message` and line 5 passes it to
+`frame(text)`. Locations use one-based lines and UTF-8 byte columns.
+A multiline call can start on a different line from its argument.
+Long expressions appear as previews.
+
+Caller lines give context for each displayed root. They don't add hops,
+change rule matches or recursively search upstream. If the parameter
+has no matching outgoing hops, the tree stays empty. A missing caller
+means the index has no resolved link to show. The tree describes
+possible calls in the code. It can't connect a network request to a
+server handler or tell you which calls ran.
+
+Use `--format classic` to print one record per hop, including breadcrumbs
+with the earlier call locations and argument positions, such as `compose.js:5:12[argument 1]`. Use `.format classic`
 or `.format tree` to switch the trace display in a running shell. SQL
 queries use tables in either mode.
 
@@ -242,7 +295,6 @@ queries use tables in either mode.
 | `resolved` | The destination parameter has tracked forwarding and the trace can continue |
 | `terminal` | The destination parameter has no tracked forwarding |
 | `cycle` | The destination parameter already appears on this path |
-| `depth_limit` | Continuing would exceed the requested depth |
 | `ambiguous` | More than one target matched |
 | `unresolved` | No target could be located |
 | `unsupported` | The resolver could not model this call |
@@ -267,6 +319,11 @@ references through return values, runtime dispatch, destructuring, member or sub
 or the results of calls. Calls nested inside an argument get their own call
 rows. Macro expansion is outside the trace.
 
+For example, in C++ `send(buffer.data(), buffer.size())`, both uses of
+`buffer` are method receivers. If these are the only reads of a parameter,
+`TRACE` has no argument hop. Use `LOCATE 'buffer'` to find the two reads and
+`CALLS FROM` with the enclosing function name to see the calls.
+
 Cross-file resolution uses syntax from the indexed files. Python follows
 supported imports of local modules, including package-relative imports.
 Python functions defined inside a module-level conditional can appear in
@@ -282,6 +339,12 @@ such as modules beside both roots. Cargo target metadata is outside this
 model. Go resolves same-package functions and supported directory-relative
 package imports. Dynamic calls, arbitrary package resolution, overload
 selection and type inference are outside this model.
+
+The [Java](languages/java.md), [C#](languages/csharp.md) and
+[Ruby/Rails](languages/rails.md) guides describe which method calls resolve
+statically. Their file extensions and `files.language` values are
+`.java` (`java`), `.cs` (`csharp`) and `.rb` (`ruby`). You can index them in
+one directory. Each resolver looks up methods within its own language.
 
 ## Schema
 
@@ -301,22 +364,26 @@ IDs apply to a single index. Lines, byte columns and parameter or argument
 positions start at 1. An argument's `offset` starts at byte 0 of the file.
 `flows` has one row per parameter and matching argument. `via` is empty for
 direct references and lists recognized aliases separated by ` -> ` for
-indirect references. When several paths exist, the tracer reports a shortest
-one, breaking ties by reference order in the expression.
+indirect references. When several local aliases connect the same parameter
+and argument, `via` shows a shortest chain, breaking ties by reference order
+in the expression. Distinct call paths remain separate in `TRACE`.
 
-`argument_links` records call-argument resolution before trace depth and
-cycle checks. Its target ID is set for `resolved` links and joins to
+`argument_links` records call-argument resolution before the trace checks
+for cycles. Its target ID is set for `resolved` links and joins to
 `parameters.id`.
 
-The engine accepts statements up to 100,000 UTF-8 bytes. During query
-execution it checks two limits, two seconds of elapsed time and roughly
-ten million SQLite virtual machine instructions. SQLite values and encoded
-rows are limited to 4 MiB.
+The engine accepts statements up to 100,000 UTF-8 bytes. SQL statements
+have execution budgets of two seconds and roughly ten million SQLite
+virtual machine instructions. The 4 MiB limit on values and encoded rows
+applies to user-written SQL. Builtins such as `LOCATE` can read larger
+indexed values. SQL results return up to 1,000 rows and 8 MiB per statement and
+report truncation on standard error. Add `WHERE`, `ORDER BY` and `LIMIT`
+to narrow large SQL results.
 
-The shell returns up to 1,000 rows and 8 MiB of result values per
-statement. It reports result truncation on standard error, abbreviates
-cells longer than 120 characters with `…` and escapes control characters.
-Add `WHERE`, `ORDER BY` and `LIMIT` to narrow large results.
+`TRACE` returns all matching paths. A highly branching graph can require
+substantial memory and time. Use `IN` and `FILE` to choose the
+origin, or `TO` to show selected calls along the paths. The shell
+abbreviates long display fields with `…` and escapes control characters.
 
 ## Run the tests
 

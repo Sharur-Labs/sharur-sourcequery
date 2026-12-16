@@ -20,7 +20,7 @@ TEST(ApiReference, ReturnsSpecificMigrationAndValidationGuidance) {
   const auto strcpy = sq::api_reference("strcpy");
   EXPECT_EQ(strcpy.columns, (sq::Names{"section", "guidance"}));
   EXPECT_FALSE(strcpy.truncated);
-  EXPECT_FALSE(strcpy.cross_trace);
+  EXPECT_FALSE(strcpy.trace);
   EXPECT_TRUE(contains(strcpy, "Risk", "destination capacity"));
   EXPECT_TRUE(contains(strcpy, "Migration", "int n = snprintf(dst, cap, \"%s\", src)"));
   EXPECT_TRUE(contains(strcpy, "Migration", "actual dst capacity"));

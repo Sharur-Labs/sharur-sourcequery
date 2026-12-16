@@ -1,6 +1,7 @@
 #include "completion.hpp"
 
 #include "cli.hpp"
+#include "query_lexer.hpp"
 
 #include <algorithm>
 #include <initializer_list>
@@ -10,6 +11,8 @@
 namespace sq {
 namespace {
 using detail::CompletionName;
+using query_syntax::binding_name;
+using query_syntax::digit;
 constexpr std::string_view whitespace = " \t\r\n\f\v";
 constexpr std::size_t max_suggestions = 32;
 
@@ -23,15 +26,6 @@ bool keyword_prefix(std::string_view word, std::string_view prefix) {
   return prefix.size() <= word.size() &&
          std::equal(prefix.begin(), prefix.end(), word.begin(),
                     [](char a, char b) { return uppercase(a) == b; });
-}
-
-bool digit(char ch) { return ch >= '0' && ch <= '9'; }
-
-bool name_start(char ch) { return ch == '_' || (uppercase(ch) >= 'A' && uppercase(ch) <= 'Z'); }
-
-bool binding_name(std::string_view name) {
-  return !name.empty() && name_start(name.front()) &&
-         std::all_of(name.begin() + 1, name.end(), [](char ch) { return name_start(ch) || digit(ch); });
 }
 
 struct Token {
@@ -137,9 +131,7 @@ constexpr Syntax syntax[] = {
      {"PARAMETER", Slot::parameter},
      {"IN", Slot::function, true},
      {"FILE", Slot::file, true},
-     {"TO", Slot::callee, true},
-     {"DEPTH", Slot::number, true},
-     {"LIMIT", Slot::number, true}},
+     {"TO", Slot::callee, true}},
     {{"LIFECYCLE"},
      {"FROM", Slot::file},
      {"LINE", Slot::number},

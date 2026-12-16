@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <regex>
 #include <string>
 #include <string_view>
@@ -61,10 +62,6 @@ RunResult run(std::initializer_list<std::string> args, const std::string &input 
   if (status != -1 && WIFEXITED(status))
     result.exit_status = WEXITSTATUS(status);
   return result;
-}
-
-bool starts_with(const std::string &s, const std::string &prefix) {
-  return s.compare(0, prefix.size(), prefix) == 0;
 }
 
 class PtyShell {
@@ -173,18 +170,14 @@ protected:
     root_ = fs::temp_directory_path() / "sourcequery-tests" / info->test_suite_name() /
             info->name();
     src_ = root_ / "src";
-    out_ = root_ / "out.scf";
     fs::remove_all(root_);
     fs::create_directories(src_ / "sub");
-    std::ofstream(src_ / "main.cpp") << "int main() { return 0; }\n";
-    std::ofstream(src_ / "sub" / "helper.cpp") << "void helper() {}\n";
   }
 
   void TearDown() override { fs::remove_all(root_); }
 
   fs::path root_;
   fs::path src_;
-  fs::path out_;
 };
 
 TEST_F(SmokeTest, NoArgumentsReadsQueriesFromStdin) {
@@ -210,7 +203,7 @@ TEST_F(SmokeTest, TerminalCompletesQueriesAndParametersAgainstTheIndex) {
   ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
   ASSERT_TRUE(shell.send("TRACE PARAMETER\n"));
   ASSERT_TRUE(shell.expect("   ...> ")) << shell.transcript();
-  ASSERT_TRUE(shell.send("'na\t IN 'gre\t DEPTH 2;\n"));
+  ASSERT_TRUE(shell.send("'na\t IN 'gre\t;\n"));
   ASSERT_TRUE(shell.expect("show")) << shell.transcript();
   ASSERT_TRUE(shell.expect("sourcequery> ")) << shell.transcript();
   ASSERT_TRUE(shell.send(".quit\n"));
@@ -296,31 +289,80 @@ TEST_F(SmokeTest, FollowsAParameterThroughTwoFiles) {
   std::ofstream(src_ / "send.cpp") << "void send(int x) { int label = x; render(label); }\n";
   std::ofstream(src_ / "sub" / "render.cpp") << "void render(int text) { display(text); }\n";
   const RunResult r = run({"-p", "name=x", src_.string(), "-q",
-      "TRACE PARAMETER :name IN 'send' FILE 'send.cpp' TO 'display' DEPTH 2;"});
+      "TRACE PARAMETER :name IN 'send' FILE 'send.cpp' TO 'display';"});
   ASSERT_EQ(r.exit_status, 0) << r.output;
   EXPECT_NE(r.output.find("sub/render.cpp"), std::string::npos) << r.output;
   EXPECT_NE(r.output.find("display"), std::string::npos) << r.output;
   EXPECT_NE(r.output.find("send.cpp"), std::string::npos) << r.output;
 }
 
-TEST_F(SmokeTest, HostAndPortAreHonoured) {
-  const RunResult r = run({"--host", "0.0.0.0", "--port", "9000"});
-  EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_EQ(r.output, "Starting server at host: 0.0.0.0 at port: 9000\n");
+TEST(SmokeExample, AgendaTourRunsInShellAndCi) {
+  const std::string example = "examples/agenda";
+  const auto tour_path = example + "/tour.sql";
+  std::ifstream tour(tour_path);
+  ASSERT_TRUE(tour.is_open()) << tour_path;
+  const std::string script{std::istreambuf_iterator<char>(tour), std::istreambuf_iterator<char>()};
+
+  const RunResult shell = run({example}, script);
+  ASSERT_EQ(shell.exit_status, 0) << shell.output;
+  EXPECT_NE(shell.output.find("agenda.js:4:8 label [agenda-entry]"), std::string::npos)
+      << shell.output;
+  EXPECT_NE(shell.output.find("label [caption-handoff] This helper adds the agenda prefix"),
+            std::string::npos)
+      << shell.output;
+  EXPECT_NE(shell.output.find("destination  reached"), std::string::npos) << shell.output;
+
+  const RunResult trace =
+      run({example, "-q", "TRACE PARAMETER 'title' IN 'buildCard' FILE 'agenda.js'"});
+  ASSERT_EQ(trace.exit_status, 0) << trace.output;
+  EXPECT_NE(trace.output.find("caption.js:1 formatCaption(text)"), std::string::npos)
+      << trace.output;
+  EXPECT_NE(trace.output.find("label [caption-handoff]"), std::string::npos) << trace.output;
+  EXPECT_NE(trace.output.find("label [caption-sequence]"), std::string::npos) << trace.output;
+
+  const RunResult named = run({example, "-q", ":query", "--param",
+                               "query=TRACE PARAMETER 'title' IN 'buildCard'",
+                               "--strict", "--status-json"});
+  ASSERT_EQ(named.exit_status, 0) << named.output;
+  EXPECT_NE(named.output.find(R"("rule":"caption-handoff")"), std::string::npos) << named.output;
+
+  const RunResult pack =
+      run({example, "--pack", tour_path, "--jobs", "2", "--strict", "--status-json"});
+  ASSERT_EQ(pack.exit_status, 0) << pack.output;
+  EXPECT_NE(pack.output.find(R"("complete":true)"), std::string::npos) << pack.output;
+  EXPECT_NE(pack.output.find(R"("labels":[{"row":1,"path":"agenda.js",)"
+                             R"("line":4,"column":8,"rule":"agenda-entry")"),
+            std::string::npos)
+      << pack.output;
+  EXPECT_NE(pack.output.find(R"("labels":[{"row":1,"path":"agenda.js",)"
+                             R"("line":5,"column":21,"rule":"agenda-title-input")"),
+            std::string::npos)
+      << pack.output;
+  EXPECT_NE(pack.output.find(R"({"row":2,"path":"caption.js",)"
+                             R"("line":7,"column":12,"rule":"caption-handoff")"),
+            std::string::npos)
+      << pack.output;
+  EXPECT_NE(pack.output.find(R"({"row":2,"path":"caption.js",)"
+                             R"("line":7,"column":12,"rule":"caption-sequence")"),
+            std::string::npos)
+      << pack.output;
 }
 
-TEST_F(SmokeTest, ScfModeRunsWithEveryOptionSet) {
-  const RunResult r = run({"-d", src_.string(), "-o", out_.string(), "-r", "2"});
-  EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_EQ(r.output, "Reading dir: " + src_.string() + " and outputting to: " +
-                          out_.string() + " with recursion depth: 2\n");
-}
+TEST_F(SmokeTest, RepositoryRuleLabelsCallsInEveryNewLanguage) {
+  const auto typed = "class Card { void show(int title) { display(title); } }\n";
+  std::ofstream(src_ / "Card.java") << typed;
+  std::ofstream(src_ / "Card.cs") << typed;
+  std::ofstream(src_ / "card.rb") << "class Card\n  def show(title)\n    display title\n  end\nend\n";
+  std::ofstream(src_ / "tour.sq")
+      << "RULE 'display-call' WHEN BUILTIN = 'CALLS FROM' AND CALLEE = 'display' "
+         "EMIT 'Look at the title';\n";
 
-TEST_F(SmokeTest, ScfModeRunsWithOnlyAnInputDir) {
-  const RunResult r = run({"-d", src_.string()});
-  EXPECT_EQ(r.exit_status, 0) << r.output;
-  EXPECT_EQ(r.output, "Reading dir: " + src_.string() +
-                          " and outputting to: (unset) with recursion depth: 0\n");
+  const auto result = run({src_.string(), "--strict", "--status-json", "-q", "CALLS FROM 'show'"});
+  ASSERT_EQ(result.exit_status, 0) << result.output;
+  for (const std::string path : {"Card.java", "Card.cs", "card.rb"}) {
+    EXPECT_NE(result.output.find("\"path\":\"" + path + "\""), std::string::npos) << result.output;
+  }
+  EXPECT_NE(result.output.find(R"("rule":"display-call")"), std::string::npos) << result.output;
 }
 
 TEST_F(SmokeTest, UnknownArgumentIsRejected) {
@@ -330,15 +372,9 @@ TEST_F(SmokeTest, UnknownArgumentIsRejected) {
 }
 
 TEST_F(SmokeTest, FlagWithoutAValueIsRejected) {
-  const RunResult r = run({"--port"});
-  EXPECT_EQ(r.exit_status, 1) << r.output;
-  EXPECT_TRUE(starts_with(r.output, "Error: ")) << r.output;
-}
-
-TEST_F(SmokeTest, ServerAndScfOptionsTogetherAreRejected) {
-  const RunResult r = run({"-d", src_.string(), "--port", "9000"});
-  EXPECT_EQ(r.exit_status, 1) << r.output;
-  EXPECT_EQ(r.output, "Error: Cannot use host and port arguments in ScfMode\n");
+  const RunResult r = run({"-p"});
+  EXPECT_EQ(r.exit_status, 2) << r.output;
+  EXPECT_NE(r.output.find("missing value for -p"), std::string::npos) << r.output;
 }
 
 } // namespace

@@ -16,17 +16,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install terminal editing headers
-        run: sudo apt-get update && sudo apt-get install -y libedit-dev
+      - name: Install build and static link dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libedit-dev libsqlite3-dev libncurses-dev libbsd-dev libmd-dev
 
       - name: Build the binary and the smoke tests
-        run: make -j"$(nproc)" smoke
+        run: make -j"$(nproc)" BUILD=build/custom smoke
 
       - name: Run smoke_test
-        run: build/tests/smoke/smoke_test
+        run: build/custom/tests/smoke/smoke_test
+
+      - name: Install and run sq from a staged prefix
+        run: |
+          make install BUILD=build/custom PREFIX=/usr DESTDIR="$RUNNER_TEMP/sourcequery"
+          export PATH="$RUNNER_TEMP/sourcequery/usr/bin:$PATH"
+          test "$(sq --version)" = "$(build/custom/sourcequery --version)"
+          sq examples/forwarding < examples/forwarding/tour.sql | grep -F frame.js
 
       - name: Verify the input greeting example
-        run: sh examples/input-greeting/test.sh
+        run: SOURCEQUERY_BIN="$PWD/build/custom/sourcequery" sh examples/input-greeting/test.sh
 
       - name: Package and exercise the native CLI
         run: |
@@ -35,3 +44,8 @@ jobs:
           utils/package_release.sh
           cd build
           sha256sum -c sourcequery-*.tar.gz.sha256
+
+      - name: Install the archive offline on a minimal Ubuntu image
+        run: |
+          docker run --rm --network none -i ubuntu:24.04 bash -c "$(cat tests/smoke/portable_install.sh)" \
+            < build/sourcequery-*.tar.gz

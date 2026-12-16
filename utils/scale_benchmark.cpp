@@ -332,7 +332,7 @@ SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM functions),
 
   const auto trace_start = Clock::now();
   const auto trace = index.query(
-      "TRACE PARAMETER 'name' IN 'preview' FILE 'part0/unit0.js' TO 'display' DEPTH 2;");
+      "TRACE PARAMETER 'name' IN 'preview' FILE 'part0/unit0.js' TO 'display';");
   if (trace.truncated || trace.rows.size() != 1) {
     throw std::runtime_error("Expected one cross-file trace result");
   }

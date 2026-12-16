@@ -1,5 +1,6 @@
 #include "parser.hpp"
 #include "sql.hpp"
+#include "tree.hpp"
 
 #include <gtest/gtest.h>
 
@@ -10,6 +11,23 @@ using sq::QueryError;
 using sq::Value;
 using Rows = std::vector<std::vector<Value>>;
 using Number = std::int64_t;
+
+TEST(NativeNavigation, OrdersSymbolLookupsIdenticallyForSortedAndUnsortedReaders) {
+  const std::string source =
+      "function render(x) { first(x); second(x); }\nfunction render(x) { third(x); }";
+  const auto a = sq::parse_file("a.js", source, "javascript");
+  const auto b = sq::parse_file("b.js", source, "javascript");
+  const auto sorted = QueryEngine({a, b}).reader();
+  const auto reversed = QueryEngine({b, a}).reader();
+  for (const std::string command : {"DEFINITIONS 'render'", "CALLS FROM 'render'"}) {
+    const auto complete = reversed->query(command);
+    ASSERT_EQ(complete.rows.size(), command.front() == 'D' ? 4U : 6U);
+    EXPECT_EQ(sorted->query(command).rows, complete.rows);
+    EXPECT_EQ(sorted->query(command + " LIMIT 3").rows,
+              Rows(complete.rows.begin(), complete.rows.begin() + 3));
+    EXPECT_TRUE(sorted->query(command + " LIMIT 0").rows.empty());
+  }
+}
 
 TEST(NativeNavigation, FindsDefinitionsAtDistinctLocations) {
   QueryEngine engine({sq::parse_file("preview.js", "function greet() {}\n", "javascript"),
@@ -55,7 +73,62 @@ TEST(NativeNavigation, MatchesWrittenCallsOnceWithAnyArgumentCount) {
   EXPECT_EQ(engine.query("CALLS TO 'screen.draw'").rows, Rows{all_calls.back()});
   EXPECT_EQ(engine.query("CALL TO 'draw' FILE 'renderer''s.js';").rows, incoming.rows);
   EXPECT_EQ(engine.query("call from 'greet';").rows, outgoing.rows);
-  EXPECT_FALSE(outgoing.cross_trace);
+  EXPECT_FALSE(outgoing.trace);
+}
+
+TEST(NativeNavigation, RebindsFileScopedCallsAfterLimitedAndEmptyResults) {
+  QueryEngine engine(
+      {sq::parse_file("a.js", "function alpha() { draw(); draw(); }", "javascript"),
+       sq::parse_file("empty.js", "", "javascript"),
+       sq::parse_file("b.js", "function beta() { draw(); }", "javascript")});
+
+  const auto lookup = [&](const std::string &path, Number limit) {
+    return engine.query("CALLS TO :callee FILE :path LIMIT " + std::to_string(limit),
+                        {{"callee", std::string("draw")}, {"path", path}});
+  };
+  EXPECT_EQ(lookup("a.js", 1).rows.size(), 1U);
+  EXPECT_TRUE(lookup("empty.js", 10).rows.empty());
+  const auto result = lookup("b.js", 10);
+  ASSERT_EQ(result.rows.size(), 1U);
+  EXPECT_EQ(result.rows.front().front(), Value{std::string("b.js")});
+  EXPECT_EQ(lookup("a.js", 10).rows.size(), 2U);
+}
+
+TEST(NativeNavigation, BroadLookupsContinueInPathOrderPastTheFirstFiles) {
+  std::vector<sq::SourceFile> files;
+  for (int file = 0; file < 1'024; ++file) {
+    files.push_back(sq::parse_file("middle" + std::to_string(file) + ".js", "", "javascript"));
+  }
+  const std::string definition = "function repeat(value) { emit(value); }\n";
+  std::string tail;
+  for (int index = 0; index < 1'030; ++index) {
+    tail += definition;
+  }
+  files.push_back(sq::parse_file("tail.js", tail, "javascript"));
+  files.push_back(sq::parse_file("first.js", "\n" + definition, "javascript"));
+  QueryEngine engine(std::move(files));
+
+  for (const auto *query : {"DEFINITIONS 'repeat'", "CALLS TO 'emit'", "CALL FROM 'repeat'",
+                            "LOCATE 'value'"}) {
+    SCOPED_TRACE(query);
+    const auto result = engine.query(query);
+    EXPECT_TRUE(result.truncated);
+    ASSERT_EQ(result.rows.size(), 1'000U);
+    EXPECT_EQ(result.rows[0][0], Value{std::string("first.js")});
+    EXPECT_EQ(result.rows[1][0], Value{std::string("tail.js")});
+    EXPECT_EQ(result.rows[1][1], Value{Number{1}});
+    EXPECT_EQ(result.rows.back()[1], Value{Number{999}});
+  }
+
+  const auto limited = engine.query("CALL TO 'emit' LIMIT 2");
+  EXPECT_FALSE(limited.truncated);
+  EXPECT_EQ(limited.rows, engine.query("SELECT files.path, calls.line, calls.column, "
+                                       "functions.name AS caller, calls.callee "
+                                       "FROM files JOIN functions ON functions.file_id = files.id "
+                                       "JOIN calls ON calls.function_id = functions.id "
+                                       "WHERE calls.callee = 'emit' "
+                                       "ORDER BY files.path, calls.line, calls.column, calls.id "
+                                       "LIMIT 2").rows);
 }
 
 TEST(NativeNavigation, ListsFilesAndFunctionSignaturesInSourceOrder) {
@@ -105,6 +178,36 @@ TEST(NativeNavigation, PagesBeyondTheResultCap) {
   EXPECT_EQ(first.rows.back()[4], sq::Value("read1000"));
   EXPECT_EQ(next.rows.front()[4], sq::Value("read1001"));
   EXPECT_EQ(next.rows.back()[4], sq::Value("read1005"));
+}
+
+TEST(NativeNavigation, SeeksAcrossSparseOverviewPagesAndLanguages) {
+  std::vector<sq::SourceFile> files;
+  for (int index = 599; index >= 0; --index) {
+    const auto path = "path" + std::to_string(1'000 + index);
+    if (index % 2 == 0) {
+      const auto *source = index % 6 == 0 ? "" : "function first() {} function next(a, b) {}\n";
+      files.push_back(sq::parse_file(path + ".js", source, "javascript"));
+    } else {
+      files.push_back(sq::parse_file(path + ".py", "def one(x): pass\n", "python"));
+    }
+  }
+  const auto reader = QueryEngine(std::move(files)).reader();
+  for (const std::string language : {"", "javascript", "python", "missing"}) {
+    const auto command = language.empty() ? "OVERVIEW" : "OVERVIEW LANGUAGE '" + language + "'";
+    const auto all = reader->query(command);
+    ASSERT_FALSE(all.truncated);
+    for (const Number offset : {0, 127, 128, 129, 254, 256, 285, 300, 420, 700, 701, 799, 800}) {
+      SCOPED_TRACE(command + " OFFSET " + std::to_string(offset));
+      const auto page = reader->query(command + " LIMIT 3 OFFSET " + std::to_string(offset));
+      const auto begin = std::min(all.rows.size(), static_cast<std::size_t>(offset));
+      const auto end = std::min(all.rows.size(), begin + 3);
+      EXPECT_EQ(page.columns, all.columns);
+      EXPECT_EQ(page.rows, Rows(all.rows.begin() + begin, all.rows.begin() + end));
+      EXPECT_FALSE(page.truncated);
+      EXPECT_TRUE(page.full_text);
+    }
+  }
+  EXPECT_TRUE(reader->query("OVERVIEW LIMIT 1 OFFSET 9223372036854775807").rows.empty());
 }
 
 TEST(NativeNavigation, CountsEachIndexedFileDefinitionAndCallOnce) {
@@ -204,6 +307,25 @@ TEST(NativeNavigation, LocatesExactParameterUsesAndTheirNearestCallArguments) {
   EXPECT_TRUE(engine.query("LOCATE 'na'").rows.empty());
   EXPECT_TRUE(engine.query("LOCATE 'copy'").rows.empty());
   EXPECT_TRUE(engine.query("LOCATE 'name''; SELECT 1; --'").rows.empty());
+}
+
+TEST(NativeNavigation, LabelsParameterUsesAtTheirSourceCoordinates) {
+  QueryEngine engine({sq::parse_file("app.js", "function present(name) {\n"
+                                               "  show(name);\n"
+                                               "  return name;\n"
+                                               "}\n",
+                                    "javascript")});
+  const auto rules = sq::parse_rules(
+      "RULE 'parameter-use' WHEN BUILTIN = 'LOCATE' EMIT 'Review the use';", "navigation.sq");
+  const auto result = engine.query("LOCATE 'name'");
+  std::vector<std::pair<Number, Number>> positions;
+  sq::visit_rule_labels(result, rules, [&](const sq::RuleLabel &label) {
+    EXPECT_EQ(label.name, "parameter-use");
+    EXPECT_EQ(label.path, "app.js");
+    positions.emplace_back(label.line, label.column);
+  });
+  const std::vector<std::pair<Number, Number>> expected{{2, 8}, {3, 10}};
+  EXPECT_EQ(positions, expected);
 }
 
 TEST(NativeNavigation, LocatesParameterUseAcrossSupportedGrammars) {

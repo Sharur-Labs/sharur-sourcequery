@@ -2,16 +2,23 @@
 
 #include "completion.hpp"
 #include "flow.hpp"
+#include "parser.hpp"
 #include "trace.hpp"
+#include "varint.hpp"
 
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -113,16 +120,18 @@ FROM _flow_edges
 JOIN parameters ON parameters.id = _flow_edges.parameter_id
 JOIN arguments ON arguments.id = _flow_edges.argument_id
 JOIN calls ON calls.id = arguments.call_id
-JOIN functions ON functions.id = calls.function_id
+JOIN functions ON functions.id = parameters.function_id
+              AND functions.id = calls.function_id
 JOIN files ON files.id = functions.file_id;)sql";
 
 constexpr const char *indexes = R"sql(
 CREATE INDEX files_by_language ON files(language, path);
 CREATE INDEX functions_by_file ON functions(file_id, line, column);
-CREATE INDEX functions_by_name ON functions(name);
+CREATE INDEX functions_by_file_end ON functions(file_id, end_line);
+CREATE INDEX functions_by_name ON functions(name, file_id);
 CREATE INDEX parameters_by_name ON parameters(name);
 CREATE INDEX calls_by_function ON calls(function_id, line);
-CREATE INDEX calls_by_callee ON calls(callee);
+CREATE INDEX calls_by_callee ON calls(callee, function_id);
 CREATE INDEX argument_links_by_target ON argument_links(target_parameter_id);
 CREATE INDEX flows_by_parameter ON _flow_edges(parameter_id, argument_id);
 CREATE INDEX flows_by_argument ON _flow_edges(argument_id);
@@ -132,11 +141,14 @@ CREATE INDEX parameter_uses_by_parameter ON parameter_uses(parameter_id);
 constexpr std::size_t max_rows = 1'000;
 constexpr std::size_t max_result_bytes = std::size_t{8} * 1024 * 1024;
 constexpr int max_value_bytes = 4 * 1024 * 1024;
+// Keep enough UTF-8 bytes for the tree's 120-character preview.
+constexpr int trace_caller_preview_bytes = 4 * 120;
 constexpr int step_interval = 1'000;
 constexpr int max_step_checks = 10'000;
 constexpr auto query_seconds = std::chrono::seconds(2);
 
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+using StatementCache = std::map<std::string, Statement, std::less<>>;
 
 [[noreturn]] void fail(sqlite3 *db, int code) {
   if (code == SQLITE_INTERRUPT) {
@@ -209,18 +221,46 @@ std::int64_t insert(sqlite3_stmt *statement, const Values &...values) {
   return sqlite3_last_insert_rowid(db);
 }
 
-std::string alias_path(const Names &names) {
+std::string alias_path(const std::vector<const Assignment *> &assignments, Blob &sites) {
   std::string path;
-  for (const auto &name : names) {
+  sites.clear();
+  for (const auto *assignment : assignments) {
     if (!path.empty()) {
       path += " -> ";
     }
-    path += name;
+    path += assignment->name;
+    std::array<char, 2 * detail::max_varint_bytes> position{};
+    auto *end = detail::encode_varint(position.data(), static_cast<std::uint32_t>(assignment->line));
+    end = detail::encode_varint(end, static_cast<std::uint32_t>(assignment->column));
+    sites.insert(sites.end(), position.data(), end);
   }
   return path;
 }
 
-void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
+struct ParameterRows {
+  const Parameter *begin;
+  std::size_t size;
+  std::int64_t first_id;
+};
+
+bool contains_parameter(const ParameterRows &span, const Parameter *parameter) {
+  const std::less<> before;
+  return !before(parameter, span.begin) && before(parameter, span.begin + span.size);
+}
+
+const ParameterRows &parameter_rows(const std::vector<ParameterRows> &rows,
+                                     const Parameter *target) {
+  const auto next = std::upper_bound(rows.begin(), rows.end(), target,
+                                    [](const Parameter *parameter, const ParameterRows &span) {
+                                      return std::less<>{}(parameter, span.begin);
+                                    });
+  if (next == rows.begin() || !contains_parameter(*(next - 1), target)) {
+    throw QueryError("Missing target parameter in the index.");
+  }
+  return *(next - 1);
+}
+
+void load_index(sqlite3 *db, std::vector<SourceFile> &files) {
   struct Counts {
     std::int64_t files = 0, definitions = 0, calls = 0, partial = 0;
   };
@@ -238,60 +278,110 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
                                         "column, offset) VALUES (?, ?, ?, ?, ?, ?)");
   const auto add_flow =
       prepare(db, "INSERT INTO _flow_edges(parameter_id, argument_id, via) VALUES (?, ?, ?)");
+  const auto add_alias_sites = prepare(db, "INSERT INTO _trace_alias_sites VALUES (?, ?)");
   const auto add_use = prepare(db, "INSERT INTO parameter_uses(parameter_id, argument_id, line, "
                                    "column, via) VALUES (?, ?, ?, ?, ?)");
   const auto add_link = prepare(
       db, "INSERT INTO argument_links(argument_id, target_parameter_id, status) VALUES (?, ?, ?)");
-  std::unordered_map<const Parameter *, std::int64_t> parameter_ids;
+  // Parameters belonging to one function occupy consecutive rows. Retain one
+  // row range per function for cross-file targets, including sparse positions.
+  std::vector<ParameterRows> parameter_ids;
   // Only local flows need reverse lookup. Cross-file links are streamed in
   // insertion order, so no repository-wide map or vector of links is needed.
+  std::int64_t parameter_count = 0;
   std::int64_t argument_count = 0;
+  Blob alias_sites;
 
-  for (const auto &file : files) {
+  for (auto &file : files) {
     auto &count = totals[file.language];
     ++count.files;
     count.partial += file.has_errors ? 1 : 0;
     count.definitions += static_cast<std::int64_t>(file.functions.size());
     const auto file_id = insert(add_file.get(), file.path, file.language, file.has_errors);
-    for (const auto &function : file.functions) {
+    for (auto &function : file.functions) {
       std::unordered_map<const Argument *, std::int64_t> argument_ids;
       count.calls += static_cast<std::int64_t>(function.calls.size());
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
                                       function.column, function.end_line);
+      const auto first_parameter_id = parameter_count + 1;
       for (const auto &parameter : function.parameters) {
         const auto id = insert(add_parameter.get(), function_id, parameter.name, parameter.position,
                                parameter.line, parameter.column);
-        parameter_ids.emplace(&parameter, id);
+        if (id != ++parameter_count) {
+          throw QueryError("Unexpected parameter index order.");
+        }
       }
-      for (const auto &call : function.calls) {
+      const auto *const parameters = function.parameters.data();
+      if (!function.parameters.empty()) {
+        parameter_ids.push_back({parameters, function.parameters.size(), first_parameter_id});
+      }
+      const auto prior_arguments = argument_count;
+      for (auto &call : function.calls) {
         const auto call_id =
             insert(add_call.get(), function_id, call.callee, call.line, call.column);
-        for (const auto &argument : call.arguments) {
+        for (auto &argument : call.arguments) {
+          const auto text = file.argument_source && argument.original_text_length != 0
+                                ? std::string_view(*file.argument_source)
+                                      .substr(argument.offset, argument.original_text_length)
+                                : std::string_view(argument.text);
           const auto id =
-              insert(add_argument.get(), call_id, argument.text, argument.position, argument.line,
+              insert(add_argument.get(), call_id, text, argument.position, argument.line,
                      argument.column, static_cast<std::int64_t>(argument.offset));
           if (id != ++argument_count) {
             throw QueryError("Unexpected argument index order.");
           }
           argument_ids.emplace(&argument, id);
+          retain_argument_prefix(argument);
         }
       }
-      for (const auto &flow : flows(function)) {
-        insert(add_flow.get(), parameter_ids.at(flow.parameter), argument_ids.at(flow.argument),
-               alias_path(flow.via));
-      }
-      for (const auto &use : function.parameter_uses) {
-        const auto parameter_id = parameter_ids.at(&function.parameters.at(use.parameter));
-        const auto via = alias_path(use.via);
-        if (use.argument) {
-          const auto &argument =
-              function.calls.at(use.argument->call).arguments.at(use.argument->argument);
-          insert(add_use.get(), parameter_id, argument_ids.at(&argument), use.line, use.column, via);
+      visit_flows(function, [&](const Parameter &parameter, const Argument &argument,
+                                const std::vector<const Assignment *> &assignments) {
+        const auto parameter_id = first_parameter_id + (&parameter - parameters);
+        const auto via = alias_path(assignments, alias_sites);
+        const auto flow_id = insert(add_flow.get(), parameter_id, argument_ids.at(&argument), via);
+        if (!alias_sites.empty()) {
+          insert(add_alias_sites.get(), flow_id, alias_sites);
+        }
+      });
+      // Materialize one path at a time. A long series of assignments can
+      // have many shared prefixes and quadratic total path text.
+      std::vector<std::uint32_t> path;
+      std::string via;
+      function.parameter_uses.for_each([&](const ParameterUse &use) {
+        if (use.parameter >= function.parameters.size() ||
+            use.argument > argument_count - prior_arguments) {
+          throw QueryError("Invalid parameter use in the index.");
+        }
+        const auto parameter_id = first_parameter_id + use.parameter;
+        path.clear();
+        for (auto id = use.alias; id != 0;) {
+          const auto &step = function.parameter_use_aliases.at(id - 1);
+          if (step.previous >= id) {
+            throw QueryError("Invalid parameter alias in the index.");
+          }
+          path.push_back(step.assignment);
+          id = step.previous;
+        }
+        via.clear();
+        for (auto item = path.rbegin(); item != path.rend(); ++item) {
+          if (!via.empty()) {
+            via += " -> ";
+          }
+          via += function.assignments.at(*item).name;
+        }
+        if (use.argument != 0) {
+          insert(add_use.get(), parameter_id, prior_arguments + use.argument, use.line, use.column,
+                 via);
         } else {
           insert(add_use.get(), parameter_id, std::monostate{}, use.line, use.column, via);
         }
-      }
+      });
+      // The SQL table owns these facts. Lazy lifecycle construction only needs
+      // the remaining syntax records.
+      function.parameter_uses = {};
+      std::vector<ParameterAlias>().swap(function.parameter_use_aliases);
     }
+    file.argument_source.reset();
   }
 
   const auto add_totals = prepare(db, "INSERT INTO language_totals VALUES (?, ?, ?, ?, ?)");
@@ -299,11 +389,20 @@ void load_index(sqlite3 *db, const std::vector<SourceFile> &files) {
     insert(add_totals.get(), language, count.files, count.definitions, count.calls, count.partial);
   }
 
+  std::sort(parameter_ids.begin(), parameter_ids.end(),
+            [](const ParameterRows &left, const ParameterRows &right) {
+              return std::less<>{}(left.begin, right.begin);
+            });
   std::int64_t argument_id = 0;
+  const ParameterRows *target_rows = nullptr;
   visit_links(files, [&](const Link &link) {
     ++argument_id;
     if (link.target != nullptr) {
-      insert(add_link.get(), argument_id, parameter_ids.at(link.target), link.status);
+      if (target_rows == nullptr || !contains_parameter(*target_rows, link.target)) {
+        target_rows = &parameter_rows(parameter_ids, link.target);
+      }
+      const auto target_id = target_rows->first_id + (link.target - target_rows->begin);
+      insert(add_link.get(), argument_id, target_id, link.status);
     } else {
       insert(add_link.get(), argument_id, std::monostate{}, link.status);
     }
@@ -353,6 +452,22 @@ private:
   int checks_ = 0;
 };
 
+class IndexedValueLimit {
+public:
+  explicit IndexedValueLimit(sqlite3 *db)
+      : db_(db),
+        previous_(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, std::numeric_limits<int>::max())) {}
+  ~IndexedValueLimit() { sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, previous_); }
+  IndexedValueLimit(const IndexedValueLimit &) = delete;
+  IndexedValueLimit &operator=(const IndexedValueLimit &) = delete;
+  IndexedValueLimit(IndexedValueLimit &&) = delete;
+  IndexedValueLimit &operator=(IndexedValueLimit &&) = delete;
+
+private:
+  sqlite3 *db_;
+  int previous_;
+};
+
 void bind_parameters(sqlite3_stmt *statement, const Bindings &parameters) {
   const int count = sqlite3_bind_parameter_count(statement);
   for (int column = 1; column <= count; ++column) {
@@ -400,7 +515,20 @@ std::size_t value_size(sqlite3_stmt *statement, int column) {
   return 8;
 }
 
-constexpr int trace_columns = 6;
+constexpr int trace_columns = 12;
+
+std::vector<SourcePosition> read_alias_sites(sqlite3_stmt *statement, int column) {
+  const auto *cursor = static_cast<const char *>(sqlite3_column_blob(statement, column));
+  if (cursor == nullptr) {
+    return {};
+  }
+  const auto *end = cursor + sqlite3_column_bytes(statement, column);
+  std::vector<SourcePosition> sites;
+  while (cursor != end) {
+    sites.push_back({detail::decode_varint(cursor), detail::decode_varint(cursor)});
+  }
+  return sites;
+}
 
 TraceRow read_trace_row(sqlite3_stmt *statement, int column) {
   return {sqlite3_column_int64(statement, column),
@@ -408,17 +536,23 @@ TraceRow read_trace_row(sqlite3_stmt *statement, int column) {
           sqlite3_column_int64(statement, column + 2),
           sqlite3_column_int64(statement, column + 3),
           std::get<std::string>(read_value(statement, column + 4)),
-          std::get<std::string>(read_value(statement, column + 5))};
+          std::get<std::string>(read_value(statement, column + 5)),
+          sqlite3_column_int64(statement, column + 6),
+          sqlite3_column_int64(statement, column + 7),
+          sqlite3_column_int64(statement, column + 8),
+          sqlite3_column_int64(statement, column + 9),
+          sqlite3_column_int64(statement, column + 10),
+          read_alias_sites(statement, column + 11)};
 }
 
-struct TraceRun {
-  bool cross_trace;
-  std::optional<std::size_t> visible_limit;
-};
+void reset_statement(sqlite3_stmt *statement) {
+  // sqlite3_step already reports execution failures. Reset even after a failed
+  // or truncated statement and release the bound values before reusing it.
+  sqlite3_reset(statement);
+  sqlite3_clear_bindings(statement);
+}
 
-Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
-                 std::optional<TraceRun> trace = std::nullopt) {
-  const ProgressBudget progress(db);
+Statement prepare_query(sqlite3 *db, std::string_view sql) {
   const char *tail = nullptr;
   auto statement = prepare(db, sql, &tail);
   if (!statement || sqlite3_column_count(statement.get()) == 0) {
@@ -431,65 +565,152 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
   if (sqlite3_stmt_readonly(statement.get()) == 0) {
     throw QueryError("Only read-only queries are allowed.");
   }
-  bind_parameters(statement.get(), parameters);
+  return statement;
+}
 
-  const int column_count =
-      sqlite3_column_count(statement.get()) - (trace.has_value() ? trace_columns : 0);
+Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
+                 bool trace = false, StatementCache *cache = nullptr) {
+  std::optional<ProgressBudget> progress;
+  if (!trace) {
+    progress.emplace(db);
+  }
+  Statement temporary(nullptr, sqlite3_finalize);
+  std::unique_ptr<sqlite3_stmt, decltype(&reset_statement)> cached(nullptr, reset_statement);
+  if (cache == nullptr) {
+    temporary = prepare_query(db, sql);
+  } else {
+    auto entry = cache->find(sql);
+    if (entry == cache->end()) {
+      entry = cache->emplace(std::string(sql), prepare_query(db, sql)).first;
+    }
+    cached.reset(entry->second.get());
+  }
+  auto *statement = cache == nullptr ? temporary.get() : cached.get();
+  bind_parameters(statement, parameters);
+
+  const int column_count = sqlite3_column_count(statement) - (trace ? trace_columns : 0);
   Result result;
-  result.trace = trace.has_value();
-  result.cross_trace = trace.has_value() && trace->cross_trace;
+  result.columns.reserve(static_cast<std::size_t>(column_count));
+  result.trace = trace;
   for (int column = 0; column < column_count; ++column) {
-    const auto *name = sqlite3_column_name(statement.get(), column);
+    const auto *name = sqlite3_column_name(statement, column);
     if (name == nullptr) {
       fail(db, SQLITE_NOMEM);
     }
     result.columns.emplace_back(name);
   }
-  if (trace.has_value() && trace->visible_limit == 0U) {
-    result.trace_limited = true;
-    return result;
-  }
 
   std::size_t bytes = 0;
-  for (int code = sqlite3_step(statement.get()); code != SQLITE_DONE;
-       code = sqlite3_step(statement.get())) {
+  for (int code = sqlite3_step(statement); code != SQLITE_DONE;
+       code = sqlite3_step(statement)) {
     if (code != SQLITE_ROW) {
       fail(db, code);
     }
-    if (trace.has_value() && trace->visible_limit.has_value() &&
-        result.rows.size() == *trace->visible_limit) {
-      result.trace_limited = true;
-      break;
-    }
-    if (result.rows.size() == max_rows) {
-      result.truncated = true;
-      break;
-    }
-    // Reject an oversized row before copying any of its values out of SQLite.
-    for (int column = 0; column < column_count; ++column) {
-      const auto size = value_size(statement.get(), column);
-      if (size > max_result_bytes - bytes) {
+    if (!trace) {
+      if (result.rows.size() == max_rows) {
         result.truncated = true;
         break;
       }
-      bytes += size;
-    }
-    if (result.truncated) {
-      break;
+      // Reject an oversized row before copying any of its values out of SQLite.
+      for (int column = 0; column < column_count; ++column) {
+        const auto size = value_size(statement, column);
+        if (size > max_result_bytes - bytes) {
+          result.truncated = true;
+          break;
+        }
+        bytes += size;
+      }
+      if (result.truncated) {
+        break;
+      }
     }
     std::vector<Value> row;
     row.reserve(static_cast<std::size_t>(column_count));
     for (int column = 0; column < column_count; ++column) {
-      row.push_back(read_value(statement.get(), column));
+      row.push_back(read_value(statement, column));
     }
     result.rows.push_back(std::move(row));
-    if (trace.has_value()) {
-      result.trace_rows.push_back(read_trace_row(statement.get(), column_count));
+    if (trace) {
+      result.trace_rows.push_back(read_trace_row(statement, column_count));
     }
   }
   return result;
 }
 } // namespace
+
+struct QueryEngine::NavigationCache {
+  StatementCache statements;
+  Statement trace_callers{nullptr, sqlite3_finalize};
+};
+
+struct QueryEngine::OverviewOffsets {
+  struct Checkpoint {
+    std::int64_t row, file_id;
+  };
+  struct Rows {
+    std::int64_t count = 0;
+    std::vector<Checkpoint> checkpoints;
+
+    void add(std::int64_t file_id, std::int64_t rows) {
+      // A file with no functions still contributes one row to the left join.
+      // Keep a sparse index and let SQLite apply the remaining local offset.
+      if (checkpoints.empty() || count - checkpoints.back().row >= 128) {
+        checkpoints.push_back({count, file_id});
+      }
+      count += std::max(std::int64_t{1}, rows);
+    }
+  };
+
+  bool file_ids_in_path_order = false;
+  Rows all;
+  std::map<std::string, Rows> languages;
+
+  explicit OverviewOffsets(const std::vector<SourceFile> &files) {
+    const auto append = [&](std::size_t index) {
+      const auto &file = files[index];
+      // The index loader inserts every file in input order into an empty table.
+      const auto file_id = static_cast<std::int64_t>(index) + 1;
+      const auto rows = static_cast<std::int64_t>(file.functions.size());
+      all.add(file_id, rows);
+      languages[file.language].add(file_id, rows);
+    };
+    // std::string order matches SQLite's BINARY collation on path.
+    if (std::is_sorted(files.begin(), files.end(),
+                       [](const auto &left, const auto &right) { return left.path < right.path; })) {
+      file_ids_in_path_order = true;
+      for (std::size_t index = 0; index < files.size(); ++index) {
+        append(index);
+      }
+      return;
+    }
+    std::vector<std::size_t> order(files.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(),
+              [&](auto left, auto right) { return files[left].path < files[right].path; });
+    for (const auto index : order) {
+      append(index);
+    }
+  }
+
+  void seek(Bindings &bindings) const {
+    const Rows *rows = &all;
+    if (const auto language = bindings.find("language"); language != bindings.end()) {
+      const auto entry = languages.find(std::get<std::string>(language->second));
+      rows = entry == languages.end() ? nullptr : &entry->second;
+    }
+    auto &offset = std::get<std::int64_t>(bindings.at("offset"));
+    if (rows == nullptr || offset >= rows->count) {
+      bindings.at("limit") = std::int64_t{0};
+      return;
+    }
+    const auto after = std::upper_bound(
+        rows->checkpoints.begin(), rows->checkpoints.end(), offset,
+        [](auto row, const auto &checkpoint) { return row < checkpoint.row; });
+    const auto &start = *std::prev(after);
+    bindings.at("start_file") = start.file_id;
+    offset -= start.row;
+  }
+};
 
 // Small indexes keep the original single-connection in-memory fast path.
 // For large repositories all readers open the same private temporary file.
@@ -526,7 +747,8 @@ bool use_disk(const std::vector<SourceFile> &files) {
       for (const auto &call : function.calls) {
         rows += call.arguments.size();
         for (const auto &argument : call.arguments) {
-          text_bytes += argument.text.size();
+          text_bytes += argument.original_text_length != 0 ? argument.original_text_length
+                                                           : argument.text.size();
         }
       }
       if (rows >= 100'000 || text_bytes >= 8 * 1024 * 1024) {
@@ -568,6 +790,7 @@ struct QueryEngine::Lifetime {
                                 : walk.limited                  ? "limited"
                                                                 : "not observed";
     Result result;
+    result.builtin = Builtin::lifecycle;
     result.columns = {"id", "parent", "via", "hop", "kind", "symbol", "path", "line",
                       "column", "function_name", "position", "branches", "status", "destination",
                       "detail"};
@@ -665,7 +888,11 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_sh
     }
     execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
     execute(db_, index_schema);
+    // The flow edge rowid identifies a sparse entry only when it has aliases.
+    execute(db_, "CREATE TABLE _trace_alias_sites (flow_id INTEGER PRIMARY KEY, "
+                 "positions BLOB NOT NULL);");
     load_index(db_, files);
+    overview_offsets_ = std::make_shared<OverviewOffsets>(files);
     lifetime_->files = std::move(files);
     execute(db_, indexes);
     execute(db_, "COMMIT;");
@@ -677,7 +904,8 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files) : lifetime_(std::make_sh
 }
 
 QueryEngine::QueryEngine(ReaderTag, const QueryEngine &source)
-    : lifetime_(source.lifetime_), storage_(source.storage_) {
+    : lifetime_(source.lifetime_), storage_(source.storage_),
+      overview_offsets_(source.overview_offsets_) {
   const char *name = storage_ ? storage_->path.c_str() : ":memory:";
   const int flags = storage_ ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
   const int opened = sqlite3_open_v2(name, &db_, flags, nullptr);
@@ -708,9 +936,76 @@ std::unique_ptr<QueryEngine> QueryEngine::reader() const {
   return std::unique_ptr<QueryEngine>(new QueryEngine(ReaderTag{}, *this));
 }
 
-QueryEngine::~QueryEngine() { sqlite3_close(db_); }
+QueryEngine::~QueryEngine() {
+  navigation_cache_.reset();
+  sqlite3_close(db_);
+}
 
 std::string QueryEngine::schema() { return index_schema; }
+
+Result QueryEngine::navigate(std::string_view sql, const Bindings &parameters, bool trace) {
+  // Only generated navigation templates enter this cache. Their SQL depends
+  // on which clauses are present, and all argument values are bound separately.
+  if (!navigation_cache_) {
+    navigation_cache_ = std::make_unique<NavigationCache>();
+  }
+  // Builtins read indexed source text and TRACE breadcrumbs, both of which
+  // can exceed the per-value limit on user-supplied SQL.
+  const IndexedValueLimit indexed_values(db_);
+  return run_query(db_, sql, parameters, trace, &navigation_cache_->statements);
+}
+
+std::vector<TraceCallerSite> QueryEngine::trace_callers(std::int64_t origin_id) {
+  if (origin_id <= 0) {
+    return {};
+  }
+  if (!navigation_cache_) {
+    navigation_cache_ = std::make_unique<NavigationCache>();
+  }
+  const IndexedValueLimit indexed_values(db_);
+  auto &cached = navigation_cache_->trace_callers;
+  if (!cached) {
+    cached = prepare_query(db_, R"sql(
+SELECT definition.name, file.path, argument.position,
+       COALESCE(CAST(substr(CAST(argument.text AS BLOB), 1, ?2) AS TEXT), ''),
+       argument.line, argument.column
+FROM argument_links AS link INDEXED BY argument_links_by_target
+CROSS JOIN arguments AS argument ON argument.id = link.argument_id
+CROSS JOIN calls AS call ON call.id = argument.call_id
+CROSS JOIN functions AS definition ON definition.id = call.function_id
+CROSS JOIN files AS file ON file.id = definition.file_id
+WHERE link.target_parameter_id = ?1 AND link.status = 'resolved'
+ORDER BY file.path, call.line, call.column, argument.position, argument.id
+)sql");
+  }
+  const std::unique_ptr<sqlite3_stmt, decltype(&reset_statement)> statement(cached.get(),
+                                                                          reset_statement);
+  bind_value(statement.get(), 1, origin_id);
+  bind_value(statement.get(), 2, trace_caller_preview_bytes + 1);
+
+  std::vector<TraceCallerSite> callers;
+  for (int code = sqlite3_step(statement.get()); code != SQLITE_DONE;
+       code = sqlite3_step(statement.get())) {
+    if (code != SQLITE_ROW) {
+      fail(db_, code);
+    }
+    auto preview = std::get<std::string>(read_value(statement.get(), 3));
+    if (preview.size() > trace_caller_preview_bytes) {
+      auto end = static_cast<std::size_t>(trace_caller_preview_bytes);
+      while (end > 0 && (static_cast<unsigned char>(preview[end]) & 0xc0) == 0x80) {
+        --end;
+      }
+      preview.resize(end);
+      preview += "…";
+    }
+    callers.push_back({std::get<std::string>(read_value(statement.get(), 0)),
+                       std::get<std::string>(read_value(statement.get(), 1)),
+                       sqlite3_column_int64(statement.get(), 2), std::move(preview),
+                       sqlite3_column_int64(statement.get(), 4),
+                       sqlite3_column_int64(statement.get(), 5)});
+  }
+  return callers;
+}
 
 detail::CompletionMatches QueryEngine::completion_names(detail::CompletionName kind,
                                                         std::string_view prefix) const {
@@ -777,27 +1072,27 @@ Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto walk = compile_lifecycle(sql, parameters)) {
     return lifetime_->run(*walk);
   }
-  if (auto navigation = compile_navigation(sql, parameters)) {
-    auto result = run_query(db_, navigation->sql, navigation->bindings);
-    result.full_text = navigation->full_text;
+  const auto run_navigation = [&](const TraceQuery &query) {
+    const bool use_ordered = !query.probe_sql.empty() &&
+                             !navigate(query.probe_sql, query.bindings).rows.empty();
+    auto result = navigate(use_ordered ? query.ordered_sql : query.sql, query.bindings,
+                           query.builtin == Builtin::trace);
+    result.builtin = query.builtin;
+    result.full_text = query.full_text;
     return result;
+  };
+  if (auto navigation =
+          compile_navigation(sql, parameters, overview_offsets_->file_ids_in_path_order)) {
+    if (navigation->seek_overview) {
+      overview_offsets_->seek(navigation->bindings);
+    }
+    return run_navigation(*navigation);
   }
   if (auto trace = compile_trace(sql, parameters)) {
-    TraceRun run{trace->cross_trace, std::nullopt};
-    const auto limit = trace->bindings.find("limit");
-    if (limit != trace->bindings.end()) {
-      auto &count = std::get<std::int64_t>(limit->second);
-      if (count <= static_cast<std::int64_t>(max_rows)) {
-        run.visible_limit = static_cast<std::size_t>(count);
-        if (count > 0) {
-          ++count;
-        }
-      }
-    }
-    return run_query(db_, trace->sql, trace->bindings, run);
+    return run_navigation(*trace);
   }
   if (auto locate = compile_locate(sql, parameters)) {
-    return run_query(db_, locate->sql, locate->bindings);
+    return run_navigation(*locate);
   }
   if (sql.empty()) {
     throw QueryError("Enter a query statement. Use .help in the shell to list supported statements.");

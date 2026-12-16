@@ -19,7 +19,7 @@ test ! -s "$work_dir/greeting"
 printf 'Usage: input-greeting NAME\n' > "$work_dir/expected"
 diff -u "$work_dir/expected" "$work_dir/usage"
 
-"$repo_dir/build/sourcequery" "$example_dir" --strict \
+"${SOURCEQUERY_BIN:-$repo_dir/build/sourcequery}" "$example_dir" --strict \
   --pack "$example_dir/tour.sql" > "$work_dir/lifecycle"
 if ! awk '
   /^== Query 1 / { query = 1 }

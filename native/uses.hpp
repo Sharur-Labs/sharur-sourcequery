@@ -21,12 +21,14 @@ public:
     }
   }
 
-  template <class IsRead> void add(TSNode node, IsRead is_read) {
+  template <class IsRead>
+  void add(TSNode node, IsRead is_read, std::string_view spelling = {}) {
     if (ts_node_is_missing(node)) {
       return;
     }
     const auto start = ts_node_start_byte(node);
-    const auto name = source_.substr(start, ts_node_end_byte(node) - start);
+    const auto name =
+        spelling.empty() ? source_.substr(start, ts_node_end_byte(node) - start) : spelling;
     if (names_.count(name) == 0) {
       return;
     }

@@ -99,16 +99,17 @@ protected:
   fs::path root_;
 };
 
-TEST_F(NativeCliTest, HelpDocumentsVersionAndLegacyShortOptions) {
+TEST_F(NativeCliTest, HelpDocumentsVersionAndQueryOptions) {
   const auto help = invoke({"--help"});
   EXPECT_EQ(help.status, 0);
   EXPECT_NE(help.output.find("--version"), std::string::npos);
   EXPECT_NE(help.output.find("--format tree|classic"), std::string::npos);
-  EXPECT_NE(help.output.find("-h ADDRESS or -p NUMBER"), std::string::npos);
+  EXPECT_NE(help.output.find("-p, --param NAME=VALUE"), std::string::npos);
+  EXPECT_NE(help.output.find("-h, --help"), std::string::npos);
 
   const auto version = invoke({"--version"});
   EXPECT_EQ(version.status, 0);
-  EXPECT_EQ(version.output, "sourcequery 0.1.1\n");
+  EXPECT_EQ(version.output, "sourcequery 0.2\n");
   EXPECT_TRUE(version.errors.empty());
 }
 
@@ -162,6 +163,66 @@ TEST_F(NativeCliTest, StandaloneQueryKeepsPlainOutput) {
   const auto standalone = invoke({"--jobs", "2", "-q", "SELECT 3 AS value"});
   EXPECT_EQ(standalone.status, 0) << standalone.errors;
   EXPECT_EQ(standalone.output, "value\n-----\n3\n");
+}
+
+TEST_F(NativeCliTest, InlineQueryParametersWorkBeforeAndAfterTheQueryOption) {
+  const auto before = invoke({"--param", "query=SELECT :label AS value", "--query=:query",
+                              "--param", "label=bound"});
+  const auto after = invoke({"-q", ":statement", "--param", R"(statement="SELECT :label AS value")",
+                             "--param", "label=bound"});
+  EXPECT_EQ(before.status, 0) << before.errors;
+  EXPECT_EQ(after.status, 0) << after.errors;
+  EXPECT_EQ(before.output, "value\n-----\nbound\n");
+  EXPECT_EQ(after.output, before.output);
+
+  const auto binding = invoke({"-q", ":query", "--param", "query=SELECT :query AS value"});
+  EXPECT_EQ(binding.status, 0) << binding.errors;
+  EXPECT_NE(binding.output.find("SELECT :query AS value"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, InlineQueryParametersUseNormalBuiltinAndStrictBatchDispatch) {
+  write("card.js", "function browse(label) { return label; }\n");
+  const auto builtin = invoke({"-q", ":overview", "--param", "overview=OVERVIEW"});
+  EXPECT_EQ(builtin.status, 0) << builtin.errors;
+  EXPECT_EQ(builtin.output, invoke({"-q", "OVERVIEW"}).output);
+
+  const auto batch = invoke({"-q", ":overview", "-q", "SELECT 2", "-q", ":filtered", "--strict",
+                             "--status-json", "--jobs", "2", "--param", "overview=OVERVIEW",
+                             "--param", "filtered=SELECT path FROM files WHERE path=:path",
+                             "--param", "path=other.js"});
+  const auto direct = invoke({"-q", "OVERVIEW", "-q", "SELECT 2", "-q",
+                              "SELECT path FROM files WHERE path=:path", "--strict",
+                              "--status-json", "--jobs", "2", "--param", "path=other.js"});
+  EXPECT_EQ(batch.status, 0) << batch.errors;
+  EXPECT_EQ(batch.output, direct.output);
+  EXPECT_EQ(batch.errors, direct.errors);
+}
+
+TEST_F(NativeCliTest, InlineQueryParametersRequireExplicitTextAndResolveOnce) {
+  write("query.sq", "SELECT 42;\n");
+  const auto missing = invoke({"-q", ":query"}, ".param query=SELECT 42\n");
+  EXPECT_EQ(missing.status, 2);
+  EXPECT_NE(missing.errors.find("missing --param query"), std::string::npos);
+  EXPECT_TRUE(missing.output.empty());
+
+  for (const std::string value : {"null", "42", "true"}) {
+    const auto invalid = invoke({"-q", ":query", "--param", "query=" + value});
+    EXPECT_EQ(invalid.status, 2);
+    EXPECT_NE(invalid.errors.find("query parameter :query must be text"), std::string::npos);
+    EXPECT_TRUE(invalid.output.empty());
+  }
+
+  for (const std::string value : {":other", ".help", "query.sq"}) {
+    const auto invalid =
+        invoke({"-q", ":query", "--param", "query=" + value, "--param", "other=SELECT 42"});
+    EXPECT_EQ(invalid.status, 1);
+    EXPECT_TRUE(invalid.output.empty());
+  }
+
+  const auto nul = invoke({"-q", ":query", "--param", R"(query="SELECT 42\u0000")"});
+  EXPECT_EQ(nul.status, 1);
+  EXPECT_NE(nul.errors.find("without NUL bytes"), std::string::npos);
+  EXPECT_TRUE(nul.output.empty());
 }
 
 TEST_F(NativeCliTest, JsonStatusesKeepIdsCoverageAndZeroRowSuccessDistinct) {
@@ -250,7 +311,7 @@ TEST_F(NativeCliTest, PipedStatementsAndBindings) {
                                  "SELECT 'ignored';\n");
   EXPECT_EQ(result.status, 0) << result.errors;
   EXPECT_TRUE(result.errors.empty());
-  EXPECT_NE(result.output.find("[FILE value] [TO value] [DEPTH n]"), std::string::npos);
+  EXPECT_NE(result.output.find("TRACE PARAMETER value [IN value] [FILE value] [TO value]"), std::string::npos);
   EXPECT_NE(result.output.find("TRACE PARAMETER 'name' IN 'greet' TO 'display';"),
             std::string::npos);
   EXPECT_NE(result.output.find("LOCATE value LINE n"), std::string::npos);
@@ -373,6 +434,290 @@ TEST_F(NativeCliTest, ReloadRescansTheRootAndPreservesBindings) {
   EXPECT_LT(reload, second_callee);
 }
 
+TEST_F(NativeCliTest, RepositoryRulesLabelOnlyTheSelectedTraceTree) {
+  write("app.js", "import { preview } from './preview.js';\n"
+                  "function greet(label) { preview(label); }\n");
+  write("preview.js", "export function preview(label) { card(label); footer(label); }\n"
+                      "function card(label) { return label; }\n"
+                      "function footer(label) { return label; }\n");
+  write("a/route.sq", "-- Labels are ordered by file, then declaration.\n"
+                      "Rule 'branch' When HOP = 2 AND FANOUT >= 2 EMIT 'Two next steps';\n");
+  write("z.sq", "RULE 'local' WHEN CROSSES_MODULE = FALSE AND STATUS = 'terminal' "
+                "EMIT 'Same file';\n"
+                "RULE 'handoff' WHEN CROSSES_MODULE = TRUE EMIT 'Across files';\n");
+  write("build/ignored.sq", "RULE 'ignored' WHEN HOP >= 1 EMIT 'From the build folder';\n");
+  std::error_code symlink_error;
+  fs::create_symlink(root_ / "build/ignored.sq", root_ / "linked.sq", symlink_error);
+
+  const std::string query = "TRACE PARAMETER 'label' IN 'greet'";
+  const auto tree = invoke({"-q", query});
+  EXPECT_EQ(tree.status, 0) << tree.errors;
+  EXPECT_TRUE(tree.errors.empty());
+  EXPECT_NE(tree.output.find("label [handoff] Across files"), std::string::npos);
+  EXPECT_NE(tree.output.find("label [branch] Two next steps\n   │  label [local] Same file"),
+            std::string::npos);
+  EXPECT_EQ(tree.output.find("label [ignored]"), std::string::npos);
+
+  const auto classic = invoke({"--format", "classic", "-q", query});
+  EXPECT_EQ(classic.status, 0) << classic.errors;
+  EXPECT_NE(classic.output.find("app.js:2:25 label [handoff] Across files"), std::string::npos);
+  EXPECT_NE(classic.output.find("label [branch] Two next steps"), std::string::npos);
+
+  const auto filtered = invoke({"-q", query + " TO 'card'"});
+  EXPECT_EQ(filtered.status, 0) << filtered.errors;
+  EXPECT_NE(filtered.output.find("label [local] Same file"), std::string::npos);
+  EXPECT_EQ(filtered.output.find("label [branch]"), std::string::npos);
+  EXPECT_EQ(filtered.output.find("label [handoff]"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, TraceRuleSequencesFollowVisibleParents) {
+  write("app.js", "import { process } from './route.js';\n"
+                  "function build(title) { process(title); terminal(title); }\n"
+                  "function terminal(label) { return label; }\n");
+  write("route.js", "export function process(value) { const alias = value; decorate(alias); }\n"
+                    "function decorate(label) { return wrap(label); }\n"
+                    "function wrap(text) { return text; }\n");
+  write("rules.sq",
+        "RULE 'connected' WHEN BUILTIN = 'TRACE' AND PATH = 'app.js' AND CROSSES_MODULE = TRUE\n"
+        "  THEN PATH = 'route.js' AND CALLEE = 'decorate'\n"
+        "  THEN PATH = 'route.js' AND CALLEE = 'wrap' AND STATUS = 'terminal'\n"
+        "  EMIT 'Open the wrapper';\n"
+        "RULE 'shortcut' WHEN BUILTIN = 'TRACE' AND CROSSES_MODULE = TRUE\n"
+        "  THEN STATUS = 'terminal' EMIT 'Skipped a handoff';\n");
+
+  const std::string query = "TRACE PARAMETER 'title' IN 'build'";
+  const auto result = invoke({"--strict", "--status-json", "-q", query,
+                              "-q", query + " TO 'wrap'"});
+
+  ASSERT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  EXPECT_NE(result.output.find(
+                R"("rows":4,"labels":[{"row":4,"path":"route.js","line":2,"column":35,"rule":"connected","message":"Open the wrapper"}])"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(R"("rows":1})"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, LifecycleRuleSequencesFollowEventParentsAndReload) {
+  write("app.js", "import { process } from './route.js';\n"
+                  "function build(title) { process(title); terminal(title); }\n"
+                  "function terminal(label) { return label; }\n");
+  write("route.js", "export function process(value) {\n"
+                    "  const alias = value;\n"
+                    "  return alias;\n"
+                    "}\n");
+  write("rules.sq",
+        "RULE 'returned-value' WHEN BUILTIN = 'LIFECYCLE' AND KIND = 'assignment'\n"
+        "  THEN KIND = 'return' AND PATH = 'route.js' EMIT 'Returns the alias';\n"
+        "RULE 'wrong-branch' WHEN BUILTIN = 'LIFECYCLE' AND KIND = 'assignment'\n"
+        "  THEN KIND = 'return' AND PATH = 'app.js' EMIT 'On another branch';\n");
+
+  const std::string query = "LIFECYCLE FROM 'app.js' LINE 2 COLUMN 16 SYMBOL 'title'";
+  const auto json = invoke({"--strict", "--status-json", "-q", query});
+  ASSERT_EQ(json.status, 0) << json.errors;
+  EXPECT_TRUE(json.errors.empty());
+  EXPECT_NE(json.output.find(
+                R"("labels":[{"row":8,"path":"route.js","line":3,"column":3,"rule":"returned-value","message":"Returns the alias"}])"),
+            std::string::npos);
+
+  InputWithEdit script(
+      query + ";\n",
+      [&] {
+        write("rules.sq",
+              "RULE 'caller-result' WHEN BUILTIN = 'LIFECYCLE' AND KIND = 'return'\n"
+              "  AND PATH = 'route.js' THEN KIND = 'call_result' AND PATH = 'app.js'\n"
+              "  EMIT 'Back in the caller';\n");
+      },
+      ".reload\n" + query + ";\n");
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  ASSERT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  const auto before = result.output.find("route.js:3:3 label [returned-value] Returns the alias");
+  const auto reload = result.output.find("Index reloaded.");
+  const auto after = result.output.find("app.js:2:25 label [caller-result] Back in the caller");
+  ASSERT_NE(before, std::string::npos);
+  ASSERT_NE(reload, std::string::npos);
+  ASSERT_NE(after, std::string::npos);
+  EXPECT_LT(before, reload);
+  EXPECT_LT(reload, after);
+  EXPECT_EQ(result.output.find("label [returned-value]", reload), std::string::npos);
+  EXPECT_EQ(result.output.find("label [wrong-branch]"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, InputRulesMatchScopedFormalParameterRows) {
+  write("app.js", "import { show } from './layout.js';\n"
+                  "function build(title) { const label = title; show(label); return title; }\n");
+  write("preview.js", "function build(title) { show(title); }\n");
+  write("layout.js", "export function show(item) { return item; }\n");
+  write("rules.sq",
+        "RULE 'title-field' WHEN INPUT = 'title' AND FUNCTION = 'build' AND PATH = 'app.js'\n"
+        "  EMIT 'Title shown on the card';\n"
+        "RULE 'layout-input' WHEN INPUT = '*' AND FUNCTION = 'show' AND PATH = 'layout.js'\n"
+        "  EMIT 'Layout input';\n"
+        "RULE 'wrong-path' WHEN INPUT = 'title' AND PATH = 'App.js' EMIT 'Path differs by case';\n"
+        "RULE 'local-alias' WHEN INPUT = 'label' EMIT 'Alias name';\n");
+  write("queries.sql", "TRACE PARAMETER 'title' IN 'build';\n"
+                       "LOCATE ':title';\n"
+                       "LOCATE 'app.js' LINE 2;\n"
+                       "LIFECYCLE FROM 'app.js' LINE 2 COLUMN 16 SYMBOL 'title';\n");
+
+  const auto result = invoke({"--strict", "--status-json", "--pack", (root_ / "queries.sql").string()});
+
+  ASSERT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  EXPECT_NE(result.output.find(
+                R"("rows":2,"labels":[{"row":1,"path":"app.js","line":2,"column":46,"rule":"title-field","message":"Title shown on the card"}])"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(
+                R"("rows":4,"labels":[{"row":1,"path":"app.js","line":2,"column":39,"rule":"title-field","message":"Title shown on the card"},)"
+                R"({"row":2,"path":"app.js","line":2,"column":51,"rule":"title-field","message":"Title shown on the card"},)"
+                R"({"row":3,"path":"app.js","line":2,"column":66,"rule":"title-field","message":"Title shown on the card"}])"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(R"("rows":1})"), std::string::npos);
+  EXPECT_NE(result.output.find(
+                R"("rows":7,"labels":[{"row":1,"path":"app.js","line":2,"column":16,"rule":"title-field","message":"Title shown on the card"},)"
+                R"({"row":5,"path":"layout.js","line":1,"column":22,"rule":"layout-input","message":"Layout input"}])"),
+            std::string::npos);
+}
+
+TEST_F(NativeCliTest, RepositoryRulesAnnotateNativeCommandsInPacksAndJson) {
+  write("app.js", "function greet(label) { render(label); }\n");
+  write("rules.sq",
+        "RULE 'lifecycle' WHEN BUILTIN = 'LIFECYCLE' AND HOP = 0 EMIT 'Starting point';\n"
+        "RULE 'locate' WHEN BUILTIN = 'LOCATE' AND FUNCTION = 'greet' EMIT 'Look here';\n"
+        "RULE 'incoming' WHEN BUILTIN = 'CALLS TO' AND FUNCTION = 'greet' EMIT 'Caller';\n"
+        "RULE 'outgoing' WHEN BUILTIN = 'CALLS FROM' AND CALLEE = 'render' EMIT 'Target';\n"
+        "RULE 'definition' WHEN DEFINITION = 'greet' EMIT 'The entry point';\n"
+        "RULE 'generic' WHEN FUNCTION = 'greet' AND CALLEE = 'render' EMIT 'Jump to source';\n"
+        "RULE 'trace' WHEN BUILTIN = 'TRACE' AND STATUS = 'unresolved' EMIT 'End of route';\n");
+  write("queries.sql", "LIFECYCLE FROM 'app.js' LINE 1 COLUMN 16 SYMBOL 'label';\n"
+                       "LOCATE 'app.js' LINE 1;\n"
+                       "CALLS TO 'render';\n"
+                       "CALLS FROM 'greet';\n"
+                       "DEFINITIONS 'greet';\n"
+                       "TRACE PARAMETER 'label' IN 'greet';\n"
+                       "SELECT 'greet' AS function_name, 'render' AS callee, 0 AS hop;\n");
+  const auto pack = (root_ / "queries.sql").string();
+  const auto result = invoke({"--pack", pack, "--jobs", "2", "--strict", "--status-json"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty());
+  EXPECT_NE(result.output.find("\"indexed_files\":1"), std::string::npos);
+  for (const auto *rule : {"lifecycle", "locate", "incoming", "outgoing", "definition", "trace"}) {
+    SCOPED_TRACE(rule);
+    const auto marker = "\"rule\":\"" + std::string(rule) + '"';
+    const auto match = result.output.find(marker);
+    ASSERT_NE(match, std::string::npos);
+    EXPECT_EQ(result.output.find(marker, match + 1), std::string::npos);
+  }
+  EXPECT_NE(result.output.find(R"("row":1,"path":"app.js","line":1,"column":1,"rule":"definition")"),
+            std::string::npos);
+  const auto sql = result.output.find(R"("id":"query-7")");
+  ASSERT_NE(sql, std::string::npos);
+  EXPECT_EQ(result.output.find(R"("labels")", sql), std::string::npos);
+  const auto normal = invoke({"--pack", pack});
+  EXPECT_EQ(normal.status, 0) << normal.errors;
+  EXPECT_NE(normal.output.find("app.js:1:1 label [definition] The entry point"), std::string::npos);
+  EXPECT_NE(normal.output.find("label [trace] End of route"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, RuleDiagnosticsAndReloadKeepRepositoryQueriesUsable) {
+  write("app.js", "function greet(label) { render(label); }\n");
+  write("active.sq", "RULE 'before' WHEN DEFINITION = 'greet' EMIT 'Original';\n");
+  write("broken.sq", "RULE 'partial' WHEN DEFINITION = 'greet' EMIT 'Discarded';\n"
+                     "RULE 'invalid' WHEN UNKNOWN = 2 EMIT 'Invalid';\n");
+  const auto ordinary = invoke({"-q", "DEFINITIONS 'greet'"});
+  EXPECT_EQ(ordinary.status, 0);
+  EXPECT_NE(ordinary.errors.find("warning: broken.sq:2:21:"), std::string::npos);
+  EXPECT_NE(ordinary.output.find("label [before] Original"), std::string::npos);
+
+  const auto strict = invoke({"--strict", "--status-json", "-q", "DEFINITIONS 'greet'"});
+  EXPECT_EQ(strict.status, 1);
+  EXPECT_NE(strict.errors.find("warning: broken.sq:2:21:"), std::string::npos);
+  EXPECT_NE(strict.output.find(R"("discovery_warnings":1,"complete":false)"), std::string::npos);
+  EXPECT_NE(strict.output.find(R"("status":"ok")"), std::string::npos);
+  EXPECT_NE(strict.output.find(R"("rule":"before")"), std::string::npos);
+  EXPECT_EQ(strict.output.find(R"("rule":"partial")"), std::string::npos);
+  const std::string query = "DEFINITIONS :name;\n";
+  InputWithEdit script(
+      ".param name=greet\n" + query,
+      [&] {
+        fs::remove(root_ / "active.sq");
+        write("new.sq", "RULE 'after' WHEN DEFINITION = 'greet' EMIT 'It''s new\x1b';\n");
+      },
+      ".reload\n" + query);
+  std::istream input(&script);
+  const auto result = invoke({}, input);
+
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_NE(result.errors.find("warning: broken.sq:2:21:"), std::string::npos);
+  EXPECT_EQ(result.output.find("label [partial]"), std::string::npos);
+  const auto before = result.output.find("label [before] Original");
+  const auto reload = result.output.find("Index reloaded.");
+  const auto after = result.output.find("label [after] It's new\\x1b");
+  ASSERT_NE(before, std::string::npos);
+  ASSERT_NE(reload, std::string::npos);
+  ASSERT_NE(after, std::string::npos);
+  EXPECT_LT(before, reload);
+  EXPECT_LT(reload, after);
+  EXPECT_EQ(result.output.find("label [before]", before + 1), std::string::npos);
+}
+
+TEST_F(NativeCliTest, StrictIndexLoadsRulesAtTheEndOfLargeRuleFiles) {
+  write("app.js", "function greet() {}\n");
+  write("large.sq", "/*" + std::string(4 * 1024 * 1024, 'x') + "*/\n"
+                    "RULE 'late' WHEN DEFINITION = 'greet' EMIT 'Rule at end of file';\n");
+  const auto result = invoke({"--strict", "--status-json", "-q", "DEFINITIONS 'greet'"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty()) << result.errors;
+  EXPECT_NE(result.output.find(R"("rule":"late")"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, RepeatedNavigationReflectsBindingsFormatAndReload) {
+  write("card.js", "function start(label) { display(label); }\nfunction other() {}\n");
+  const std::string query = "DEFINITIONS :name;\n";
+  const auto bound = invoke({}, ".param name=start\n" + query + query + ".param name=other\n" +
+                                    query + ".unset name\n" + query);
+  EXPECT_EQ(bound.status, 1);
+  EXPECT_NE(bound.errors.find("No value supplied for :name"), std::string::npos);
+  const auto first = bound.output.find("start");
+  ASSERT_NE(first, std::string::npos);
+  EXPECT_NE(bound.output.find("start", first + 1), std::string::npos);
+  EXPECT_NE(bound.output.find("other"), std::string::npos);
+
+  const std::string trace = "TRACE PARAMETER 'label' IN 'start';\n";
+  const auto tree = invoke({}, trace);
+  const auto classic = invoke({"--format", "classic"}, trace);
+  ASSERT_NE(tree.output, classic.output);
+  const auto both = invoke({}, trace + trace + ".format classic\n" + trace);
+  EXPECT_EQ(both.output, tree.output + tree.output + classic.output);
+
+  InputWithEdit input(trace + trace, [&] { write("card.js", "function start(label) {}\n"); },
+                      ".reload\n" + trace);
+  std::istream edited(&input);
+  const auto refreshed = invoke({}, edited);
+  EXPECT_EQ(refreshed.output, tree.output + tree.output + "Index reloaded.\nNo matching hops.\n");
+}
+
+TEST_F(NativeCliTest, LargeShellResultsStreamUnchangedAndTruncationRepeats) {
+  std::string source;
+  for (int i = 0; i < 700; ++i) {
+    source += "function renderLongComponentName" + std::to_string(i) + "(name) {}\n";
+  }
+  write("page.js", source);
+  const auto single = invoke({"-q", "OVERVIEW"});
+  ASSERT_GT(single.output.size(), 32U * 1024);
+  const auto repeated = invoke({}, "OVERVIEW;\nOVERVIEW;\n");
+  EXPECT_EQ(repeated.output, single.output + single.output);
+  EXPECT_TRUE(repeated.errors.empty());
+  write("more.js", source);
+  const auto capped = invoke({}, "OVERVIEW;\n");
+  ASSERT_FALSE(capped.errors.empty());
+  const auto again = invoke({}, "OVERVIEW;\nOVERVIEW;\n");
+  EXPECT_EQ(again.errors, capped.errors + capped.errors);
+  EXPECT_EQ(again.output, capped.output + capped.output);
+}
+
 TEST_F(NativeCliTest, FailedReloadKeepsThePreviousIndexAvailable) {
   write("card.js", "function browse(label) { prepare(label); }\n");
   const std::string query = "SELECT name FROM functions WHERE name = :caller;\n";
@@ -411,8 +756,6 @@ TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSyml
   write("target/generated.c", "void generated(void) {}\n");
   write("node_modules/generated.js", "function generated() {}\n");
   write("malformed\x1b.c", std::string(1, static_cast<char>(0xff)));
-  write("large.c", "");
-  fs::resize_file(root_ / "large.c", 4 * 1024 * 1024 + 1);
   fs::create_symlink(root_ / "first.c", root_ / "alias.c");
   fs::create_directory_symlink(root_ / "ui", root_ / "loop");
 
@@ -422,32 +765,48 @@ TEST_F(NativeCliTest, DiscoveryValidatesFilesAndSkipsGeneratedDirectoriesAndSyml
   EXPECT_EQ(result.output.find("generated"), std::string::npos);
   EXPECT_EQ(result.output.find("alias.c"), std::string::npos);
   EXPECT_EQ(result.output.find("loop/"), std::string::npos);
-  EXPECT_NE(result.errors.find("large.c: file exceeds 4 MiB"), std::string::npos);
   EXPECT_NE(result.errors.find("malformed\\x1b.c: source is not UTF-8"), std::string::npos);
   EXPECT_EQ(result.errors.find('\x1b'), std::string::npos);
 }
 
-TEST_F(NativeCliTest, FileSelectsOriginAndDepthShowsReceivingParametersAndBreadcrumbs) {
+TEST_F(NativeCliTest, StrictIndexIncludesDefinitionsAtTheEndOfLargeSources) {
+  constexpr std::size_t old_limit = 4 * 1024 * 1024;
+  const std::string tail = "\";\nfunction atThreshold() {}\n";
+  const std::string prefix = "const padding = \"";
+  write("threshold.js",
+        prefix + std::string(old_limit - prefix.size() - tail.size(), 'x') + tail);
+  write("large.js", prefix + std::string(old_limit, 'x') + "\";\nfunction aboveThreshold() {}\n");
+
+  const auto result = invoke(
+      {"--strict", "--status-json", "-q",
+       "SELECT name FROM functions JOIN files ON file_id = files.id "
+       "WHERE line = 2 AND ((path = 'threshold.js' AND name = 'atThreshold') "
+       "OR (path = 'large.js' AND name = 'aboveThreshold'))"});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_TRUE(result.errors.empty()) << result.errors;
+  EXPECT_NE(result.output.find(R"("indexed_files":2,"parse_error_files":0,)"
+                               R"("discovery_warnings":0,"complete":true)"),
+            std::string::npos);
+  EXPECT_NE(result.output.find(R"("rows":2)"), std::string::npos);
+}
+
+TEST_F(NativeCliTest, FileSelectsOriginAndTraceShowsReceivingParametersAndBreadcrumbs) {
   write_greetings();
   const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE :origin";
-  const auto local = invoke({"--format", "classic", "--param", "origin=preview.js", "-q", trace});
-  EXPECT_EQ(local.status, 0) << local.errors;
-  EXPECT_NE(local.output.find("preview.js"), std::string::npos);
-  EXPECT_NE(local.output.find("function_name"), std::string::npos);
-  EXPECT_EQ(local.output.find("compose.js"), std::string::npos);
-  EXPECT_EQ(local.output.find("Hop "), std::string::npos);
+  const auto preview = invoke({"--format", "classic", "--param", "origin=preview.js", "-q", trace});
+  EXPECT_EQ(preview.status, 0) << preview.errors;
+  EXPECT_NE(preview.output.find("Hop 1  preview.js:"), std::string::npos);
+  EXPECT_EQ(preview.output.find("compose.js"), std::string::npos);
+  EXPECT_EQ(preview.output.find("Hop 2"), std::string::npos);
 
-  const auto shallow =
-      invoke({"--format", "classic", "--param", "origin=compose.js", "-q", trace + " DEPTH 1"});
-  EXPECT_EQ(shallow.status, 0) << shallow.errors;
-  EXPECT_NE(shallow.output.find("Hop 1  compose.js:4  greet(name)  [depth_limit]"),
-            std::string::npos);
-  EXPECT_NE(shallow.output.find("Target  salutation.js:2  addSalutation(person)"),
-            std::string::npos);
-  EXPECT_EQ(shallow.output.find("Hop 2"), std::string::npos);
+  const auto compose = invoke({"--format", "classic", "--param", "origin=compose.js", "-q", trace});
+  EXPECT_EQ(compose.status, 0) << compose.errors;
+  EXPECT_NE(compose.output.find("Hop 1  compose.js:4  greet(name)  [resolved]"), std::string::npos);
+  EXPECT_NE(compose.output.find("Target  salutation.js:2  addSalutation(person)"), std::string::npos);
+  EXPECT_NE(compose.output.find("Hop 2"), std::string::npos);
 
   const auto filtered = invoke(
-      {"--format", "classic", "--param", "origin=compose.js", "-q", trace + " TO 'frame' DEPTH 2"});
+      {"--format", "classic", "--param", "origin=compose.js", "-q", trace + " TO 'frame'"});
   EXPECT_EQ(filtered.status, 0) << filtered.errors;
   EXPECT_NE(filtered.output.find("Hop 2  salutation.js:4  addSalutation(person)  [terminal]"),
             std::string::npos);
@@ -489,27 +848,23 @@ TEST_F(NativeCliTest, ReferenceRequiresOneTextNameAndAllowsShellRecovery) {
   EXPECT_NE(shell.output.find("still working"), std::string::npos);
 }
 
-TEST_F(NativeCliTest, LocalAndMultiHopTracesDefaultToTrees) {
+TEST_F(NativeCliTest, TraceDefaultsToTree) {
   write_greetings();
   const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js'";
-  const auto local = invoke({"-q", trace});
-  EXPECT_EQ(local.status, 0) << local.errors;
-  EXPECT_NE(local.output.find("greet(name)"), std::string::npos);
-  EXPECT_NE(local.output.find("└─"), std::string::npos);
-  EXPECT_NE(local.output.find("recipient"), std::string::npos);
-  EXPECT_EQ(local.output.find("function_name"), std::string::npos);
-
-  const auto cross = invoke({"-q", trace + " DEPTH 2"});
-  EXPECT_EQ(cross.status, 0) << cross.errors;
-  EXPECT_NE(cross.output.find("addSalutation(person)"), std::string::npos);
-  EXPECT_NE(cross.output.find("frame(text)"), std::string::npos);
-  EXPECT_NE(cross.output.find("└─"), std::string::npos);
-  EXPECT_EQ(cross.output.find("Hop 2"), std::string::npos);
+  const auto result = invoke({"-q", trace});
+  EXPECT_EQ(result.status, 0) << result.errors;
+  EXPECT_NE(result.output.find("greet(name)"), std::string::npos);
+  EXPECT_NE(result.output.find("addSalutation(person)"), std::string::npos);
+  EXPECT_NE(result.output.find("frame(text)"), std::string::npos);
+  EXPECT_NE(result.output.find("└─"), std::string::npos);
+  EXPECT_NE(result.output.find("recipient"), std::string::npos);
+  EXPECT_EQ(result.output.find("Hop 2"), std::string::npos);
+  EXPECT_EQ(result.output.find("function_name"), std::string::npos);
 }
 
 TEST_F(NativeCliTest, FormatCommandChangesTracesAndKeepsSqlTables) {
   write_greetings();
-  const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;\n";
+  const std::string trace = "TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';\n";
   const auto result = invoke({"--format=tree"}, ".format classic\n" + trace + ".format tree\n" +
                                                     trace + "SELECT 17 AS function_name;\n");
   EXPECT_EQ(result.status, 0) << result.errors;

@@ -20,10 +20,14 @@ using Row = std::vector<sq::Value>;
 using Rows = std::vector<Row>;
 
 constexpr auto origin = "catalog/current.py";
-constexpr auto local = "TRACE PARAMETER 'label' IN 'browse'";
-constexpr auto broad = "TRACE PARAMETER 'label' IN 'browse' DEPTH 3";
-constexpr auto scoped = "TRACE PARAMETER 'label' IN 'browse' FILE :path DEPTH 3";
-constexpr auto local_scoped = "TRACE PARAMETER 'label' IN 'browse' FILE :path";
+constexpr auto broad = "TRACE PARAMETER 'label' IN 'browse'";
+constexpr auto scoped = "TRACE PARAMETER 'label' IN 'browse' FILE :path";
+constexpr auto local = R"SQL(
+SELECT path, function_name, parameter, via, callee, argument_position, argument, call_line
+FROM flows
+WHERE function_name = 'browse' AND parameter = 'label'
+ORDER BY path, call_line, argument_position
+)SQL";
 const sq::Names edge_columns{
     "path", "function_name", "parameter", "via", "callee", "argument_position", "argument", "call_line",
 };
@@ -173,7 +177,7 @@ Rows manual(Run &run) {
   constexpr std::size_t path_column = 0;
   constexpr std::size_t callee_column = 4;
   constexpr std::size_t position_column = 5;
-  auto pending = project(run.query(local), edge_columns);
+  auto pending = run.query(local).rows;
   pending.erase(std::remove_if(pending.begin(), pending.end(), [](const Row &edge) {
     return edge[path_column] != sq::Value{origin};
   }), pending.end());
@@ -235,11 +239,11 @@ void measure(const Fixture &fixture) {
   local_rows.insert(local_rows.end(), fixture.other_origins.begin(), fixture.other_origins.end());
   auto broad_rows = fixture.edges;
   broad_rows.insert(broad_rows.end(), fixture.other_origins.begin(), fixture.other_origins.end());
-  sample("local TRACE", local_rows, [](Run &run) {
-    return project(run.query(local), edge_columns);
+  sample("local flows", local_rows, [](Run &run) {
+    return run.query(local).rows;
   });
   sample("A: manual", fixture.edges, manual);
-  sample("B: depth-3 TRACE", broad_rows, [](Run &run) {
+  sample("B: broad TRACE", broad_rows, [](Run &run) {
     return project(run.query(broad), edge_columns);
   });
   sample("B: exact origin", fixture.edges, [&](Run &run) {
@@ -250,8 +254,9 @@ void measure(const Fixture &fixture) {
     }
     return project(result, edge_columns);
   });
-  sample("local TRACE FILE", immediate, [&](Run &run) {
-    return project(run.query(local_scoped, path), edge_columns);
+  sample("local flows path", immediate, [&](Run &run) {
+    return run.query(local_by_path, {{"path", origin}, {"function", "browse"},
+                                     {"parameter", "label"}}).rows;
   });
 }
 

@@ -2,6 +2,7 @@
 #include "completion.hpp"
 #include "line_editor.hpp"
 #include "pack.hpp"
+#include "query_lexer.hpp"
 #include "sql.hpp"
 #include "tree.hpp"
 
@@ -20,15 +21,19 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 
 namespace sq {
 namespace {
+using query_syntax::binding_name;
+using query_syntax::digit;
+
 constexpr auto usage =
-    R"(Usage: sourcequery [PATH] [-q SQL ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
-                   [--param NAME=VALUE ...] [--format tree|classic]
+    R"(Usage: sq [PATH] [-q SQL|:NAME ...] [--pack FILE] [--jobs N] [--strict] [--status-json]
+          [--param NAME=VALUE ...] [--format tree|classic]
 
 Query a local source directory. PATH defaults to the current directory.
-  -q, --query SQL       Add one statement (repeatable)
+  -q, --query SQL|:NAME  Add one statement, directly or from a text parameter (repeatable)
   --pack FILE           Add statements from a query script
   --jobs N              Run up to N queries in parallel (1–8, default: 1)
   --strict              Fail a batch on incomplete indexing or truncated results
@@ -37,12 +42,10 @@ Query a local source directory. PATH defaults to the current directory.
                         Bind a named value (repeatable)
   --format tree|classic
                         Set TRACE output (default: tree)
-  --help                Show this help
+  -h, --help            Show this help
   --version             Show the program version
 
 Try -q "OVERVIEW" to list files and function signatures, or use .help in the shell.
-A leading -h ADDRESS or -p NUMBER selects the legacy server settings.
-Use --help for the shell and --param NAME=VALUE for named bindings.
 Look up an API offline with -q "DANGEROUS 'strcpy'".
 Find uses of an exact formal parameter with -q "LOCATE ':name'".
 )";
@@ -58,14 +61,14 @@ OVERVIEW SUMMARY
 List files, function names and parameter names, or show totals by language.
 FILE selects an exact index-relative path. LIMIT and OFFSET paginate the rows.
 
-TRACE PARAMETER value [IN value] [FILE value] [TO value] [DEPTH n] [LIMIT n]
+TRACE PARAMETER value [IN value] [FILE value] [TO value]
 Use single-quoted strings or :NAME bindings for values.
 FILE selects the exact index-relative origin path.
-DEPTH 1–16 follows resolved call hops. The local call is hop 1.
+Follows resolved call hops until each branch ends or reaches a cycle.
 With examples/greetings open, run
   TRACE PARAMETER 'name' IN 'greet' TO 'display';
 With examples/forwarding open, run
-  TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js' DEPTH 2;
+  TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
 
 LIFECYCLE FROM path LINE n COLUMN n [SYMBOL value]
           [TO path LINE n COLUMN n [SYMBOL value]] [DEPTH n]
@@ -149,18 +152,6 @@ std::string_view trim(std::string_view text) {
   return first == std::string_view::npos
              ? std::string_view{}
              : text.substr(first, text.find_last_not_of(whitespace) - first + 1);
-}
-
-bool ascii_digit(char ch) { return ch >= '0' && ch <= '9'; }
-
-bool name_start(char ch) {
-  return ch == '_' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
-}
-
-bool parameter_name(std::string_view name) {
-  return !name.empty() && name_start(name.front()) &&
-         std::all_of(name.begin() + 1, name.end(),
-                     [](char ch) { return name_start(ch) || ascii_digit(ch); });
 }
 
 void append_utf8(std::string &text, char32_t code) {
@@ -261,7 +252,7 @@ bool json_number(std::string_view text) {
   std::size_t i = !text.empty() && text.front() == '-' ? 1 : 0;
   const auto digits = [&] {
     const auto start = i;
-    while (i < text.size() && ascii_digit(text[i])) {
+    while (i < text.size() && digit(text[i])) {
       ++i;
     }
     return i != start;
@@ -327,7 +318,7 @@ Value parameter_value(std::string_view raw) {
 void bind(Bindings &bindings, std::string_view assignment) {
   const auto equals = assignment.find('=');
   const auto name = assignment.substr(0, equals);
-  if (equals == std::string_view::npos || !parameter_name(name)) {
+  if (equals == std::string_view::npos || !binding_name(name)) {
     throw std::invalid_argument("expected NAME=VALUE with a valid parameter name");
   }
   bindings.insert_or_assign(std::string(name), parameter_value(assignment.substr(equals + 1)));
@@ -356,9 +347,27 @@ std::size_t parse_jobs(std::string_view value) {
 }
 
 struct QueryInput {
-  std::string_view value;
+  std::string value;
   bool pack_file;
 };
+
+void resolve_inline_query(QueryInput &query, const Bindings &bindings) {
+  const std::string_view value = query.value;
+  if (query.pack_file || value.empty() || value.front() != ':' ||
+      !binding_name(value.substr(1))) {
+    return;
+  }
+  const std::string name(value.substr(1));
+  const auto binding = bindings.find(name);
+  if (binding == bindings.end()) {
+    throw std::invalid_argument("missing --param " + name + "=VALUE for -q " + query.value);
+  }
+  const auto *statement = std::get_if<std::string>(&binding->second);
+  if (statement == nullptr) {
+    throw std::invalid_argument("query parameter " + query.value + " must be text");
+  }
+  query.value = *statement;
+}
 
 struct Options {
   std::filesystem::path path{"."};
@@ -414,7 +423,7 @@ Options parse_options(int argc, char **argv) {
       const std::string_view value = equals == std::string_view::npos ? std::string_view(argv[++i])
                                                                       : argument.substr(equals + 1);
       if (query || pack) {
-        options.queries.push_back({value, pack});
+        options.queries.push_back({std::string(value), pack});
       } else if (format) {
         options.format = parse_format(value);
       } else if (jobs) {
@@ -432,6 +441,9 @@ Options parse_options(int argc, char **argv) {
   }
   if (options.queries.empty() && (options.jobs || options.strict || options.status_json)) {
     throw std::invalid_argument("--jobs, --strict and --status-json require -q or --pack");
+  }
+  for (auto &query : options.queries) {
+    resolve_inline_query(query, options.bindings);
   }
   return options;
 }
@@ -451,101 +463,198 @@ std::vector<PackQuery> expand_queries(const std::vector<QueryInput> &inputs) {
       if (queries.size() == max_pack_queries) {
         throw std::invalid_argument("query batch exceeds 256 statements");
       }
-      queries.push_back({std::string(input.value), {}, 0, {}});
+      queries.push_back({input.value, {}, 0, {}});
     }
   }
   return queries;
 }
 
-std::string display_cell(const Value &value, std::size_t text_limit = detail::display_text_limit) {
+class DisplayCell {
+public:
+  DisplayCell(std::string_view text, std::size_t width) : text_(text), width_(width) {}
+  DisplayCell(std::string &&text, std::size_t width) : text_(std::move(text)), width_(width) {}
+
+  [[nodiscard]] std::string_view view() const {
+    if (const auto *borrowed = std::get_if<std::string_view>(&text_)) {
+      return *borrowed;
+    }
+    return std::get<std::string>(text_);
+  }
+
+  [[nodiscard]] std::size_t width() const { return width_; }
+
+  [[nodiscard]] std::string into_string() && {
+    if (auto *owned = std::get_if<std::string>(&text_)) {
+      return std::move(*owned);
+    }
+    return std::string(view());
+  }
+
+private:
+  std::variant<std::string_view, std::string> text_;
+  std::size_t width_;
+};
+
+DisplayCell render_text(std::string_view text, std::size_t limit) {
+  if (text.empty()) {
+    return {text, 0};
+  }
+
+  // Plain ASCII can be streamed directly from the result. Bound the scan for
+  // truncated cells, since their remaining bytes cannot affect the rendering.
+  const auto prefix = text.substr(0, limit);
+  const auto *const first_special =
+      std::find_if_not(prefix.begin(), prefix.end(), [](unsigned char ch) {
+        return ch >= 0x20 && ch < 0x7f;
+      });
+  auto width = static_cast<std::size_t>(first_special - prefix.begin());
+  if (width == text.size()) {
+    return {text, width};
+  }
+  if (width == limit) {
+    const auto kept = width == 0 ? 0 : width - 1;
+    return {std::string(text.substr(0, kept)) + "…", kept + 1};
+  }
+
+  std::string escaped;
+  std::size_t copied = 0;
+  for (auto index = width; index < text.size();) {
+    const auto rune = utf8_at(text, index);
+    const auto size = std::max<std::size_t>(1, rune.size);
+    const bool needs_escape = rune.size == 0 || is_terminal_control(rune.code);
+    const auto code = rune.size == 0 ? static_cast<unsigned char>(text[index]) : rune.code;
+    const auto part = needs_escape ? escaped_code(code) : std::string{};
+    const auto part_width = needs_escape ? part.size() : 1;
+    const auto remaining = limit - width;
+    if (part_width > remaining || (index + size < text.size() && part_width == remaining)) {
+      escaped.append(text.substr(copied, index - copied));
+      escaped += "…";
+      return {std::move(escaped), width + 1};
+    }
+    if (needs_escape) {
+      escaped.append(text.substr(copied, index - copied));
+      escaped += part;
+      copied = index + size;
+    }
+    width += part_width;
+    index += size;
+  }
+
+  if (copied == 0) {
+    return {text, width};
+  }
+  escaped.append(text.substr(copied));
+  return {std::move(escaped), width};
+}
+
+DisplayCell render_cell(const Value &value, std::size_t text_limit) {
   if (const auto *text = std::get_if<std::string>(&value)) {
-    return detail::display_text(*text, text_limit);
+    return render_text(*text, text_limit);
   }
   if (const auto *integer = std::get_if<std::int64_t>(&value)) {
-    return std::to_string(*integer);
+    auto text = std::to_string(*integer);
+    const auto width = text.size();
+    return {std::move(text), width};
   }
   if (const auto *number = std::get_if<double>(&value)) {
     std::array<char, 64> buffer{};
     const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *number);
-    return {buffer.data(), result.ptr};
+    return {std::string(buffer.data(), result.ptr),
+            static_cast<std::size_t>(result.ptr - buffer.data())};
   }
   if (const auto *blob = std::get_if<Blob>(&value)) {
     constexpr std::string_view digits = "0123456789abcdef";
     constexpr std::size_t byte_limit = 58;
+    const auto bytes = std::min(blob->size(), byte_limit);
+    const bool truncated = blob->size() > byte_limit;
+    const auto width = 3 + bytes * 2 + static_cast<std::size_t>(truncated);
     std::string text = "X'";
-    for (std::size_t i = 0; i < std::min(blob->size(), byte_limit); ++i) {
+    text.reserve(width + (truncated ? 2 : 0)); // The ellipsis occupies three bytes.
+    for (std::size_t i = 0; i < bytes; ++i) {
       const auto byte = (*blob)[i];
       text += digits[byte >> 4];
       text += digits[byte & 0xf];
     }
-    return text + (blob->size() > byte_limit ? "…'" : "'");
+    text += truncated ? "…'" : "'";
+    return {std::move(text), width};
   }
-  return "NULL";
+  return {std::string_view("NULL"), 4};
 }
 
-std::size_t display_width(std::string_view cell) {
-  return static_cast<std::size_t>(
-      std::count_if(cell.begin(), cell.end(), [](unsigned char c) { return (c & 0xc0) != 0x80; }));
+std::string display_cell(const Value &value) {
+  return render_cell(value, detail::display_text_limit).into_string();
 }
 
 void print_table(std::ostream &output, const Result &result) {
   if (result.columns.empty()) {
     return;
   }
-  std::vector<Names> display(1);
-  for (const auto &column : result.columns) {
-    display.front().push_back(detail::display_text(column));
+  const auto columns = result.columns.size();
+  std::vector<std::size_t> widths(columns);
+  std::vector<DisplayCell> cells;
+  cells.reserve(columns * (result.rows.size() + 1));
+  const auto add = [&](DisplayCell cell, std::size_t col) {
+    const auto width = std::min(cell.width(), detail::display_text_limit);
+    widths[col] = std::max(widths[col], width);
+    cells.push_back(std::move(cell));
+  };
+
+  for (std::size_t col = 0; col < columns; ++col) {
+    add(render_text(result.columns[col], detail::display_text_limit), col);
   }
   const auto text_limit = result.full_text ? std::numeric_limits<std::size_t>::max()
                                            : detail::display_text_limit;
   for (const auto &row : result.rows) {
-    auto &cells = display.emplace_back();
-    for (const auto &value : row) {
-      cells.push_back(display_cell(value, text_limit));
+    for (std::size_t col = 0; col < row.size(); ++col) {
+      add(render_cell(row[col], text_limit), col);
     }
   }
-  std::vector<std::size_t> widths(result.columns.size());
-  for (const auto &row : display) {
-    for (std::size_t col = 0; col < row.size(); ++col) {
-      const auto width = std::min(display_width(row[col]), detail::display_text_limit);
-      widths[col] = std::max(widths[col], width);
-    }
-  }
-  const auto write_row = [&](const Names &row) {
-    for (std::size_t col = 0; col < row.size(); ++col) {
-      output << row[col];
-      if (col + 1 != row.size()) {
-        // A long value can extend past the column without padding every other row to match it.
-        const auto width = std::min(display_width(row[col]), widths[col]);
-        output << std::string(widths[col] - width + 2, ' ');
+
+  std::string line;
+  std::size_t next = 0;
+  const auto write_row = [&](std::size_t size) {
+    line.clear();
+    for (std::size_t col = 0; col < size; ++col) {
+      const auto &cell = cells[next++];
+      line.append(cell.view());
+      if (col + 1 != size) {
+        // A long value can extend past the column without widening other rows.
+        line.append(widths[col] - std::min(cell.width(), widths[col]) + 2, ' ');
       }
     }
-    output << '\n';
+    line += '\n';
+    output << line;
   };
-  write_row(display.front());
-  Names ruler;
-  for (const auto width : widths) {
-    ruler.emplace_back(width, '-');
+
+  write_row(columns);
+  line.clear();
+  for (std::size_t col = 0; col < columns; ++col) {
+    if (col != 0) {
+      line += "  ";
+    }
+    line.append(widths[col], '-');
   }
-  write_row(ruler);
-  for (std::size_t i = 1; i < display.size(); ++i) {
-    write_row(display[i]);
+  line += '\n';
+  output << line;
+  for (const auto &row : result.rows) {
+    write_row(row.size());
   }
 }
 
 void print_breadcrumbs(std::ostream &output, std::string_view breadcrumbs) {
-  const auto text = detail::display_text(breadcrumbs, std::numeric_limits<std::size_t>::max());
+  const auto rendered = render_text(breadcrumbs, std::numeric_limits<std::size_t>::max());
+  const auto text = rendered.view();
   output << "  Breadcrumbs  ";
-  if (display_width(text) <= 85) {
+  if (rendered.width() <= 85) {
     output << text << '\n';
     return;
   }
   std::size_t start = 0;
-  for (auto end = text.find(" -> "); end != std::string::npos; end = text.find(" -> ", start)) {
-    output << std::string_view(text).substr(start, end - start) << "\n               -> ";
+  for (auto end = text.find(" -> "); end != std::string_view::npos; end = text.find(" -> ", start)) {
+    output << text.substr(start, end - start) << "\n               -> ";
     start = end + 4;
   }
-  output << std::string_view(text).substr(start) << '\n';
+  output << text.substr(start) << '\n';
 }
 
 void print_hops(std::ostream &output, const Result &result) {
@@ -591,13 +700,22 @@ void print_truncation(std::ostream &errors, const Result &result, std::string_vi
 }
 
 void print_result(std::ostream &output, std::ostream &errors, const Result &result,
-                  TraceFormat format, std::string_view label = {}) {
+                  TraceFormat format, const std::vector<Rule> &rules,
+                  QueryEngine *engine = nullptr, std::string_view label = {}) {
   if (result.trace && format == TraceFormat::tree) {
-    print_tree(output, result);
-  } else if (result.cross_trace) {
-    print_hops(output, result);
+    print_tree(output, result, rules, engine);
   } else {
-    print_table(output, result);
+    if (result.trace) {
+      print_hops(output, result);
+    } else {
+      print_table(output, result);
+    }
+    visit_rule_labels(result, rules, [&](const RuleLabel &annotation) {
+      output << detail::display_text(annotation.path) << ':' << annotation.line << ':'
+             << annotation.column << ' ';
+      print_rule_label(output, annotation);
+      output << '\n';
+    });
   }
   print_truncation(errors, result, label);
 }
@@ -624,7 +742,7 @@ std::string json_string(std::string_view text) {
 }
 
 void print_status_json(std::ostream &output, std::size_t index, const PackQuery &query,
-                       const PackOutcome &outcome) {
+                       const PackOutcome &outcome, const std::vector<Rule> &rules) {
   output << R"({"type":"query","id":)" << json_string(pack_query_id(query, index)) << R"(,"index":)"
          << index + 1 << R"(,"status":)" << json_string(pack_status_name(pack_status(outcome)));
   if (query.source.empty()) {
@@ -634,6 +752,18 @@ void print_status_json(std::ostream &output, std::size_t index, const PackQuery 
   }
   if (const auto *result = std::get_if<Result>(&outcome)) {
     output << R"(,"rows":)" << result->rows.size();
+    bool first = true;
+    visit_rule_labels(*result, rules, [&](const RuleLabel &label) {
+      output << (first ? R"(,"labels":[)" : ",");
+      first = false;
+      output << R"({"row":)" << label.row + 1 << R"(,"path":)" << json_string(label.path)
+             << R"(,"line":)" << label.line << R"(,"column":)" << label.column
+             << R"(,"rule":)" << json_string(label.name) << R"(,"message":)"
+             << json_string(label.message) << '}';
+    });
+    if (!first) {
+      output << ']';
+    }
   } else {
     output << R"(,"rows":null,"error":)" << json_string(std::get<std::string>(outcome));
   }
@@ -653,11 +783,12 @@ std::string query_label(std::size_t index, const PackQuery &query) {
 }
 
 void print_pack_outcome(std::ostream &output, std::ostream &errors, const Options &options,
-                        std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
+                        std::size_t index, const PackQuery &query, const PackOutcome &outcome,
+                        const std::vector<Rule> &rules, QueryEngine &engine) {
   const auto label = query_label(index, query);
   const auto *result = std::get_if<Result>(&outcome);
   if (options.status_json) {
-    print_status_json(output, index, query, outcome);
+    print_status_json(output, index, query, outcome, rules);
     if (result != nullptr) {
       print_truncation(errors, *result, label);
     }
@@ -667,7 +798,7 @@ void print_pack_outcome(std::ostream &output, std::ostream &errors, const Option
     }
     output << "== " << label << " ==\n";
     if (result != nullptr) {
-      print_result(output, errors, *result, options.format, label);
+      print_result(output, errors, *result, options.format, rules, &engine, label);
       output << "Status: " << pack_status_name(pack_status(outcome)) << " (" << result->rows.size()
              << " rows)\n";
     } else {
@@ -682,7 +813,8 @@ void print_pack_outcome(std::ostream &output, std::ostream &errors, const Option
 
 int print_query_pack(QueryEngine &engine, const Options &options,
                      const std::vector<PackQuery> &queries, const PackCoverage &coverage,
-                     std::ostream &output, std::ostream &errors) {
+                     const std::vector<Rule> &rules, std::ostream &output,
+                     std::ostream &errors) {
   const bool complete = pack_coverage_complete(coverage);
   if (options.status_json) {
     output << R"({"type":"coverage","indexed_files":)" << coverage.indexed_files
@@ -701,7 +833,8 @@ int print_query_pack(QueryEngine &engine, const Options &options,
   }
   run_query_pack(engine, options.bindings, queries, options.jobs.value_or(1),
                  [&](std::size_t index, const PackQuery &query, const PackOutcome &outcome) {
-                   print_pack_outcome(output, errors, options, index, query, outcome);
+                   print_pack_outcome(output, errors, options, index, query, outcome, rules,
+                                      engine);
                    const auto status = pack_status(outcome);
                    failed = failed || status == PackStatus::error ||
                             (options.strict && status == PackStatus::truncated);
@@ -713,16 +846,17 @@ int query_pack(const std::filesystem::path &root, const Options &options,
                const std::vector<PackQuery> &queries, std::ostream &output, std::ostream &errors) {
   std::unique_ptr<QueryEngine> engine;
   PackCoverage coverage;
+  std::vector<Rule> rules;
   {
     std::ostringstream discovery;
-    auto files = discover(root, discovery);
+    auto files = discover(root, discovery, &rules);
     const auto warnings = discovery.str();
     errors << warnings;
     coverage = pack_coverage(
         files, static_cast<std::size_t>(std::count(warnings.begin(), warnings.end(), '\n')));
     engine = std::make_unique<QueryEngine>(std::move(files));
   }
-  return print_query_pack(*engine, options, queries, coverage, output, errors);
+  return print_query_pack(*engine, options, queries, coverage, rules, output, errors);
 }
 
 bool empty_sql(std::string_view text) {
@@ -769,7 +903,7 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
     for (const auto &[name, value] : bindings) {
       output << name << " = " << display_cell(value) << '\n';
     }
-  } else if (command == ".unset" && parameter_name(arguments)) {
+  } else if (command == ".unset" && binding_name(arguments)) {
     bindings.erase(std::string(arguments));
   } else {
     throw std::invalid_argument("unknown or malformed shell command. Enter .help for commands.");
@@ -777,18 +911,81 @@ bool handle_command(Bindings &bindings, TraceFormat &format, std::string_view li
   return false;
 }
 
+// Repeating a navigation command against the same immutable index can reuse
+// its rendered answer, including rule labels. Keep only small, complete
+// responses. Larger results stream out in chunks without retaining a copy.
+class ShellReplies : private std::streambuf {
+public:
+  explicit ShellReplies(std::ostream &output) : output_(output) {}
+
+  void clear() {
+    for (auto &entry : entries_) {
+      entry.first.clear();
+      entry.second.clear();
+    }
+  }
+
+  bool replay(std::string_view sql) {
+    for (const auto &[key, text] : entries_) {
+      if (sql == key) {
+        output_ << text;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void render(std::string_view sql, const Result &result, std::ostream &errors,
+              TraceFormat format, const std::vector<Rule> &rules, QueryEngine &engine) {
+    if (result.truncated || sql.size() > 2048 ||
+        (result.builtin == Builtin::none &&
+         !query_syntax::keyword(query_syntax::Lexer(sql).next(), "OVERVIEW"))) {
+      print_result(output_, errors, result, format, rules, &engine);
+      return;
+    }
+    streamed_ = false;
+    reset_buffer();
+    std::ostream buffer(this);
+    print_result(buffer, errors, result, format, rules, &engine);
+    const std::string_view text(pbase(), static_cast<std::size_t>(pptr() - pbase()));
+    output_ << text;
+    if (!streamed_ && buffer && output_) {
+      entries_[next_] = {std::string(sql), std::string(text)};
+      next_ = (next_ + 1) % entries_.size();
+    }
+  }
+
+private:
+  void reset_buffer() { setp(storage_.data(), storage_.data() + storage_.size()); }
+
+  int_type overflow(int_type value) override {
+    streamed_ = true;
+    output_.write(pbase(), pptr() - pbase());
+    reset_buffer();
+    return traits_type::eq_int_type(value, traits_type::eof()) ? traits_type::not_eof(value)
+                                                              : sputc(traits_type::to_char_type(value));
+  }
+
+  std::ostream &output_;
+  std::array<char, 32 * 1024> storage_;
+  std::array<std::pair<std::string, std::string>, 4> entries_;
+  std::size_t next_ = 0;
+  bool streamed_ = false;
+};
+
 int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root,
-          Bindings &bindings, TraceFormat format, std::istream &input, std::ostream &output,
-          std::ostream &errors, bool interactive, LineEditor *editor) {
+          Bindings &bindings, TraceFormat format, std::vector<Rule> rules, std::istream &input,
+          std::ostream &output, std::ostream &errors, bool interactive, LineEditor *editor) {
   bool failed = false;
   const auto fail = [&](std::string_view message) {
     detail::diagnostic(errors, "error", message);
     failed = true;
   };
+  ShellReplies replies(output);
   const auto execute = [&](std::string_view sql) {
-    if (!empty_sql(sql)) {
+    if (!empty_sql(sql) && !replies.replay(sql)) {
       try {
-        print_result(output, errors, engine->query(sql, bindings), format);
+        replies.render(sql, engine->query(sql, bindings), errors, format, rules, *engine);
       } catch (const QueryError &error) {
         fail(error.what());
       }
@@ -857,10 +1054,15 @@ int shell(std::unique_ptr<QueryEngine> engine, const std::filesystem::path &root
       editor->remember(line);
     }
     if (pending.empty() && !trimmed.empty() && trimmed.front() == '.') {
+      // Commands can change the format, named bindings, rules or index.
+      replies.clear();
       if (trimmed == ".reload") {
         try {
-          auto replacement = std::make_unique<QueryEngine>(discover(root, errors));
+          std::vector<Rule> replacement_rules;
+          auto replacement =
+              std::make_unique<QueryEngine>(discover(root, errors, &replacement_rules));
           engine.swap(replacement);
+          rules.swap(replacement_rules);
         } catch (const std::exception &error) {
           fail("could not reload index: " + std::string(error.what()));
           continue;
@@ -919,27 +1121,7 @@ bool safe_terminal_text(std::string_view text) {
 }
 
 std::string display_text(std::string_view text, std::size_t limit) {
-  std::string result;
-  std::size_t width = 0;
-  for (std::size_t i = 0; i < text.size();) {
-    const auto rune = utf8_at(text, i);
-    const auto size = std::max<std::size_t>(1, rune.size);
-    const auto part =
-        rune.size == 0 || is_terminal_control(rune.code)
-            ? escaped_code(rune.size == 0 ? static_cast<unsigned char>(text[i]) : rune.code)
-            : std::string(text.substr(i, size));
-    const auto part_width = display_width(part);
-    const auto remaining = limit - width;
-    if (remaining == 0 || part_width > remaining ||
-        (i + size < text.size() && part_width == remaining)) {
-      result += "…";
-      break;
-    }
-    result += part;
-    width += part_width;
-    i += size;
-  }
-  return result;
+  return render_text(text, limit).into_string();
 }
 
 void diagnostic(std::ostream &errors, std::string_view level, std::string_view message) {
@@ -961,7 +1143,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.1.1\n";
+    output << "sourcequery 0.2\n";
     return 0;
   }
   try {
@@ -969,12 +1151,12 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
                             !options.strict && !options.status_json;
     const auto queries = standalone ? std::vector<PackQuery>{} : expand_queries(options.queries);
     if (standalone) {
-      const auto query = options.queries.front().value;
-      if (!detail::valid_utf8(query)) {
-        throw QueryError("query must be valid UTF-8");
+      const auto &query = options.queries.front().value;
+      if (!detail::valid_utf8(query) || query.find('\0') != std::string::npos) {
+        throw QueryError("query must be valid UTF-8 without NUL bytes");
       }
       if (const auto answer = QueryEngine::reference(query, options.bindings)) {
-        print_result(output, errors, *answer, options.format);
+        print_result(output, errors, *answer, options.format, {});
         return 0;
       }
     }
@@ -982,14 +1164,15 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     if (!queries.empty()) {
       return query_pack(root, options, queries, output, errors);
     }
-    auto engine = std::make_unique<QueryEngine>(discover(root, errors));
+    std::vector<Rule> rules;
+    auto engine = std::make_unique<QueryEngine>(discover(root, errors, &rules));
     if (standalone) {
       print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
-                   options.format);
+                   options.format, rules, engine.get());
       return 0;
     }
-    return shell(std::move(engine), root, options.bindings, options.format, input, output, errors,
-                 interactive, editor);
+    return shell(std::move(engine), root, options.bindings, options.format, std::move(rules), input,
+                 output, errors, interactive, editor);
   } catch (const std::exception &error) {
     detail::diagnostic(errors, "error", error.what());
     return 1;

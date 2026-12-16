@@ -1,12 +1,16 @@
 #include "flow.hpp"
+#include "csharp.hpp"
+#include "java.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -17,7 +21,7 @@ namespace {
 using Origins = std::map<int, std::size_t>;
 
 struct Alias {
-  std::string_view name;
+  const Assignment *assignment;
   std::size_t previous;
   std::size_t length;
 };
@@ -37,7 +41,7 @@ public:
     }
   }
 
-  Origins origins(const Names &names, std::size_t offset, std::string_view target = {}) {
+  Origins origins(const Identifiers &names, std::size_t offset, const Assignment *target = nullptr) {
     Origins result;
     for (const auto &name : names) {
       const auto *binding = lookup(name, offset);
@@ -46,8 +50,9 @@ public:
       }
       for (const auto &[position, alias] : binding->origins) {
         const std::string_view previous_name =
-            alias == 0 ? parameters_.at(position)->name : aliases_[alias].name;
-        const bool renamed = !target.empty() && target != previous_name;
+            alias == 0 ? parameters_.at(position)->name : aliases_[alias].assignment->name;
+        const bool renamed = target != nullptr && !target->name.empty() &&
+                             target->name != previous_name;
         const auto length = aliases_[alias].length + static_cast<std::size_t>(renamed);
         const auto old = result.find(position);
         if (old != result.end() && aliases_[old->second].length <= length) {
@@ -73,21 +78,27 @@ public:
     }
   }
 
-  Flow make_flow(int position, const Argument &argument, std::size_t alias) const {
-    return {parameter(position), &argument, alias_names(alias)};
+  void alias_assignments(std::size_t alias, std::vector<const Assignment *> &assignments) const {
+    assignments.resize(aliases_[alias].length);
+    for (auto item = assignments.rbegin(); item != assignments.rend(); ++item) {
+      const auto &step = aliases_[alias];
+      *item = step.assignment;
+      alias = step.previous;
+    }
   }
 
   Parameter const *parameter(int position) const { return parameters_.at(position); }
 
-  Names alias_names(std::size_t alias) const {
-    Names via;
-    via.reserve(aliases_[alias].length);
-    while (alias != 0) {
-      via.emplace_back(aliases_[alias].name);
-      alias = aliases_[alias].previous;
+  void save_aliases(Function &function, std::uint32_t last) const {
+    const auto base = function.parameter_use_aliases.size();
+    function.parameter_use_aliases.reserve(base + last);
+    for (std::size_t id = 1; id <= last; ++id) {
+      const auto &alias = aliases_[id];
+      const auto index = alias.assignment - function.assignments.data();
+      const auto previous = alias.previous == 0 ? 0 : base + alias.previous;
+      function.parameter_use_aliases.push_back(
+          {static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(previous)});
     }
-    std::reverse(via.begin(), via.end());
-    return via;
   }
 
   const Binding *lookup(std::string_view name, std::size_t offset) {
@@ -109,7 +120,7 @@ private:
 
   std::unordered_map<int, const Parameter *> parameters_;
   std::unordered_map<std::string_view, std::vector<Binding>> bindings_;
-  std::vector<Alias> aliases_{{{}, 0, 0}};
+  std::vector<Alias> aliases_{{nullptr, 0, 0}};
 };
 
 class AssignmentWalk {
@@ -119,6 +130,11 @@ public:
       : bindings(function.parameters) {
     assignments_.reserve(function.assignments.size() + shadow_declarations.size());
     for (const auto &shadow : shadow_declarations) {
+      // Shadow declarations hide names but cannot supply a value. Alias steps
+      // must always refer to the function's own assignments.
+      if (!shadow.identifiers.empty()) {
+        throw std::invalid_argument("Shadow declarations cannot have value references.");
+      }
       assignments_.push_back(&shadow);
     }
     for (const auto &assignment : function.assignments) {
@@ -136,7 +152,7 @@ public:
       std::vector<std::pair<const Assignment *, Origins>> updates;
       while (next_ < assignments_.size() && assignments_[next_]->offset == assignment_offset) {
         const auto *assignment = assignments_[next_++];
-        auto origins = bindings.origins(assignment->identifiers, assignment_offset, assignment->name);
+        auto origins = bindings.origins(assignment->identifiers, assignment_offset, assignment);
         updates.emplace_back(assignment, std::move(origins));
       }
       for (auto &[assignment, origins] : updates) {
@@ -260,19 +276,14 @@ template <class Map, class Key> typename Map::mapped_type find(const Map &index,
   return entry == index.end() ? typename Map::mapped_type{} : entry->second;
 }
 
-struct Resolution {
-  const Function *function = nullptr;
-  const char *status = "unresolved";
-};
+constexpr CallResolution ambiguous{nullptr, "ambiguous"};
+constexpr CallResolution unsupported{nullptr, "unsupported"};
 
-constexpr Resolution ambiguous{nullptr, "ambiguous"};
-constexpr Resolution unsupported{nullptr, "unsupported"};
-
-Resolution resolve_match(Candidates<Function> candidates) {
+CallResolution resolve_match(Candidates<Function> candidates) {
   if (candidates.ambiguous) {
     return ambiguous;
   }
-  return candidates.value == nullptr ? Resolution{} : Resolution{candidates.value, "resolved"};
+  return candidates.value == nullptr ? CallResolution{} : CallResolution{candidates.value, "resolved"};
 }
 
 struct Location {
@@ -316,28 +327,49 @@ Location rust_location(const fs::path &path, const RustRoots &roots) {
 
 class Resolver {
 public:
-  explicit Resolver(const std::vector<SourceFile> &files) {
+  explicit Resolver(const std::vector<SourceFile> &files) : java_(files), csharp_(files) {
     RustRoots rust_roots;
     for (const auto &file : files) {
-      const fs::path path(repository_path(file.path));
-      if (file.language == "rust" && rust_crate_root(path)) {
-        rust_roots[path.parent_path()].push_back(path);
+      if (ecmascript(file.language)) {
+        files_.emplace(repository_path(file.path), &file);
+      } else if (file.language == "rust") {
+        const fs::path path(repository_path(file.path));
+        if (rust_crate_root(path)) {
+          rust_roots[path.parent_path()].push_back(path);
+        }
       }
-      files_.emplace(path.generic_string(), &file);
     }
     for (const auto &file : files) {
       index(file, rust_roots);
     }
   }
 
-  [[nodiscard]] Resolution resolve(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
-    if (!call.supported) {
+    if (source.language == "java") {
+      const auto names = name_parts(call.callee, ".");
+      if (!call.supported || names.empty()) {
+        return unsupported;
+      }
+      return java_.resolve(source, caller, call, names);
+    }
+    if (source.language == "csharp") {
+      return csharp_.resolve(caller, call);
+    }
+    return resolve(source, caller, call.callee, call.supported);
+  }
+
+  [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
+                                   std::string_view callee, bool supported) const {
+    if (!supported) {
       return unsupported;
     }
-    auto callee = trim(call.callee);
+    callee = trim(callee);
     while (callee.size() >= 2 && callee.front() == '(' && callee.back() == ')') {
       callee = trim(callee.substr(1, callee.size() - 2));
+    }
+    if (source.language == "ruby") {
+      return resolve_ruby(source, caller, callee);
     }
     auto names =
         name_parts(callee, c_family(source.language) || source.language == "rust" ? "::" : ".");
@@ -365,31 +397,46 @@ private:
   using Visited = std::set<Symbols>;
 
   void index(const SourceFile &file, const RustRoots &rust_roots) {
-    const fs::path path(repository_path(file.path));
+    if (file.language == "java" || file.language == "csharp") {
+      return;
+    }
     Location location;
     if (file.language == "rust") {
-      location = rust_location(path, rust_roots);
+      location = rust_location(repository_path(file.path), rust_roots);
     } else if (file.language == "go") {
-      location.group = directory(path);
+      location.group = directory(repository_path(file.path));
       if (!file.package.empty()) {
         location.prefix.push_back(file.package);
         go_packages_[location.group].insert(file.package);
       }
-    } else if (file.language == "python" && path.extension() == ".py") {
-      auto module = path_parts(path.stem() == "__init__" ? path.parent_path()
-                                                         : fs::path(path).replace_extension());
-      add_candidate(python_modules_[module], &file);
-      if (!module.empty() && module.front() == "src") {
-        module.erase(module.begin());
-        add_candidate(python_src_modules_[module], &file);
+    } else if (file.language == "python") {
+      const fs::path path(repository_path(file.path));
+      if (path.extension() == ".py") {
+        auto module = path_parts(path.stem() == "__init__" ? path.parent_path()
+                                                           : fs::path(path).replace_extension());
+        add_candidate(python_modules_[module], &file);
+        if (!module.empty() && module.front() == "src") {
+          module.erase(module.begin());
+          add_candidate(python_src_modules_[module], &file);
+        }
       }
     }
-    locations_.emplace(&file, location);
+    if (file.language == "rust" || file.language == "go") {
+      locations_.emplace(&file, location);
+    }
     for (const auto &binding : file.imports) {
       add_candidate(imports_[{file.path, binding.local}], &binding);
     }
     for (const auto &function : file.functions) {
       if (!function.eligible) {
+        continue;
+      }
+      if (file.language == "ruby") {
+        if (function.scope.empty()) {
+          add_candidate(local_[{file.path, function.name}], &function);
+        } else {
+          add_candidate(shared_[{file.language, {}, function.scope + function.name}], &function);
+        }
         continue;
       }
       auto scope = location.prefix;
@@ -423,7 +470,45 @@ private:
     return shared;
   }
 
-  [[nodiscard]] Resolution resolve_c(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve_ruby(const SourceFile &source, const Function &caller,
+                                        std::string_view callee) const {
+    const auto scoped = [&](const std::string &name) {
+      return find(shared_, Shared{source.language, {}, name});
+    };
+    const auto dot = callee.rfind('.');
+    const auto colon = callee.rfind("::");
+    const auto separator = dot != std::string_view::npos ? dot : colon;
+    if (separator == std::string_view::npos) {
+      return resolve_match(caller.scope.empty()
+                               ? find(local_, Symbols{source.path, std::string(callee)})
+                               : scoped(caller.scope + std::string(callee)));
+    }
+    auto receiver = trim(callee.substr(0, separator));
+    if (dot != std::string_view::npos && !receiver.empty() && receiver.back() == '&') {
+      receiver = trim(receiver.substr(0, receiver.size() - 1));
+    }
+    const auto name = std::string(trim(callee.substr(separator + (dot == separator ? 1 : 2))));
+    if (receiver == "self") {
+      return resolve_match(caller.scope.empty() ? find(local_, Symbols{source.path, name})
+                                                : scoped(caller.scope + name));
+    }
+    auto owner = name_parts(receiver, "::");
+    if (owner.empty()) {
+      return unsupported;
+    }
+    const auto key = qualified({}, owner) + "." + name;
+    auto matches = scoped(key);
+    if (!owner.front().empty() && !caller.scope.empty()) {
+      const auto local = scoped(caller.scope.substr(0, caller.scope.size() - 1) + "::" + key);
+      if (local.value != nullptr) {
+        add_candidate(matches, local.value);
+        matches.ambiguous = matches.ambiguous || local.ambiguous;
+      }
+    }
+    return resolve_match(matches);
+  }
+
+  [[nodiscard]] CallResolution resolve_c(const SourceFile &source, const Function &caller,
                                      Names names) const {
     if (names.front().empty()) {
       names.erase(names.begin());
@@ -439,7 +524,7 @@ private:
     }
   }
 
-  [[nodiscard]] Resolution resolve_rust(const SourceFile &source, const Function &caller,
+  [[nodiscard]] CallResolution resolve_rust(const SourceFile &source, const Function &caller,
                                         Names names) const {
     const auto scope = name_parts(caller.scope, "::");
     const auto &location = locations_.at(&source);
@@ -486,7 +571,7 @@ private:
     return resolve_match(lookup(source, location.group, name));
   }
 
-  [[nodiscard]] Resolution resolve_go(const SourceFile &source, const Names &names) const {
+  [[nodiscard]] CallResolution resolve_go(const SourceFile &source, const Names &names) const {
     const auto &location = locations_.at(&source);
     if (names.size() == 1) {
       const auto name = qualified(location.prefix, names);
@@ -588,28 +673,43 @@ private:
     return paths;
   }
 
-  [[nodiscard]] Resolution from_module(const SourceFile &source, const std::string &specifier,
+  [[nodiscard]] CallResolution from_module(const SourceFile &source, const std::string &specifier,
                                        const Names &names, Visited visited) const {
-    const auto paths = source.language == "python" ? python_module(source, specifier)
-                                                   : js_module(source, specifier);
+    const auto paths = python_module(source, specifier);
     if (paths.ambiguous) {
       return ambiguous;
     }
     if (paths.value == nullptr) {
       return {};
     }
-    if (source.language == "python") {
-      return resolve_script(*paths.value, names, std::move(visited));
-    }
-    return names.size() == 1
-               ? resolve_match(find(exports_, Symbols{paths.value->path, names.front()}))
-               : unsupported;
+    return resolve_script(*paths.value, names, std::move(visited));
   }
 
-  [[nodiscard]] Resolution resolve_script(const SourceFile &source, const Names &names,
+  [[nodiscard]] CallResolution from_js_import(const SourceFile &source, const Import &binding,
+                                          const Names &names) const {
+    const auto [entry, inserted] = js_modules_.try_emplace(&binding);
+    if (inserted) {
+      entry->second = js_module(source, binding.module);
+    }
+    const auto paths = entry->second;
+    if (paths.ambiguous) {
+      return ambiguous;
+    }
+    if (paths.value == nullptr) {
+      return {};
+    }
+    const auto count = names.size() - 1 + static_cast<std::size_t>(!binding.member.empty());
+    if (count != 1) {
+      return unsupported;
+    }
+    const auto &name = binding.member.empty() ? names.back() : binding.member;
+    return resolve_match(find(exports_, Symbols{paths.value->path, name}));
+  }
+
+  [[nodiscard]] CallResolution resolve_script(const SourceFile &source, const Names &names,
                                           Visited visited) const {
     const Symbols symbol{source.path, names.front()};
-    if (visited.size() >= 64 || !visited.insert(symbol).second) {
+    if (visited.size() >= 64) {
       return unsupported;
     }
     const auto local = find(local_, symbol);
@@ -622,9 +722,16 @@ private:
       return names.size() == 1 ? resolve_match(local) : unsupported;
     }
     if (import.value == nullptr) {
-      return names.size() == 1 ? Resolution{} : unsupported;
+      return names.size() == 1 ? CallResolution{} : unsupported;
     }
     const auto &binding = *import.value;
+    if (ecmascript(source.language)) {
+      return names.size() == 1 && binding.member.empty() ? unsupported
+                                                         : from_js_import(source, binding, names);
+    }
+    if (!visited.insert(symbol).second) {
+      return unsupported;
+    }
     Names rest(names.begin() + 1, names.end());
     if (binding.member.empty()) {
       if (source.language == "python") {
@@ -658,6 +765,8 @@ private:
     return from_module(source, binding.module, rest, std::move(visited));
   }
 
+  JavaResolver java_;
+  CSharpResolver csharp_;
   std::map<std::string, const SourceFile *> files_;
   std::map<const SourceFile *, Location> locations_;
   std::map<Names, Candidates<SourceFile>> python_modules_, python_src_modules_;
@@ -665,16 +774,21 @@ private:
   std::map<Symbols, Candidates<Function>> local_, exports_;
   std::map<Symbols, Candidates<Import>> imports_;
   std::map<Shared, Candidates<Function>> shared_;
+  // Resolve a relative module path once per binding, including misses.
+  mutable std::unordered_map<const Import *, Candidates<SourceFile>> js_modules_;
 };
 
 class Signature {
 public:
-  Signature(const Function &target, bool python) : python_(python) {
+  Signature(const Function &target, std::string_view language)
+      : ruby_(language == "ruby"), count_positional_(ruby_ || language == "python"),
+        named_(count_positional_ || language == "csharp") {
     for (const auto &parameter : target.parameters) {
-      if (parameter.kind == "positional" || parameter.kind == "positional_only") {
+      if (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::positional_only) {
         positional_.emplace(parameter.position, &parameter);
       }
-      if (python && (parameter.kind == "positional" || parameter.kind == "keyword_only")) {
+      if (named_ &&
+          (parameter.kind == BindingKind::positional || parameter.kind == BindingKind::keyword_only)) {
         keywords_.emplace(parameter.name, &parameter);
       }
     }
@@ -684,23 +798,29 @@ public:
     std::vector<const Parameter *> parameters;
     parameters.reserve(call.arguments.size());
     std::unordered_map<const Parameter *, int> supplied;
+    // An expanded Ruby hash may replace a written keyword argument.
+    const bool expanded_keywords = ruby_ && std::any_of(
+        call.arguments.begin(), call.arguments.end(), [](const Argument &argument) {
+          return argument.kind == BindingKind::variadic_keyword ||
+                 (argument.kind == BindingKind::variadic_positional && argument.text == "...");
+        });
     bool expanded = false;
     int position = 0;
     for (const auto &argument : call.arguments) {
       const Parameter *parameter = nullptr;
-      if (python_ && argument.kind == "keyword") {
-        parameter = find(keywords_, argument.keyword);
-      } else if (argument.kind == "variadic_positional") {
+      if (named_ && !expanded_keywords && argument.kind == BindingKind::keyword) {
+        parameter = find(keywords_, argument_keyword(argument));
+      } else if (argument.kind == BindingKind::variadic_positional) {
         expanded = true;
-      } else if (argument.kind == "positional" && !expanded) {
-        parameter = find(positional_, python_ ? ++position : argument.position);
+      } else if (argument.kind == BindingKind::positional && !expanded) {
+        parameter = find(positional_, count_positional_ ? ++position : argument.position);
       }
-      if (parameter != nullptr && python_) {
+      if (parameter != nullptr && named_) {
         ++supplied[parameter];
       }
       parameters.push_back(parameter);
     }
-    if (python_) {
+    if (named_) {
       for (auto &parameter : parameters) {
         if (parameter != nullptr && supplied[parameter] > 1) {
           parameter = nullptr;
@@ -711,15 +831,15 @@ public:
   }
 
 private:
-  bool python_;
+  bool ruby_, count_positional_, named_;
   std::unordered_map<int, const Parameter *> positional_;
   std::unordered_map<std::string_view, const Parameter *> keywords_;
 };
 } // namespace
 
-std::vector<Flow> flows(const Function &function) {
+void visit_flows(const Function &function, const FlowVisitor &visit) {
   if (function.parameters.empty() || function.calls.empty()) {
-    return {};
+    return;
   }
   std::vector<const Argument *> arguments;
   for (const auto &call : function.calls) {
@@ -732,14 +852,28 @@ std::vector<Flow> flows(const Function &function) {
   });
 
   AssignmentWalk walk(function);
-  std::vector<Flow> result;
+  std::vector<const Assignment *> assignments;
   for (const auto *argument : arguments) {
     walk.advance(argument->offset);
     for (const auto &[position, alias] :
          walk.bindings.origins(argument->identifiers, argument->offset)) {
-      result.push_back(walk.bindings.make_flow(position, *argument, alias));
+      walk.bindings.alias_assignments(alias, assignments);
+      visit(*walk.bindings.parameter(position), *argument, assignments);
     }
   }
+}
+
+std::vector<Flow> flows(const Function &function) {
+  std::vector<Flow> result;
+  visit_flows(function, [&](const Parameter &parameter, const Argument &argument,
+                            const std::vector<const Assignment *> &assignments) {
+    Names via;
+    via.reserve(assignments.size());
+    for (const auto *assignment : assignments) {
+      via.push_back(assignment->name);
+    }
+    result.push_back({&parameter, &argument, std::move(via)});
+  });
   return result;
 }
 
@@ -751,8 +885,19 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
   AssignmentWalk walk(function, shadow_declarations);
   // Call ranges are in source order, with outer calls preceding nested calls
   // at the same offset. The innermost call owns references in its arguments.
-  std::vector<std::size_t> enclosing_calls;
+  struct EnclosingCall {
+    std::size_t index;
+    std::uint32_t prior_arguments;
+  };
+  std::vector<EnclosingCall> enclosing_calls;
+  // Each walk numbers aliases from one. Preserve earlier IDs when callers
+  // append another batch of reference sites to the same function.
+  const auto alias_base = function.parameter_use_aliases.size();
+  std::uint32_t last_alias = 0;
   std::size_t next_call = 0;
+  // The parser limits source files to fewer than INT_MAX bytes, and each
+  // recorded argument occupies source bytes in the file.
+  std::uint32_t argument_count = 0;
   for (const auto &reference : references) {
     walk.advance(reference.offset);
     const auto *binding = walk.bindings.lookup(reference.name, reference.offset);
@@ -760,19 +905,21 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
       continue;
     }
     while (!enclosing_calls.empty() &&
-           function.calls[enclosing_calls.back()].end_offset <= reference.offset) {
+           function.calls[enclosing_calls.back().index].end_offset <= reference.offset) {
       enclosing_calls.pop_back();
     }
     while (next_call < function.calls.size() && function.calls[next_call].offset <= reference.offset) {
-      if (function.calls[next_call].end_offset > reference.offset) {
-        enclosing_calls.push_back(next_call);
+      const auto &call = function.calls[next_call];
+      if (call.end_offset > reference.offset) {
+        enclosing_calls.push_back({next_call, argument_count});
       }
+      argument_count += static_cast<std::uint32_t>(call.arguments.size());
       ++next_call;
     }
-    std::optional<ArgumentSite> site;
+    std::uint32_t site = 0;
     if (!enclosing_calls.empty()) {
-      const auto call_index = enclosing_calls.back();
-      const auto &arguments = function.calls[call_index].arguments;
+      const auto &call = enclosing_calls.back();
+      const auto &arguments = function.calls[call.index].arguments;
       const auto next = std::upper_bound(arguments.begin(), arguments.end(), reference.offset,
                                          [](std::size_t offset, const Argument &argument) {
                                            return offset < argument.offset;
@@ -780,14 +927,20 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
       if (next != arguments.begin()) {
         const auto argument = std::prev(next);
         if (reference.offset - argument->offset < argument->text.size()) {
-          site = ArgumentSite{call_index, static_cast<std::size_t>(argument - arguments.begin())};
+          site = call.prior_arguments + 1 +
+                 static_cast<std::uint32_t>(argument - arguments.begin());
         }
       }
     }
     const auto append = [&](int position, std::size_t alias) {
       const auto index = walk.bindings.parameter(position) - function.parameters.data();
-      function.parameter_uses.push_back({static_cast<std::size_t>(index), reference.line,
-                                         reference.column, site, walk.bindings.alias_names(alias)});
+      if (alias > std::numeric_limits<std::uint32_t>::max() - alias_base) {
+        throw std::length_error("Too many parameter-use alias paths in one function.");
+      }
+      const auto alias_index = static_cast<std::uint32_t>(alias == 0 ? 0 : alias_base + alias);
+      last_alias = std::max(last_alias, static_cast<std::uint32_t>(alias));
+      function.parameter_uses.push_back({static_cast<std::uint32_t>(index), reference.line,
+                                         reference.column, site, alias_index});
     };
     if (binding->formal != 0) {
       append(binding->formal, 0);
@@ -798,6 +951,7 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
       }
     }
   }
+  walk.bindings.save_aliases(function, last_alias);
 }
 
 void visit_links(const std::vector<SourceFile> &files,
@@ -825,7 +979,7 @@ void visit_links(const std::vector<SourceFile> &files,
           continue;
         }
         const auto signature = signatures.try_emplace(resolution.function, *resolution.function,
-                                                      file.language == "python");
+                                                      file.language);
         const auto parameters = signature.first->second.bind(call);
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];
