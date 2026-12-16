@@ -194,6 +194,8 @@ struct SourceFile {
   // For cropped arguments, use their offsets and original lengths to read the
   // full expression until it has been inserted into SQL.
   std::shared_ptr<const std::string> argument_source = nullptr;
+  // Explicit defaults keep partial aggregate initializers warning-free.
+  // NOLINTBEGIN(readability-redundant-member-init)
   // Interned C++ receiver types or lexical script member names, by language.
   Names receiver_types = {};
   Names python_bases = {}; // direct base expressions for imported subclass checks
@@ -204,5 +206,6 @@ struct SourceFile {
   Names cpp_declared_members = {};
   Names cpp_static_members = {};
   Names cpp_blocked_members = {};
+  // NOLINTEND(readability-redundant-member-init)
 };
 } // namespace sq

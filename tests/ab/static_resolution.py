@@ -140,9 +140,11 @@ class Resolution:
 
 def pages(executable, project, queries, fields):
     result = run(executable, [project, *statements(*queries)])
-    require(result.returncode == 0, f"{executable} exited with status {result.returncode}\n{result.stderr}{result.stdout}")
+    require(result.returncode == 0,
+            f"{executable} exited with status {result.returncode}\n{result.stderr}{result.stdout}")
     output = result.stdout.rstrip("\n").split("\n") if result.stdout else []
-    require(len(output) == len(queries), f"Expected {len(queries)} JSON pages from {executable}, got {len(output)}")
+    require(len(output) == len(queries),
+            f"Expected {len(queries)} JSON pages from {executable}, got {len(output)}")
     return [graph_payload(line, fields) for line in output]
 
 
@@ -155,7 +157,8 @@ def read_rows(executable, project, view, fields, page_size, count=None):
         offset = 0
         while offset is not None:
             [(page, cursor)] = pages(executable, project, [query(offset)], fields)
-            require(len(page) <= page_size and (cursor is None or cursor == offset + len(page) == offset + page_size),
+            full_page = len(page) == page_size and cursor == offset + page_size
+            require(len(page) <= page_size and (cursor is None or full_page),
                     f"{view}: invalid cursor {cursor} after {len(page)} rows at offset {offset}")
             rows.extend(page)
             offset = cursor
@@ -218,12 +221,14 @@ def check_controls(baseline, candidate):
     locations = {}
     expectations = {}
     for path, source in FIXTURE.items():
+        delimiter = "# " if path.endswith(".py") else "// "
         for line, text in enumerate(source.splitlines(), 1):
-            delimiter = "# " if path.endswith(".py") else "// "
             marker = text.partition(delimiter)[2].split()
-            if marker[:1] == ["target"]:
+            if not marker:
+                continue
+            if marker[0] == "target":
                 locations[marker[1]] = (path, line)
-            if marker[:1] in (["gain"], ["keep"], ["no-target"]):
+            elif marker[0] in {"gain", "keep", "no-target"}:
                 expectations[path, line] = marker
 
     tested = Counter()
@@ -234,7 +239,7 @@ def check_controls(baseline, candidate):
         action = marker[0]
         expected_new = None if action == "no-target" else locations[marker[1]]
         expected_old = expected_new if action == "keep" else None
-        actual = tuple(None if entry.target is None else (entry.target.path, entry.target.line) for entry in (old, new))
+        actual = tuple((entry.target.path, entry.target.line) if entry.target else None for entry in (old, new))
         require(actual == (expected_old, expected_new),
                 f"Control {site}: {old} → {new}, expected locations {expected_old} → {expected_new}")
         tested[site.path, site.line] += 1
@@ -262,10 +267,10 @@ def show_changes(project, sites, before, after, languages, sample_size):
         else:
             retargets.append(change)
 
-    num_before = sum(resolution.target is not None for resolution in before)
-    num_after = sum(resolution.target is not None for resolution in after)
+    resolved_before = sum(resolution.target is not None for resolution in before)
+    resolved_after = sum(resolution.target is not None for resolution in after)
     print(f"PASS  {len(sites)} stable call sites across {len(languages)} indexed files")
-    print(f"Resolved {num_before} → {num_after} ({num_after - num_before:+d})")
+    print(f"Resolved {resolved_before} → {resolved_after} ({resolved_after - resolved_before:+d})")
     print(f"Changes {len(gains)} gained, {len(losses)} lost, {len(retargets)} retargeted")
     for (language, old, new), count in sorted(transitions.items()):
         print(f"  {count:5d} {language} {old} → {new}")
@@ -303,7 +308,8 @@ def main():
         sites, before, after, languages = compare_sites(baseline, candidate, project, args.page_size)
         if args.expect_baseline:
             observed = [sum(entry.target is not None for entry in before), len(sites)]
-            require(observed == args.expect_baseline, f"Baseline resolved/sites {observed}, expected {args.expect_baseline}")
+            require(observed == args.expect_baseline,
+                    f"Baseline resolved/sites {observed}, expected {args.expect_baseline}")
         show_changes(project, sites, before, after, languages, args.sample)
         check_controls(baseline, candidate)
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:

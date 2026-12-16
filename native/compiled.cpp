@@ -210,6 +210,7 @@ using CppTypeShadows = std::unordered_map<std::string_view, ByteOffset>;
 struct CppClass {
   Names bases, methods;
   std::unordered_set<std::string> virtual_methods;
+  bool final_class = false;
 };
 
 using CppClasses = std::unordered_map<std::string, CppClass>;
@@ -488,7 +489,9 @@ private:
           cpp_has_child(node, "virtual") || std::any_of(parts.begin(), parts.end(), [&](TSNode part) {
             return cpp_has_child(part, "virtual_specifier");
           });
-      if (duplicate || virtual_method || cpp_unsupported_definition(ancestors)) {
+      // A final receiver has no derived overrides. Its own definition is
+      // still subject to the same declaration and overload checks.
+      if (duplicate || (virtual_method && !info.final_class) || cpp_unsupported_definition(ancestors)) {
         file_->cpp_blocked_members.push_back(full);
       }
       if (virtual_method) {
@@ -544,7 +547,8 @@ private:
             if (declared.insert(full).second) {
               file_->cpp_declared_members.push_back(full);
             }
-            if (found->second.virtual_methods.count(method) != 0 && blocked.insert(full).second) {
+            if (!info->second.final_class && found->second.virtual_methods.count(method) != 0 &&
+                blocked.insert(full).second) {
               file_->cpp_blocked_members.push_back(full);
             }
           }
@@ -583,6 +587,9 @@ private:
               classes.push_back(full);
             }
             for (const auto child : named_children(node)) {
+              if (type(child) == "virtual_specifier" && text(child) == "final") {
+                class_info[full].final_class = true;
+              }
               if (type(child) != "base_class_clause") {
                 continue;
               }

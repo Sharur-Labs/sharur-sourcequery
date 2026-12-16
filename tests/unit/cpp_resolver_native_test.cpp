@@ -48,6 +48,24 @@ void render(ui::Painter &brush, ::ui::Painter *pointer, int color) {
   EXPECT_EQ(result[6].target, &files[1].functions[2].parameters[0]);
 }
 
+TEST(NativeCppLinks, FinalClassFixesTheTargetOfAnOverriddenMethod) {
+  const std::vector files{
+      parse_cpp("canvas.hpp", R"(struct Widget { virtual void press(int x) {} };
+struct Canvas final : Widget {
+  void press(int x) override;
+  void click(int x);
+};)"),
+      parse_cpp("canvas.cpp", R"(#include "canvas.hpp"
+void Canvas::press(int x) {}
+void Canvas::click(int x) { press(x); }
+void show(Widget &widget, int x) { widget.press(x); })"),
+  };
+  const auto result = sq::links(files);
+  ASSERT_EQ(result.size(), 2U);
+  EXPECT_EQ(result[0].target, &files[1].functions[0].parameters[0]);
+  EXPECT_EQ(result[1].target, nullptr);
+}
+
 TEST(NativeCppLinks, KeepsVirtualOverloadedAndShadowedCallsUnresolved) {
   const std::vector files{
       parse_cpp("paint.hpp", R"(struct Painter {
