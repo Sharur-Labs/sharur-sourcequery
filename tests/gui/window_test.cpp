@@ -414,6 +414,9 @@ void verifyUnicodePositions() {
   QTemporaryDir fixture;
   require(fixture.isValid(), "Could not create Unicode preview fixture");
   const QDir root(fixture.path());
+  // The target lies beyond 4 MiB and after enough lines to slide the preview.
+  write(root, "large.js", QByteArray("// " + QByteArray(1024, 'x') + "\n").repeated(4200) +
+                              "function large(name) { note(name); }\n");
   write(root, "bom.js", QByteArray::fromHex("efbbbf") + "function demo(name) { note(name); }\n");
   write(root, "paragraph.js",
         QByteArray("function split(name) {\n  const a = \"left") + QByteArray::fromHex("e280a9") +
@@ -429,7 +432,7 @@ void verifyUnicodePositions() {
   auto &tree = control<QTreeWidget>(window, "callTree");
   auto &source = control<QPlainTextEdit>(window, "sourcePreview");
   auto &location = control<QLabel>(window, "sourceLocation");
-  waitFor([&] { return run.isEnabled() && file.count() == 2; },
+  waitFor([&] { return run.isEnabled() && file.count() == 3; },
           "Could not index Unicode preview fixtures");
 
   const auto traceFile = [&](const QString &path) {
@@ -464,7 +467,14 @@ void verifyUnicodePositions() {
               pointsAt(QStringLiteral("note(name)")),
           "U+2029 introduced a preview line or displaced the call highlight");
 
-  std::cout << "Qt Unicode preview checks passed for BOM parameters and calls and U+2029.\n";
+  origin = traceFile(QStringLiteral("large.js"));
+  chooseNode(tree, origin->child(0));
+  require(location.text() == QStringLiteral("large.js:4201:24") &&
+              pointsAt(QStringLiteral("note(name)")) &&
+              source.toPlainText().size() <= 65536 && source.toolTip().contains("420"),
+          "A large source lost the original call location or exceeded the preview budget");
+
+  std::cout << "Qt Unicode preview checks passed for BOM parameters, U+2029 and large sources.\n";
 }
 
 struct ReaderGate {
