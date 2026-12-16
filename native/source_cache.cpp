@@ -12,8 +12,13 @@ namespace fs = std::filesystem;
 // Bump this for incompatible format, extraction, or language grammar changes.
 constexpr std::string_view format = "SQSC\x01";
 constexpr std::size_t max_entry_bytes = std::size_t{64} * 1024 * 1024;
-constexpr std::array<std::string_view, 7> branch_labels = {"if", "elif", "else", "do",
-                                                           "loop", "default", "case"};
+// Keep these static spellings in sync with lifecycle_syntax::branch_arm and
+// Ruby's branch extraction. BranchArm's views outlive the deserialization buffer.
+constexpr std::array<std::string_view, 17> branch_labels = {
+    "if",           "elif",          "else",            "do",             "loop",
+    "default",      "case",          "unless",          "elsif",          "conditional",
+    "if_modifier",  "unless_modifier", "while",         "until",          "for",
+    "while_modifier", "until_modifier"};
 
 struct InvalidEntry {};
 
