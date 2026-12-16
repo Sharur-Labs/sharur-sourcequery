@@ -31,6 +31,32 @@ trees offer **Expand all**. You can reach every hop with the arrow keys
 or by opening individual branches. This display choice leaves TRACE
 traversal unlimited.
 
+## Code map
+
+Open **Code map** for a repository-wide view. Each top-level folder starts
+as a cluster. Arrows point from callers to callees, numbers count resolved
+call sites and a loop represents calls within a cluster or a recursive
+function. The status bar reports calls with no unique target.
+
+1. Drag the background to pan. Zoom under the pointer with the wheel,
+   pinch, or use **+** and **−**. **Fit** returns the current graph to view.
+2. Double-click a folder to reveal its contents or a file to reveal
+   functions and methods. **Back** returns to the previous grouping.
+   **Overview** resets the map.
+3. Press **Ctrl+F** and enter a name, file path or `#function_id`. Select a
+   match or press Enter for the first match. Focus a function to follow
+   connections in both directions. Choose one through six hops.
+4. Select a function and use **Open in Repository** to see the source.
+   **Copy graph query** copies a [GRAPH CALLS AROUND](../docs/querying.md#explore-the-code-graph)
+   statement for that function and radius. Use it in the CLI or REPL on
+   the same indexed sources. Reloading resets the map and its IDs.
+
+Arrow keys select nodes, Shift+arrows pan, Enter activates the selection
+and Home fits the graph. Incoming connections highlight in teal and outgoing
+connections in amber. A scene draws up to 120 nodes and 300 links. When
+the status bar reports hidden items, search for a specific file or definition
+or focus a smaller neighborhood. The CLI can page through all call sites.
+
 ## Repository
 
 Open **Repository** to browse folders, files, functions and methods.

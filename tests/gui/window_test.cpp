@@ -1,4 +1,5 @@
 #include "window.hpp"
+#include "map_canvas.hpp"
 
 #include <QAbstractItemModelTester>
 #include <QApplication>
@@ -441,6 +442,76 @@ void verifyStress(const QString &directory) {
   waitFor([&] { return slow->cancelled.load(); }, "Closing the window did not cancel indexing");
   closing.reset();
   std::cout << "Qt stress checks passed for 11,208 trace nodes and for closing during indexing.\n";
+}
+
+void verifyCodeMap(const QString &images) {
+  QTemporaryDir project;
+  const QDir root(project.path());
+  require(project.isValid() && root.mkpath("app"), "Could not create code map fixture");
+  write(root, "app/board.js",
+        "function start() { build(); build(); }\n"
+        "function build() { display(); }\n"
+        "function display() { start(); }\n"
+        "function aside() { build(); }\n");
+  write(root, "empty.js", "// no definitions\n");
+  auto backend = sq::gui::makeBackend();
+  auto *index = backend.get();
+  sq::gui::Window window(std::move(backend));
+  window.resize(1280, 800);
+  window.show();
+  auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  auto &page = control<QWidget>(window, "codeMap");
+  auto &canvas = dynamic_cast<sq::gui::MapCanvas &>(control<QWidget>(window, "mapCanvas"));
+  auto &status = control<QLabel>(window, "mapStatus");
+  auto &find = control<QLineEdit>(window, "mapSearch");
+  auto ready = [&] { return status.text().contains("nodes"); };
+  tabs.setCurrentWidget(&page);
+  window.openWorkspace(project.path());
+  waitFor(ready, "Repository map did not finish");
+  require(canvas.scene().nodes.size() == 2 && canvas.scene().edges.size() == 1 &&
+              canvas.scene().edges.front().count == 5,
+          "The initial map lost a cluster, an isolated file or an internal call");
+  const auto center = canvas.nodeCenter("d:app");
+  const auto originalZoom = canvas.zoomPercent();
+  control<QPushButton>(window, "mapZoomIn").click();
+  require(canvas.zoomPercent() > originalZoom, "Map zoom did not change");
+  control<QPushButton>(window, "mapFit").click();
+  require(canvas.zoomPercent() == originalZoom, "Map did not refit");
+  QTest::mouseDClick(&canvas, Qt::LeftButton, Qt::NoModifier, center);
+  waitFor([&] { return ready() && canvas.nodeCenter("f:1").x() >= 0; }, "Folder did not expand");
+  QTest::mouseClick(&canvas, Qt::LeftButton, Qt::NoModifier, canvas.nodeCenter("f:1"));
+  control<QPushButton>(window, "mapExpand").click();
+  waitFor([&] { return ready() && canvas.scene().nodes.size() == 5; }, "File did not expand");
+  control<QPushButton>(window, "mapBack").click();
+  waitFor([&] { return ready() && canvas.nodeCenter("f:1").x() >= 0; }, "Map back lost the file");
+  find.setText("start");
+  QTest::keyClick(&find, Qt::Key_Return);
+  waitFor([&] { return ready() && canvas.scene().nodes.size() == 4; }, "Two-hop focus lost a sibling");
+  control<QPushButton>(window, "mapCopy").click();
+  const auto query = QApplication::clipboard()->text();
+  require(query == "GRAPH CALLS AROUND 1 HOPS 2 JSON;", "Copy did not preserve the focus and radius");
+  const auto result = index->snapshot()->reader()->query(query.toStdString());
+  int represented = 0;
+  for (const auto &edge : canvas.scene().edges) represented += edge.count;
+  require(result.rows.size() == 5 && represented == 5, "Map and copied query disagree on call count");
+  if (!images.isEmpty()) {
+    require(window.grab().save(QDir(images).filePath("code-map.png")), "Could not capture code map");
+  }
+  selectIndex(control<QComboBox>(window, "mapHops"), 0);
+  waitFor([&] { return ready() && canvas.scene().nodes.size() == 3; }, "Radius change did not refocus");
+  control<QPushButton>(window, "mapSource").click();
+  waitFor([&] {
+    return tabs.currentWidget() == &control<QWidget>(window, "repositoryTab") &&
+           control<QPlainTextEdit>(window, "repositorySource").toPlainText().contains("function start");
+  }, "Map selection did not open the source");
+  tabs.setCurrentWidget(&page);
+  write(root, "app/board.js", "function renamed() {}\n");
+  control<QPushButton>(window, "reloadWorkspace").click();
+  waitFor([&] { return ready() && canvas.scene().edges.isEmpty() && canvas.scene().nodes.size() == 2; },
+          "Map reload retained stale calls");
+  require(!control<QPushButton>(window, "mapBack").isEnabled() &&
+              control<QPushButton>(window, "mapCopy").isHidden(), "Map retained stale identities");
+  std::cout << "Code map expansion, zoom, focus, query parity, source and reload passed.\n";
 }
 
 void verifyRepository(const QString &images) {
@@ -1101,6 +1172,7 @@ int main(int argc, char **argv) {
     verifyEditorNavigation();
     verifyUnicodePositions();
     verifyRepository(images);
+    verifyCodeMap(images);
     verifyWidgets(fixture.path(), images);
     verifyStress(fixture.path());
     verifyQueryWorkspace(args.at(1), fixture.path(), images);

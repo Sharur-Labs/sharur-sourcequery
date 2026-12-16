@@ -67,6 +67,12 @@ public:
     return engine_.reader();
   }
 
+  std::shared_ptr<const CodeGraph> codeGraph() const override {
+    // Avoid copying the in-memory database for the map. Serialize with backups.
+    const std::lock_guard lock(readerMutex_);
+    return engine_.code_graph();
+  }
+
   const std::vector<Rule> &rules() const override { return rules_; }
 
 private:

@@ -27,6 +27,7 @@ class SourceView;
 class QueryWorkspace;
 class RepositoryExplorer;
 class CallGraph;
+class CodeMap;
 class ExplorerTraceModel;
 
 class Window final : public QMainWindow {
@@ -75,6 +76,7 @@ private:
   QueryWorkspace *queryWorkspace_ = nullptr;
   RepositoryExplorer *repository_ = nullptr;
   CallGraph *graph_ = nullptr;
+  CodeMap *codeMap_ = nullptr;
   SourceView *repositorySource_ = nullptr;
   QLabel *repositoryLocation_ = nullptr;
   QComboBox *fileBox_ = nullptr;
