@@ -14,6 +14,7 @@
 struct sqlite3;
 
 namespace sq {
+struct CodeGraph;
 using Blob = std::vector<unsigned char>;
 using Value = std::variant<std::monostate, std::int64_t, double, std::string, Blob>;
 using Bindings = std::map<std::string, Value>;
@@ -48,6 +49,8 @@ struct Result {
   std::vector<TraceRow> trace_rows; // Aligned with rows for TRACE commands.
   Builtin builtin = Builtin::none;
   bool full_text = false; // Preserve complete text cells when rendering navigation output.
+  bool graph_json = false;
+  std::size_t graph_offset = 0;
 };
 struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -67,6 +70,7 @@ public:
   ~QueryEngine();
   // Create readers before dispatch. Give each worker its own connection.
   [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;
+  [[nodiscard]] std::shared_ptr<const CodeGraph> code_graph() const;
   QueryEngine(const QueryEngine &) = delete;
   QueryEngine &operator=(const QueryEngine &) = delete;
   QueryEngine(QueryEngine &&) = delete;

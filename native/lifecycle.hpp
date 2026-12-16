@@ -2,6 +2,7 @@
 
 #include "model.hpp"
 
+#include <functional>
 #include <memory>
 
 namespace sq {
@@ -36,7 +37,10 @@ struct LifecycleResult {
 // The index owns its compact facts; input syntax records can be released after construction.
 class LifecycleIndex {
 public:
-  explicit LifecycleIndex(const std::vector<SourceFile> &files);
+  // Optionally record targets in call order before releasing the source records.
+  // IDs are one-based definition positions, or zero for an unresolved target.
+  using TargetVisitor = std::function<void(std::uint32_t, const char *)>;
+  explicit LifecycleIndex(const std::vector<SourceFile> &files, const TargetVisitor &target = {});
   ~LifecycleIndex();
   LifecycleIndex(const LifecycleIndex &) = delete;
   LifecycleIndex &operator=(const LifecycleIndex &) = delete;

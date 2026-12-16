@@ -42,6 +42,7 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
 // The Link itself is valid only for the duration of the callback.
 // Optional per-call observation runs once in the same order, including calls
 // without arguments, and reports the resolution before argument binding.
+// Pass an empty argument visitor to skip signature binding for graph-only work.
 using CallTargetVisitor = std::function<void(const Call &, const CallResolution &)>;
 void visit_links(const std::vector<SourceFile> &files,
                  const std::function<void(const Link &)> &visit,

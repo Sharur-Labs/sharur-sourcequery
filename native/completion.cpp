@@ -112,7 +112,9 @@ Input scan(std::string_view line, std::size_t cursor) {
   return input;
 }
 
-enum class Slot { none, number, text, function, parameter, file, callee, language, location };
+enum class Slot {
+  none, number, bound_number, text, function, parameter, file, callee, language, location
+};
 
 struct Part {
   std::string_view word;
@@ -121,6 +123,14 @@ struct Part {
 };
 
 using Syntax = std::initializer_list<Part>;
+constexpr Part graph_limit{"LIMIT", Slot::bound_number};
+constexpr Part graph_offset{"OFFSET", Slot::bound_number, true};
+constexpr Part graph_json{"JSON"};
+constexpr Part graph_file{"FILE", Slot::file, true};
+constexpr Part graph_from{"FROM", Slot::bound_number};
+constexpr Part graph_to{"TO", Slot::bound_number};
+constexpr Part graph_hops{"HOPS", Slot::bound_number, true};
+
 constexpr Syntax syntax[] = {
     {{"DEFINITIONS", Slot::function}, {"FILE", Slot::file, true}, {"LIMIT", Slot::number, true}},
     {{"CALL"}, {"TO", Slot::callee}, {"FILE", Slot::file, true}, {"LIMIT", Slot::number, true}},
@@ -156,14 +166,30 @@ constexpr Syntax syntax[] = {
      {"FILE", Slot::file, true},
      {"LIMIT", Slot::number},
      {"OFFSET", Slot::number, true}},
+    {{"GRAPH"}, {"FILES"}, graph_limit, graph_offset, graph_json},
+    {{"GRAPH"}, {"FILES"}, graph_json},
+    {{"GRAPH"}, {"FUNCTIONS"}, graph_file, graph_limit, graph_offset, graph_json},
+    {{"GRAPH"}, {"FUNCTIONS"}, graph_file, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_from, graph_hops, graph_limit, graph_offset, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_from, graph_hops, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_to, graph_hops, graph_limit, graph_offset, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_to, graph_hops, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_limit, graph_offset, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_json},
+    {{"GRAPH"}, graph_limit, graph_offset, graph_json},
+    {{"GRAPH"}, graph_json},
     {{"DANGEROUS", Slot::text}},
     {{"SELECT"}},
     {{"WITH"}},
 };
 
 bool valid_value(Token token, Slot slot) {
-  if (slot == Slot::number) {
-    return token.quote == '\0' && std::all_of(token.text.begin(), token.text.end(), digit);
+  if (slot == Slot::number || slot == Slot::bound_number) {
+    if (token.quote == '\0' && std::all_of(token.text.begin(), token.text.end(), digit)) {
+      return true;
+    }
+    return slot == Slot::bound_number && starts_with(token.text, ":") &&
+           binding_name(token.text.substr(1));
   }
   return (token.quote == '\'' && token.closed) ||
          (starts_with(token.text, ":") && binding_name(token.text.substr(1)));
@@ -225,15 +251,21 @@ void add_words(CompletionResult &result, std::string_view prefix,
   }
 }
 
+enum class BindingSlot { name, text, number };
+
 void add_bindings(CompletionResult &result, const Bindings &bindings, std::string_view prefix,
-                  bool text_only) {
+                  BindingSlot type) {
   auto i = bindings.lower_bound(std::string(prefix));
   for (int examined = 0; examined < 64 && i != bindings.end() && starts_with(i->first, prefix) &&
                          result.suggestions.size() < max_suggestions;
        ++i, ++examined) {
-    if (i->first.size() <= 1024 && binding_name(i->first) &&
-        (!text_only || std::holds_alternative<std::string>(i->second))) {
-      const auto name = text_only ? ":" + i->first : i->first;
+    const bool matches_type = type == BindingSlot::name ||
+                              (type == BindingSlot::text &&
+                               std::holds_alternative<std::string>(i->second)) ||
+                              (type == BindingSlot::number &&
+                               std::holds_alternative<std::int64_t>(i->second));
+    if (i->first.size() <= 1024 && binding_name(i->first) && matches_type) {
+      const auto name = type == BindingSlot::name ? i->first : ":" + i->first;
       add(result, name, name);
     }
   }
@@ -314,7 +346,7 @@ CompletionResult complete(std::string_view line, std::size_t cursor, const Query
     } else if (input.previous.size() == 1 && input.previous.front().text == ".format") {
       add_words(result, prefix, {"classic", "tree"});
     } else if (input.previous.size() == 1 && input.previous.front().text == ".unset") {
-      add_bindings(result, bindings, prefix, false);
+      add_bindings(result, bindings, prefix, BindingSlot::name);
     }
     return result;
   }
@@ -329,7 +361,8 @@ CompletionResult complete(std::string_view line, std::size_t cursor, const Query
     }
   }
   if (context.slot != Slot::none && context.slot != Slot::number && starts_with(prefix, ":")) {
-    add_bindings(result, bindings, prefix.substr(1), true);
+    const auto type = context.slot == Slot::bound_number ? BindingSlot::number : BindingSlot::text;
+    add_bindings(result, bindings, prefix.substr(1), type);
   } else if (engine != nullptr &&
              (input.active.quote == '\0' || input.active.quote == '\'')) {
     const auto value = unquote_prefix(input.active, prefix);
