@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QLabel>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineEdit>
@@ -92,6 +93,9 @@ void buildFixture(const QDir &root) {
   write(root, "preview.py",
         "from renderer import render\n\ndef present(value):\n    render(value)\n");
   write(root, "archive.py", "def store(text):\n    write(text)\n");
+  write(root, "navigation.sq",
+        "RULE 'preview handoff' WHEN BUILTIN = 'TRACE' AND HOP = 2 AND CALLEE = 'present' "
+        "EMIT 'Review the preview handoff';\n");
   write(root, "draft.go", "package guide\nfunc draft(\n");
   write(root, "a.py", "def available(name):\n    print(name)\n");
   write(root, "é.py", "def témoin(prénom):\n    é = prénom; note(é)\n");
@@ -103,7 +107,7 @@ void verifyClassic(const QString &binary, const QString &path) {
   command.start(binary,
                 {path, QStringLiteral("--format"), QStringLiteral("classic"), QStringLiteral("-q"),
                  QStringLiteral("TRACE PARAMETER 'label' IN 'browse' "
-                                "FILE 'catalog/card.py' DEPTH 4")});
+                                "FILE 'catalog/card.py'")});
   require(command.waitForFinished(5000), "Classic CLI trace did not finish");
   require(command.exitStatus() == QProcess::NormalExit && command.exitCode() == 0,
           "Classic CLI trace failed");
@@ -142,7 +146,6 @@ void verifyWidgets(const QString &root, const QString &images) {
   auto &file = control<QComboBox>(window, "fileSelector");
   auto &function = control<QComboBox>(window, "functionSelector");
   auto &parameter = control<QComboBox>(window, "parameterSelector");
-  auto &depth = control<QSpinBox>(window, "depthSelector");
   auto &run = control<QPushButton>(window, "runTrace");
   auto &open = control<QPushButton>(window, "openFolder");
   auto &tree = control<QTreeWidget>(window, "callTree");
@@ -161,13 +164,12 @@ void verifyWidgets(const QString &root, const QString &images) {
   window.openWorkspace(root);
   waitFor([&] { return open.isEnabled() && file.count() == 8; }, "Workspace was not indexed");
   require(control<QPushButton>(window, "indexWarnings").isVisible(), "Parse warning did not show");
-  require(depth.minimum() == 1 && depth.maximum() == 16, "Depth limits differ from native limits");
+  require(!window.findChild<QSpinBox *>(QStringLiteral("depthSelector")), "TRACE exposed a depth control");
   select(file, QStringLiteral("catalog/card.py"));
   select(function, QStringLiteral("no_parameters"));
   require(!run.isEnabled() && parameter.count() == 0, "Parameterless function left trace enabled");
   select(function, QStringLiteral("browse"));
   select(parameter, QStringLiteral("label"));
-  depth.setValue(4);
 
   QTest::mouseClick(&run, Qt::LeftButton);
   require(!run.isEnabled() && !file.isEnabled(), "Tracing did not disable input");
@@ -208,8 +210,9 @@ void verifyWidgets(const QString &root, const QString &images) {
           "Inspector did not render and highlight the call-site source");
   require(details.toPlainText().contains(QStringLiteral("caption")) &&
               details.toPlainText().contains(QStringLiteral("preview.py:3")) &&
-              details.toPlainText().contains(QStringLiteral("catalog/card.py:6:5")),
-          "Inspector lost alias, target or breadcrumb evidence");
+              details.toPlainText().contains(QStringLiteral("catalog/card.py:6:5")) &&
+              details.toPlainText().contains(QStringLiteral("Review the preview handoff")),
+          "Inspector lost alias, target, breadcrumb or rule evidence");
   QApplication::clipboard()->clear();
   QTest::keyClick(&tree, Qt::Key_C, Qt::ControlModifier);
   waitFor(
@@ -220,17 +223,13 @@ void verifyWidgets(const QString &root, const QString &images) {
   std::cout << "B: Qt tree grouped the same five edges under one origin. One node click revealed "
                "argument, alias, target, breadcrumbs and the highlighted source line.\n";
 
-  depth.setValue(1);
-  require(!tree.isVisible() && tree.topLevelItemCount() == 0, "Depth change left stale results");
   run.setFocus();
   QTest::keyClick(&run, Qt::Key_Return, Qt::ControlModifier);
   waitFor([&] { return run.isEnabled() && tree.isVisible(); },
           "Keyboard trace shortcut did not run");
   origin = tree.topLevelItem(0);
-  require(origin && origin->childCount() == 2 && origin->child(0)->childCount() == 0,
-          "Depth-one trace exposed deeper nodes");
-  require(origin->child(0)->text(2).contains(QStringLiteral("limit"), Qt::CaseInsensitive),
-          "Depth-one trace omitted its stop reason");
+  require(origin && origin->childCount() == 2 && origin->child(0)->childCount() == 1,
+          "Keyboard trace omitted nested handoffs");
 
   select(parameter, QStringLiteral("spare"));
   require(tree.topLevelItemCount() == 0, "Parameter change left stale results");
@@ -272,7 +271,6 @@ void verifyWidgets(const QString &root, const QString &images) {
           "UTF-8 byte column did not map to the correct Qt character position");
 
   select(file, QStringLiteral("catalog/card.py"));
-  depth.setValue(4);
   origin = trace();
   render = origin->child(0);
   require(render && render->childCount() == 1, "Reloaded branch lost its child");
@@ -329,7 +327,7 @@ void verifyWidgets(const QString &root, const QString &images) {
   require(file.count() == 0 && !run.isEnabled() && !tree.isVisible(),
           "Empty workspace retained the previous trace");
   std::cout
-      << "Qt checks passed for empty/error/warnings, live control state, selection, depth, "
+      << "Qt checks passed for empty/error/warnings, live control state, selection, "
          "expansion, keyboard shortcuts, copy, evidence, both layouts, same-line definitions, "
          "short/Unicode paths, and changed source previews.\n";
 }
@@ -356,11 +354,10 @@ public:
     return {directory, {file}, {}};
   }
 
-  sq::gui::TraceResult trace(const sq::gui::Parameter &parameter, int) override {
+  sq::gui::TraceResult trace(const sq::gui::Parameter &parameter) override {
     sq::gui::TraceResult result;
     result.root.name = parameter.function;
     result.root.location = location_;
-    result.limited = true;
     for (int branch = 0; branch < 8; ++branch) {
       sq::gui::TraceNode group;
       group.name = QStringLiteral("Branch %1").arg(branch);
@@ -393,8 +390,8 @@ void verifyStress(const QString &directory) {
     waitFor([&] { return run.isEnabled() && tree.isVisible(); }, "Large tree did not render");
     const auto *root = tree.topLevelItem(0);
     require(root && root->childCount() == 8 &&
-                control<QLabel>(window, "statusMessage").text().contains(QStringLiteral("limited")),
-            "Large tree lost branches or its limit notice");
+                control<QLabel>(window, "statusMessage").text() == QStringLiteral("Trace complete"),
+            "Large tree lost branches or completed with a warning");
     for (int branch = 0; branch < root->childCount(); ++branch) {
       require(root->child(branch)->childCount() == 140, "Large tree silently omitted nodes");
     }
@@ -452,9 +449,9 @@ void verifyUnicodePositions() {
   };
 
   auto *origin = traceFile(QStringLiteral("bom.js"));
-  require(location.text() == QStringLiteral("bom.js:1:4") &&
-              source.textCursor().blockNumber() == 0 && pointsAt(QStringLiteral("function")),
-          "UTF-8 BOM displaced the definition highlight");
+  require(location.text() == QStringLiteral("bom.js:1:18") &&
+              source.textCursor().blockNumber() == 0 && pointsAt(QStringLiteral("name")),
+          "UTF-8 BOM displaced the parameter highlight");
   chooseNode(tree, origin->child(0));
   require(location.text() == QStringLiteral("bom.js:1:26") &&
               pointsAt(QStringLiteral("note(name)")),
@@ -467,7 +464,7 @@ void verifyUnicodePositions() {
               pointsAt(QStringLiteral("note(name)")),
           "U+2029 introduced a preview line or displaced the call highlight");
 
-  std::cout << "Qt Unicode preview checks passed for BOM definitions and calls and U+2029.\n";
+  std::cout << "Qt Unicode preview checks passed for BOM parameters and calls and U+2029.\n";
 }
 
 struct ReaderGate {
@@ -494,6 +491,8 @@ public:
     return snapshot_->reader();
   }
 
+  const std::vector<sq::Rule> &rules() const override { return snapshot_->rules(); }
+
 private:
   std::shared_ptr<const sq::gui::QuerySnapshot> snapshot_;
   ReaderGate &gate_;
@@ -507,8 +506,8 @@ public:
     if (gate_.failNextIndex.exchange(false)) throw sq::QueryError("Fixture reload failed");
     return native_->index(directory);
   }
-  sq::gui::TraceResult trace(const sq::gui::Parameter &parameter, int depth) override {
-    return native_->trace(parameter, depth);
+  sq::gui::TraceResult trace(const sq::gui::Parameter &parameter) override {
+    return native_->trace(parameter);
   }
   std::shared_ptr<const sq::gui::QuerySnapshot> snapshot() const override {
     const auto snapshot = native_->snapshot();
@@ -559,7 +558,7 @@ void verifyEditorNavigation() {
     throw std::runtime_error("Missing function action");
   };
   choose(QStringLiteral("Trace name"));
-  require(editor.toPlainText() == QStringLiteral("TRACE PARAMETER 'name' IN 'greet' FILE 'demo''s.js' DEPTH 3;"),
+  require(editor.toPlainText() == QStringLiteral("TRACE PARAMETER 'name' IN 'greet' FILE 'demo''s.js';"),
           "Parameter action lost the exact function and file");
   choose(QStringLiteral("Locate uses of name"));
   run();
@@ -660,14 +659,23 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   history.setCurrentItem(request->child(2));
   require(model->rowCount() >= 1 && sourceLocation.text().startsWith(QStringLiteral("catalog/card.py:6")),
           "LOCATE evidence did not link to the source line");
-  request = submit(QStringLiteral("TRACE PARAMETER 'label' IN 'browse' FILE 'catalog/card.py' DEPTH 4;"));
+  request = submit(QStringLiteral("TRACE PARAMETER 'label' IN 'browse' FILE 'catalog/card.py';"));
   finish(request, 1);
   require(tree.isVisible() && tree.topLevelItem(0)->childCount() == 2 &&
           tree.topLevelItem(0)->text(0) == QStringLiteral("browse(label)"), "Workspace trace lost branch topology");
   tree.setCurrentItem(tree.topLevelItem(0)->child(0));
   require(sourceLocation.text() == QStringLiteral("catalog/card.py:6:5"), "Tree did not preview the call site");
+  require(tree.topLevelItem(0)->child(0)->child(0)->text(0).contains(QStringLiteral("preview handoff")),
+          "Workspace trace did not display the matched rule");
   control<QComboBox>(window, "queryTraceFormat").setCurrentIndex(1);
   require(model->rowCount() == 5, "Classic view lost trace evidence");
+  control<QPushButton>(window, "copyQueryStatus").click();
+  const auto statusLines = QApplication::clipboard()->text().trimmed().split(u'\n');
+  const auto labels = QJsonDocument::fromJson(statusLines.last().toUtf8()).object()
+                          .value(QStringLiteral("labels")).toArray();
+  require(labels.size() == 1 && labels.first().toObject().value(QStringLiteral("rule")) ==
+              QStringLiteral("preview handoff"),
+          "Query status omitted the indexed rule match");
 
   const auto script = QStringLiteral("-- id: architecture\nSELECT count(*) AS total FROM files;\n"
                                      "-- id: broken\nSELECT missing FROM files;\n"
