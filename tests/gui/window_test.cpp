@@ -5,6 +5,8 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
+#include <QDirIterator>
+#include <QTreeView>
 #include <QDialog>
 #include <QFile>
 #include <QFileDialog>
@@ -413,6 +415,55 @@ void verifyStress(const QString &directory) {
   waitFor([&] { return slow->cancelled.load(); }, "Closing the window did not cancel indexing");
   closing.reset();
   std::cout << "Qt stress checks passed for 1,128 trace nodes and for closing during indexing.\n";
+}
+
+void verifyRepository(const QString &images) {
+  QTemporaryDir project;
+  QTemporaryDir cache;
+  require(project.isValid() && cache.isValid(), "Failed to create repository fixtures");
+  QDir root(project.path());
+  require(root.mkdir("greetings") && root.cd("greetings"), "Failed to create sample folder");
+  const QByteArray source =
+      "function welcome(name) { greet(name); }\n"
+      "function greet(person) { display(person); }\n"
+      "function display(text) { return text; }\n";
+  write(root, "greetings.js", source);
+  sq::gui::Window window(sq::gui::makeBackend(cache.path()));
+  window.resize(1320, 840);
+  window.show();
+  window.openWorkspace(root.absolutePath());
+  auto &reload = control<QPushButton>(window, "reloadWorkspace");
+  auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  auto &tree = control<QTreeView>(window, "repositoryTree");
+  auto &preview = control<QPlainTextEdit>(window, "repositorySource");
+  tabs.setCurrentWidget(&control<QWidget>(window, "repositoryTab"));
+  waitFor([&] { return reload.isEnabled() && tree.model()->rowCount() == 1; },
+          "Could not open repository tab");
+  const auto file = tree.model()->index(0, 0);
+  tree.expand(file);
+  tree.setCurrentIndex(tree.model()->index(1, 0, file));
+  const auto selected = [&] {
+    return tree.currentIndex().data().toString() == QStringLiteral("greet") &&
+           preview.textCursor().blockNumber() == 1 &&
+           window.findChildren<QFrame *>(QStringLiteral("callGraphSite")).size() == 2;
+  };
+  waitFor(selected, "The repository selection did not update the graph and source together");
+  QDirIterator entries(cache.path(), {"*.sqcache"}, QDir::Files, QDirIterator::Subdirectories);
+  require(entries.hasNext(), "Opt-in desktop cache did not publish a parsed record");
+  if (!images.isEmpty()) {
+    QTest::qWait(80);
+    require(window.grab().save(QDir(images).filePath("repository.png")), "Failed to capture repository");
+  }
+  write(root, "addition.js", "function greet(other) {}\n");
+  reload.click();
+  waitFor([&] { return reload.isEnabled() && tree.model()->rowCount() == 2 && selected(); },
+          "Adding a namesake did not preserve the selected definition");
+  write(root, "greetings.js", "\n" + source);
+  reload.click();
+  waitFor([&] { return reload.isEnabled() && !tree.currentIndex().isValid() &&
+                       preview.toPlainText().isEmpty(); },
+          "A stale selection survived a changed function location");
+  std::cout << "Repository tree, graph, source preview, cache and refresh checks passed.\n";
 }
 
 void verifyUnicodePositions() {
@@ -954,6 +1005,7 @@ int main(int argc, char **argv) {
     sq::gui::applyAppearance();
     verifyEditorNavigation();
     verifyUnicodePositions();
+    verifyRepository(images);
     verifyWidgets(fixture.path(), images);
     verifyStress(fixture.path());
     verifyQueryWorkspace(args.at(1), fixture.path(), images);

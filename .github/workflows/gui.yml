@@ -21,3 +21,5 @@ jobs:
         run: make -j"$(nproc)" gui gui-test
       - name: Test the experiment panel controls offscreen
         run: make -f gui/experiments.mk gui-experiments-test
+      - name: Exercise desktop upgrade and rollback independently of the CLI
+        run: bash tests/desktop-packaging.sh

@@ -4,7 +4,7 @@ This optional Qt 6 Widgets application uses the same Tree-sitter parsers,
 read-only SQLite index and query engine as the command line. Its **Trace
 explorer** follows a selected parameter into call arguments, and **Query
 workspace** runs native SQL and Sourcequery commands. The desktop is a
-preview for [v0.3](roadmap.md), with a separate binary and release. The default `make`, CLI tests and CLI package require no Qt.
+preview for [v0.3](roadmap.md), with [separate installation](../docs/desktop-install.md). The default `make`, CLI tests and CLI package require no Qt.
 
 ## Run the exhibition example
 
@@ -17,13 +17,41 @@ make -j4 gui
 build/sourcequery-gui gui/exhibition
 ```
 
-Choose `exhibit.py`, `prepare_exhibit` and `title`. Set depth to 4 and click
+Choose `exhibit.py`, `prepare_exhibit` and `title`. Click
 **Run trace** or press **Ctrl+Enter**. Expand the three branches. Two begin
 at the same call site, where the guide uses the same value twice. Select a
 node to compare argument positions and the receiving parameters. The
 inspector highlights the caller's source line. Arrow keys navigate the
 tree. **Ctrl+C** copies the selected node's details when the tree has focus.
 Use **Ctrl+O** to choose another folder or reindex the current one.
+
+## Repository
+
+Open **Repository** to browse folders, files and functions. Select a function
+to see its source and one hop of callers and outgoing calls. Each side shows
+up to eight sites per page. Select a call site or definition link to open
+that location in the source pane. Incoming calls require a resolved argument
+link. Calls without mapped arguments can appear only on the outgoing side.
+
+With **Reload** or **Ctrl+R**, the previous snapshot stays available until
+the replacement is ready. **Cancel indexing** discards a pending replacement.
+Cancellation is cooperative. An active parser or filesystem operation may
+finish first. The desktop restores matching definitions by path and position
+and clears stale selections when it cannot confirm their identity.
+
+### Reuse parsed files
+
+Run `build/sourcequery-gui --cache-index /path/to/project` to opt into
+persistent parser records. This writes **source bytes** and parser output
+to the application cache under Qt's user cache directory. On Linux this is
+normally `$XDG_CACHE_HOME/Sharur/Sharur Sourcequery`, falling back to
+`~/.cache/Sharur/Sharur Sourcequery`. Close the app before clearing those
+records. Omitting the flag disables both cache reads and writes.
+
+Each refresh reads current source and rules, reuses parser output for exact
+matches and rebuilds the SQLite index and relationships. Missing, stale or
+damaged records fall back to parsing. A file or serialized payload over
+64 MiB bypasses cache storage and remains eligible for indexing.
 
 ## Query workspace
 
@@ -69,9 +97,8 @@ opening a folder. Legacy prototype flags remain CLI-only.
 ## Reading the result
 
 The function selector includes the definition's line and UTF-8 byte column.
-The backend restricts the origin by parameter ID before applying result
-limits. Depth ranges from 1 to 16. A partial index or capped result gets a
-warning. See [the trace guide](../docs/querying.md) for resolution limits.
+The backend restricts the origin by parameter ID. TRACE follows resolved
+arguments until forwarding stops or a cycle closes. It has no depth cap. See [the trace guide](../docs/querying.md) for resolution limits.
 
 Source previews check the current bytes against the indexed SHA-256. Reopen
 the folder to pick up edits. The inspector displays at most 201 nearby lines
@@ -109,4 +136,4 @@ The **Experiments** tab exposes eight optional tools. Select the unpacked
 [experiment gallery](experiments.md) as the trusted installation. Use a
 directory separate from the code you’re exploring. Select an experiment
 and enter its inputs, then choose **Run experiment**. Merely switching tabs
-does not launch an analysis. The other two workspaces run without the gallery.
+does not launch an analysis. The other workspaces run without the gallery.

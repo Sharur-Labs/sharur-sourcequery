@@ -6,6 +6,13 @@ arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
 C++, Rust, Go, [Java](docs/languages/java.md), [C#](docs/languages/csharp.md)
 and [Ruby, including Rails application code](docs/languages/rails.md).
 
+## v0.3 development
+
+The optional [Qt desktop workspace](gui/README.md) adds a repository tree,
+a call graph and source previews. The [Python tools](docs/python.md) expose
+named operations over the native index. See the [integration plan](docs/v0.3.md)
+for current scope and verification.
+
 ## Live demo
 
 [**Open the Sourcequery playground →**](https://sharur.ai/projects/sourcequery/)

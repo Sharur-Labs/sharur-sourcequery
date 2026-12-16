@@ -1493,6 +1493,13 @@ void applyAppearance() {
       background: @inset; color: @chalk; border-bottom-color: @mist;
     }
     QLabel#querySourceLocation { color: @mist; background: @slate; padding: 8px 10px; }
+    QTreeView#repositoryTree { background: @inset; border: 1px solid @slate; outline: 0; }
+    QTreeView#repositoryTree::item { padding: 4px 0; }
+    QTreeView#repositoryTree::item:selected { color: @chalk; background: @edge; }
+    QFrame#callGraphRoot { background: @slate; border: 1px solid @ochre; border-radius: 5px; }
+    QFrame#callGraphSite { background: @inset; border: 1px solid @edge; border-radius: 5px; }
+    QLabel#callGraphStatus, QLabel#repositoryCoverage { color: @muted; }
+    QLabel#repositoryLocation { color: @mist; padding: 6px; }
     QWidget#queryPreviewPanel { background: @inset; }
     QTreeWidget#queryHistory, QTableView#queryResults, QPlainTextEdit#queryEditor,
     QPlainTextEdit#queryNotice, QTreeWidget#queryTree { border: 1px solid @slate; background: @inset; }
