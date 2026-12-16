@@ -150,6 +150,61 @@ CppResolver::CppResolver(const std::vector<SourceFile> &files,
       method.static_member = method.static_member || function.static_member;
     }
   }
+
+  // Only after all headers have contributed their declarations can we tell
+  // whether a method overrides a virtual base without spelling "override".
+  struct Bases {
+    std::vector<Owner *> direct;
+    bool final_class = false;
+  };
+  std::map<Owner *, Bases> bases;
+  for (const auto &file : files) {
+    detail::check_cancelled(cancelled);
+    if (file.language != "cpp") {
+      continue;
+    }
+    auto &local = local_.at(&file).owners;
+    for (const auto &edge : file.cpp_bases) {
+      detail::check_cancelled(cancelled);
+      auto &owners = local.count(edge.owner) ? local : shared_.owners;
+      const auto derived = owners.find(edge.owner);
+      if (derived == owners.end()) {
+        continue;
+      }
+      const auto name = qualify(file, parent_scope(edge.owner), edge.base);
+      auto &parents = bases[&derived->second];
+      parents.final_class = edge.final_class;
+      for (auto *scope : {&local, &shared_.owners}) {
+        const auto base = scope->find(name);
+        if (base != scope->end()) {
+          parents.direct.push_back(&base->second);
+        }
+      }
+    }
+  }
+  for (const auto &[derived, parents] : bases) {
+    auto pending = parents.direct;
+    std::set<Owner *> visited{derived};
+    while (!pending.empty()) {
+      detail::check_cancelled(cancelled);
+      auto *base = pending.back();
+      pending.pop_back();
+      if (!visited.insert(base).second) {
+        continue;
+      }
+      for (const auto &[name, inherited] : base->methods) {
+        // An inherited declaration hides an unrelated free function.
+        // Do not guess which base implementation would be selected.
+        auto &member = derived->methods[name];
+        if (!parents.final_class && (inherited.blocked || inherited.ambiguous)) {
+          member.blocked = true;
+        }
+      }
+      if (const auto *more = lookup(bases, base)) {
+        pending.insert(pending.end(), more->direct.begin(), more->direct.end());
+      }
+    }
+  }
 }
 
 const CppResolver::Owner *CppResolver::local_owner(const SourceFile &source,

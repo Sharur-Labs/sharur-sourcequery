@@ -66,6 +66,31 @@ void show(Widget &widget, int x) { widget.press(x); })"),
   EXPECT_EQ(result[1].target, nullptr);
 }
 
+TEST(NativeCppLinks, FollowsVirtualDeclarationsAcrossHeadersWithoutOverrideKeyword) {
+  const std::vector files{
+      parse_cpp("base.hpp", "namespace ui { struct Widget { virtual void press(int x) {} }; }"),
+      parse_cpp("canvas.hpp", R"(#include "base.hpp"
+namespace ui {
+struct Layer : Widget {};
+struct Canvas : Layer { void press(int x); };
+struct Child : Canvas { void press(int x) override {} };
+struct Fixed final : Layer { void press(int x) {} };
+})"),
+      parse_cpp("canvas.cpp", R"(#include "canvas.hpp"
+void ui::Canvas::press(int x) {}
+void show(ui::Canvas &open, ui::Fixed &fixed, int x) {
+  open.press(x);
+  fixed.press(x);
+})"),
+  };
+  const auto result = sq::links(files);
+  ASSERT_EQ(result.size(), 2U);
+  EXPECT_EQ(result[0].target, nullptr);
+  EXPECT_EQ(result[0].status, "unsupported");
+  ASSERT_EQ(files[1].functions.size(), 2U);
+  EXPECT_EQ(result[1].target, &files[1].functions[1].parameters[0]);
+}
+
 TEST(NativeCppLinks, KeepsVirtualOverloadedAndShadowedCallsUnresolved) {
   const std::vector files{
       parse_cpp("paint.hpp", R"(struct Painter {

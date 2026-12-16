@@ -185,6 +185,10 @@ struct Function {
 struct Import {
   std::string local, module, member; // member empty denotes module binding
 };
+struct CppBase {
+  std::string owner, base;
+  bool final_class = false;
+};
 struct SourceFile {
   std::string path, language;
   std::vector<Function> functions;
@@ -202,6 +206,7 @@ struct SourceFile {
   Names cpp_call_names = {};
   Names cpp_classes = {};
   Names cpp_local_classes = {};
+  std::vector<CppBase> cpp_bases = {};
   // Qualified declarations preserve member hiding and staticness across files.
   Names cpp_declared_members = {};
   Names cpp_static_members = {};

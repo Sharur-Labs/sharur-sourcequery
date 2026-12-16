@@ -17,7 +17,7 @@ namespace {
 namespace fs = std::filesystem;
 
 // Bump this for incompatible format, extraction, or language grammar changes.
-constexpr std::string_view format = "SQSC\x02";
+constexpr std::string_view format = "SQSC\x03";
 constexpr std::size_t max_entry_bytes = std::size_t{64} * 1024 * 1024;
 // Keep these static spellings in sync with lifecycle_syntax::branch_arm and
 // Ruby's branch extraction. BranchArm's views outlive the deserialization buffer.
@@ -54,8 +54,8 @@ template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const SourceFile *) {
   archive(value.functions, value.has_errors, value.imports, value.package, value.receiver_types,
           value.python_bases, value.cpp_call_names, value.cpp_classes, value.cpp_local_classes,
-          value.cpp_declared_members,
-          value.cpp_static_members, value.cpp_blocked_members);
+          value.cpp_bases, value.cpp_declared_members, value.cpp_static_members,
+          value.cpp_blocked_members);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const Function *) {
@@ -63,6 +63,10 @@ void fields(Archive &archive, Record &value, const Function *) {
           value.assignments, value.eligible, value.file_local, value.static_member, value.scope,
           value.exports, value.returns, value.parameter_uses, value.parameter_use_aliases,
           value.cpp_template, value.member);
+}
+template <typename Archive, typename Record>
+void fields(Archive &archive, Record &value, const CppBase *) {
+  archive(value.owner, value.base, value.final_class);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const Import *) {

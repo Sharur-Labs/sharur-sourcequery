@@ -207,14 +207,6 @@ struct CppReceiver {
 using CppBindings = std::unordered_map<std::string_view, std::vector<CppReceiver>>;
 using CppTypeShadows = std::unordered_map<std::string_view, ByteOffset>;
 
-struct CppClass {
-  Names bases, methods;
-  std::unordered_set<std::string> virtual_methods;
-  bool final_class = false;
-};
-
-using CppClasses = std::unordered_map<std::string, CppClass>;
-
 auto visible_cpp_receiver(const CppBindings &bindings, std::string_view name, ByteOffset offset)
     -> const CppReceiver * {
   const auto found = bindings.find(name);
@@ -459,7 +451,7 @@ private:
   }
 
   void cpp_record_methods(TSNode node, const Nodes &ancestors,
-                          std::unordered_set<std::string> &seen, CppClasses &classes) {
+                          std::unordered_set<std::string> &seen) {
     const auto owner = cpp_lexical_class(ancestors);
     if (ts_node_is_null(field(owner, "name")) ||
         std::any_of(ancestors.begin(), ancestors.end(), [](TSNode parent) {
@@ -469,7 +461,7 @@ private:
     }
     const auto scope = c_scope(ancestors);
     const auto owner_name = join(scope, scope.size());
-    auto &info = classes[owner_name];
+    const bool final_class = cpp_has_child(owner, "virtual_specifier");
     for (const auto declarator : fields(node, "declarator")) {
       if (!c_declares_function(declarator)) {
         continue;
@@ -483,7 +475,6 @@ private:
       const auto duplicate = !seen.insert(full).second;
       if (!duplicate) {
         file_->cpp_declared_members.push_back(full);
-        info.methods.push_back(name);
       }
       const auto virtual_method =
           cpp_has_child(node, "virtual") || std::any_of(parts.begin(), parts.end(), [&](TSNode part) {
@@ -491,11 +482,8 @@ private:
           });
       // A final receiver has no derived overrides. Its own definition is
       // still subject to the same declaration and overload checks.
-      if (duplicate || (virtual_method && !info.final_class) || cpp_unsupported_definition(ancestors)) {
+      if (duplicate || (virtual_method && !final_class) || cpp_unsupported_definition(ancestors)) {
         file_->cpp_blocked_members.push_back(full);
-      }
-      if (virtual_method) {
-        info.virtual_methods.insert(name);
       }
       if (c_static(node) && cpp_static_methods_.insert(full).second) {
         file_->cpp_static_members.push_back(full);
@@ -503,68 +491,13 @@ private:
     }
   }
 
-  void cpp_record_inherited_methods(const CppClasses &classes,
-                                    std::unordered_set<std::string> &declared) {
-    std::unordered_set<std::string> blocked(file_->cpp_blocked_members.begin(),
-                                            file_->cpp_blocked_members.end());
-    auto owners = file_->cpp_classes;
-    owners.insert(owners.end(), file_->cpp_local_classes.begin(), file_->cpp_local_classes.end());
-    for (const auto &owner : owners) {
-      const auto info = classes.find(owner);
-      if (info == classes.end() || info->second.bases.empty()) {
-        continue;
-      }
-      std::vector<std::string> pending{owner};
-      std::unordered_set<std::string> visited{owner};
-      while (!pending.empty()) {
-        auto derived = std::move(pending.back());
-        pending.pop_back();
-        const auto &bases = classes.at(derived).bases;
-        for (const auto &spelling : bases) {
-          auto scope = derived.rfind("::");
-          auto base = spelling;
-          if (spelling.compare(0, 2, "::") == 0) {
-            base.erase(0, 2);
-          } else {
-            while (scope != std::string::npos) {
-              const auto prefix = derived.substr(0, scope + 2);
-              const auto candidate = prefix + spelling;
-              const auto head = prefix + spelling.substr(0, spelling.find("::"));
-              if (blocked.count(head + "::") != 0 || classes.count(candidate) != 0) {
-                base = candidate;
-                break;
-              }
-              scope = derived.substr(0, scope).rfind("::");
-            }
-          }
-          const auto found = classes.find(base);
-          if (found == classes.end() || !visited.insert(base).second) {
-            continue;
-          }
-          pending.push_back(base);
-          for (const auto &method : found->second.methods) {
-            const auto full = owner + "::" + method;
-            if (declared.insert(full).second) {
-              file_->cpp_declared_members.push_back(full);
-            }
-            if (!info->second.final_class && found->second.virtual_methods.count(method) != 0 &&
-                blocked.insert(full).second) {
-              file_->cpp_blocked_members.push_back(full);
-            }
-          }
-        }
-      }
-    }
-  }
-
   void c_file_symbols(TSNode root) {
     std::unordered_set<std::string> cpp_methods;
     std::unordered_set<std::string> cpp_classes, cpp_local_classes;
-    CppClasses class_info;
     syntax::walk(root, [&](TSNode node, const Nodes &ancestors) {
       const auto kind = type(node);
       if (cpp() && is_one_of(kind, {"function_definition", "declaration", "field_declaration"})) {
-        cpp_record_methods(node, ancestors, cpp_methods, class_info);
+        cpp_record_methods(node, ancestors, cpp_methods);
       }
       if (is_definition(kind) || is_anonymous_function(kind)) {
         return false;
@@ -586,10 +519,8 @@ private:
             if (seen.insert(full).second) {
               classes.push_back(full);
             }
+            const bool final_class = cpp_has_child(node, "virtual_specifier");
             for (const auto child : named_children(node)) {
-              if (type(child) == "virtual_specifier" && text(child) == "final") {
-                class_info[full].final_class = true;
-              }
               if (type(child) != "base_class_clause") {
                 continue;
               }
@@ -597,7 +528,7 @@ private:
                 if (cpp_type_path(base)) {
                   const auto parts = path(base);
                   if (!parts.empty()) {
-                    class_info[full].bases.push_back(join(parts, parts.size()));
+                    file_->cpp_bases.push_back({full, join(parts, parts.size()), final_class});
                   }
                 }
               }
@@ -626,7 +557,6 @@ private:
               if (cpp() && kind == "field_declaration" &&
                   !ts_node_is_null(field(cpp_lexical_class(ancestors), "name"))) {
                 file_->cpp_blocked_members.push_back(full);
-                class_info[join(scope, scope.size())].methods.emplace_back(text(name));
               }
             } else if (c_static(node)) {
               c_internal_.insert(full);
@@ -636,9 +566,6 @@ private:
       }
       return true;
     });
-    if (cpp()) {
-      cpp_record_inherited_methods(class_info, cpp_methods);
-    }
   }
 
   auto parameter_nodes(TSNode node) const -> Nodes {

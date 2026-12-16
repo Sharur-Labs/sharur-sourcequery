@@ -195,7 +195,10 @@ TEST(CompiledNative, RecordsCppDispatchBlockersAndAnonymousOwners) {
   EXPECT_EQ(file.cpp_classes, (sq::Names{"scene::Widget", "scene::Panel"}));
   EXPECT_EQ(file.cpp_local_classes, (sq::Names{"scene::Temporary"}));
   EXPECT_EQ(file.cpp_blocked_members,
-            (sq::Names{"scene::Widget::update", "scene::Widget::show", "scene::Panel::update"}));
+            (sq::Names{"scene::Widget::update", "scene::Widget::show"}));
+  ASSERT_EQ(file.cpp_bases.size(), 1U);
+  EXPECT_EQ(file.cpp_bases.front().owner, "scene::Panel");
+  EXPECT_EQ(file.cpp_bases.front().base, "Widget");
   EXPECT_EQ(file.cpp_static_members, (sq::Names{"scene::Widget::hide"}));
   ASSERT_EQ(file.functions.size(), 2U);
   EXPECT_TRUE(file.functions[0].member);

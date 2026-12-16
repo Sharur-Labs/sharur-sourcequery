@@ -46,6 +46,7 @@ sq::SourceFile model(std::string_view source) {
   file.cpp_call_names = {"canonical"};
   file.cpp_classes = {"ns::Owner"};
   file.cpp_local_classes = {"Local"};
+  file.cpp_bases.push_back({"ns::Owner", "::Parent", true});
   file.cpp_declared_members = {"ns::Owner::run", "Local::create"};
   file.cpp_static_members = {"Local::create"};
   file.cpp_blocked_members = {"ns::Owner::run"};
@@ -94,6 +95,10 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_EQ(cached->cpp_call_names, file.cpp_call_names);
   EXPECT_EQ(cached->cpp_classes, file.cpp_classes);
   EXPECT_EQ(cached->cpp_local_classes, file.cpp_local_classes);
+  ASSERT_EQ(cached->cpp_bases.size(), 1U);
+  EXPECT_EQ(cached->cpp_bases[0].owner, "ns::Owner");
+  EXPECT_EQ(cached->cpp_bases[0].base, "::Parent");
+  EXPECT_TRUE(cached->cpp_bases[0].final_class);
   EXPECT_EQ(cached->cpp_declared_members, file.cpp_declared_members);
   EXPECT_EQ(cached->cpp_static_members, file.cpp_static_members);
   EXPECT_EQ(cached->cpp_blocked_members, file.cpp_blocked_members);
