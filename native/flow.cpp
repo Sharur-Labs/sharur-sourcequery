@@ -981,7 +981,7 @@ void visit_links(const std::vector<SourceFile> &files,
         }
         const auto resolution = resolver.resolve(file, caller, call);
         if (target) {
-          target(call, resolution.function);
+          target(call, resolution);
         }
         if (call.arguments.empty()) {
           continue;

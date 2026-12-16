@@ -695,10 +695,10 @@ private:
           }
           graph_->add_edge(argument.input, parameters_.at(link.target), argument.call);
         },
-        [&](const Call &, const Function *target) {
+        [&](const Call &, const CallResolution &resolution) {
           const auto call = calls_.at(call_index++);
-          if (target != nullptr && graph_->points[call].active) {
-            graph_->add_receiver(definitions_.at(target), call);
+          if (resolution.function != nullptr && graph_->points[call].active) {
+            graph_->add_receiver(definitions_.at(resolution.function), call);
           }
         });
   }

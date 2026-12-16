@@ -57,10 +57,13 @@ enum class CompletionName;
 struct CompletionMatches;
 }
 struct CompletionResult;
+enum class CallGraphIndex { disabled, enabled };
+
 class QueryEngine {
 public:
   explicit QueryEngine(std::vector<SourceFile> files,
-                       const std::function<bool()> &cancelled = {});
+                       const std::function<bool()> &cancelled = {},
+                       CallGraphIndex call_graph = CallGraphIndex::disabled);
   ~QueryEngine();
   // Create readers before dispatch. Give each worker its own connection.
   [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;

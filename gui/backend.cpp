@@ -58,7 +58,8 @@ class LocalSnapshot final : public QuerySnapshot {
 public:
   LocalSnapshot(std::vector<SourceFile> sources, std::vector<Rule> rules,
                 const std::function<bool()> &cancelled)
-      : engine_(std::move(sources), cancelled), rules_(std::move(rules)) {}
+      : engine_(std::move(sources), cancelled, CallGraphIndex::enabled),
+        rules_(std::move(rules)) {}
 
   std::unique_ptr<QueryEngine> reader() const override {
     const std::lock_guard lock(readerMutex_);

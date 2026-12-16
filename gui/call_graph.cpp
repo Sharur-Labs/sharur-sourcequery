@@ -38,13 +38,6 @@ struct Neighborhood {
   std::array<std::optional<std::int64_t>, 2> totals;
 };
 
-constexpr auto fromIncoming = R"sql(
-FROM parameters AS p
-CROSS JOIN argument_links AS l ON l.target_parameter_id = p.id
-CROSS JOIN arguments AS a ON a.id = l.argument_id
-WHERE p.function_id = :id
-)sql";
-
 QString stringCell(const Row &row, std::size_t column) {
   const auto *value = std::get_if<std::string>(&row.at(column));
   return value ? QString::fromStdString(*value) : QString{};
@@ -65,23 +58,14 @@ QString statusLabel(const QString &status) {
   if (status == QStringLiteral("unsupported")) {
     return QStringLiteral("Unsupported");
   }
-  if (status == QStringLiteral("unmapped")) {
-    return QStringLiteral("No mapped arguments");
-  }
-  if (status == QStringLiteral("unresolved")) {
-    return QStringLiteral("Unresolved");
-  }
-  return QStringLiteral("No argument evidence");
+  return QStringLiteral("Unresolved");
 }
 
 constexpr auto incomingPage = R"sql(
 SELECT f.name, file.path, f.line, f.column, file.path, c.line, c.column, 'resolved'
 FROM (
-  SELECT DISTINCT a.call_id
-)sql";
-
-constexpr auto incomingPageTail = R"sql(
-  ORDER BY a.call_id
+  SELECT call_id FROM _call_targets WHERE target_function_id = :id
+  ORDER BY call_id
   LIMIT :page OFFSET :offset
 ) AS sites
 JOIN calls AS c ON c.id = sites.call_id
@@ -90,26 +74,17 @@ JOIN files AS file ON file.id = f.file_id
 ORDER BY c.id
 )sql";
 
-// All resolved arguments at a call site refer to the same function. The
-// remaining argument links can be unmapped, so the definition takes priority.
 constexpr auto outgoingPage = R"sql(
 WITH sites AS (
   SELECT id, callee, line, column FROM calls WHERE function_id = :id
   ORDER BY line, id
   LIMIT :page OFFSET :offset
-), evidence AS (
-  SELECT s.id, MIN(p.function_id) AS target, MAX(l.status) AS status
-  FROM sites AS s
-  LEFT JOIN arguments AS a ON a.call_id = s.id
-  LEFT JOIN argument_links AS l ON l.argument_id = a.id
-  LEFT JOIN parameters AS p ON p.id = l.target_parameter_id
-  GROUP BY s.id
 )
 SELECT COALESCE(f.name, s.callee), file.path, f.line, f.column,
-       :path, s.line, s.column, CASE WHEN f.id IS NOT NULL THEN 'resolved' ELSE e.status END
+       :path, s.line, s.column, t.status
 FROM sites AS s
-JOIN evidence AS e ON e.id = s.id
-LEFT JOIN functions AS f ON f.id = e.target
+JOIN _call_targets AS t ON t.call_id = s.id
+LEFT JOIN functions AS f ON f.id = t.target_function_id
 LEFT JOIN files AS file ON file.id = f.file_id
 ORDER BY s.line, s.id
 )sql";
@@ -142,7 +117,7 @@ LIMIT 2
         const Bindings identity{{"id", id}};
         const auto count =
             direction == incoming
-                ? reader->query(std::string("SELECT COUNT(DISTINCT a.call_id) ") + fromIncoming,
+                ? reader->query("SELECT COUNT(*) FROM _call_targets WHERE target_function_id = :id",
                                 identity)
                 : reader->query("SELECT COUNT(*) FROM calls WHERE function_id = :id", identity);
         result.totals[direction] = std::get<std::int64_t>(count.rows.front().front());
@@ -151,7 +126,7 @@ LIMIT 2
         args.emplace("offset", offsets[direction]);
         Result page;
         if (direction == incoming) {
-          page = reader->query(std::string(incomingPage) + fromIncoming + incomingPageTail, args);
+          page = reader->query(incomingPage, args);
         } else {
           args.emplace("path", location.path.toStdString());
           page = reader->query(outgoingPage, args);
@@ -250,10 +225,8 @@ public:
   explicit View(CallGraph &owner) : owner_(owner) {
     owner_.setObjectName(QStringLiteral("callGraph"));
     auto *layout = new QVBoxLayout(&owner_);
-    auto *coverage = label(
-        QStringLiteral("One hop · Incoming calls require a resolved argument. Calls without "
-                       "mapped arguments may have an unknown target."),
-        &owner_);
+    auto *coverage = label(QStringLiteral("One hop · Targets resolved by static analysis."),
+                           &owner_);
     layout->addWidget(coverage);
     scroll_ = new QScrollArea(&owner_);
     scroll_->setObjectName(QStringLiteral("callGraphScroll"));

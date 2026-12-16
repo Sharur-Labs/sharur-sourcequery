@@ -41,8 +41,8 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
 // One callback per argument, in file/function/call/argument vector order.
 // The Link itself is valid only for the duration of the callback.
 // Optional per-call observation runs once in the same order, including calls
-// without arguments. A missing or ambiguous target is reported as nullptr.
-using CallTargetVisitor = std::function<void(const Call &, const Function *)>;
+// without arguments, and reports the resolution before argument binding.
+using CallTargetVisitor = std::function<void(const Call &, const CallResolution &)>;
 void visit_links(const std::vector<SourceFile> &files,
                  const std::function<void(const Link &)> &visit,
                  const CallTargetVisitor &target = {},

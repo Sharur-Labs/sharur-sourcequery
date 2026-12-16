@@ -139,6 +139,19 @@ CREATE INDEX flows_by_argument ON _flow_edges(argument_id);
 CREATE INDEX parameter_uses_by_parameter ON parameter_uses(parameter_id);
 )sql";
 
+constexpr const char *call_graph_schema = R"sql(
+CREATE TABLE _call_targets (
+    call_id INTEGER PRIMARY KEY REFERENCES calls(id),
+    target_function_id INTEGER REFERENCES functions(id),
+    status TEXT NOT NULL
+);
+)sql";
+
+constexpr const char *call_graph_indexes = R"sql(
+CREATE INDEX _call_targets_by_function ON _call_targets(target_function_id)
+WHERE target_function_id IS NOT NULL;
+)sql";
+
 constexpr std::size_t max_rows = 1'000;
 constexpr std::size_t max_result_bytes = std::size_t{8} * 1024 * 1024;
 constexpr int max_value_bytes = 4 * 1024 * 1024;
@@ -172,9 +185,9 @@ void execute(sqlite3 *db, const char *sql) {
   check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
 }
 
-void create_indexes(sqlite3 *db, const std::function<bool()> &cancelled) {
+void create_indexes(sqlite3 *db, const char *sql, const std::function<bool()> &cancelled) {
   if (!cancelled) {
-    execute(db, indexes);
+    execute(db, sql);
     return;
   }
   detail::check_cancelled(cancelled);
@@ -192,7 +205,7 @@ void create_indexes(sqlite3 *db, const std::function<bool()> &cancelled) {
     }
   };
   sqlite3_progress_handler(db, step_interval, stop, &progress);
-  const int code = sqlite3_exec(db, indexes, nullptr, nullptr, nullptr);
+  const int code = sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
   sqlite3_progress_handler(db, 0, nullptr, nullptr);
   if (progress.error) {
     std::rethrow_exception(progress.error);
@@ -293,7 +306,7 @@ const ParameterRows &parameter_rows(const std::vector<ParameterRows> &rows,
 }
 
 void load_index(sqlite3 *db, std::vector<SourceFile> &files,
-                const std::function<bool()> &cancelled) {
+                const std::function<bool()> &cancelled, CallGraphIndex call_graph) {
   struct Counts {
     std::int64_t files = 0, definitions = 0, calls = 0, partial = 0;
   };
@@ -319,8 +332,11 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
   // Parameters belonging to one function occupy consecutive rows. Retain one
   // row range per function for cross-file targets, including sparse positions.
   std::vector<ParameterRows> parameter_ids;
-  // Only local flows need reverse lookup. Cross-file links are streamed in
-  // insertion order, so no repository-wide map or vector of links is needed.
+  // The desktop graph also needs IDs for target functions without parameters.
+  std::unordered_map<const Function *, std::int64_t> function_ids;
+  // Calls and arguments are streamed in insertion order. Only local flows
+  // need a reverse lookup for individual arguments.
+  std::int64_t call_count = 0;
   std::int64_t parameter_count = 0;
   std::int64_t argument_count = 0;
   Blob alias_sites;
@@ -338,6 +354,9 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
       count.calls += static_cast<std::int64_t>(function.calls.size());
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
                                       function.column, function.end_line);
+      if (call_graph == CallGraphIndex::enabled) {
+        function_ids.emplace(&function, function_id);
+      }
       const auto first_parameter_id = parameter_count + 1;
       for (const auto &parameter : function.parameters) {
         detail::check_cancelled(cancelled);
@@ -356,6 +375,9 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
         detail::check_cancelled(cancelled);
         const auto call_id =
             insert(add_call.get(), function_id, call.callee, call.line, call.column);
+        if (call_graph == CallGraphIndex::enabled && call_id != ++call_count) {
+          throw QueryError("Unexpected call index order.");
+        }
         for (auto &argument : call.arguments) {
           detail::check_cancelled(cancelled);
           const auto text = file.argument_source && argument.original_text_length != 0
@@ -437,6 +459,21 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
             });
   std::int64_t argument_id = 0;
   const ParameterRows *target_rows = nullptr;
+  std::int64_t call_id = 0;
+  Statement add_call_target(nullptr, sqlite3_finalize);
+  CallTargetVisitor visit_target;
+  if (call_graph == CallGraphIndex::enabled) {
+    add_call_target = prepare(db, "INSERT INTO _call_targets VALUES (?, ?, ?)");
+    visit_target = [&](const Call &, const CallResolution &resolution) {
+      ++call_id;
+      if (resolution.function != nullptr) {
+        insert(add_call_target.get(), call_id, function_ids.at(resolution.function),
+               resolution.status);
+      } else {
+        insert(add_call_target.get(), call_id, std::monostate{}, resolution.status);
+      }
+    };
+  }
   visit_links(files, [&](const Link &link) {
     detail::check_cancelled(cancelled);
     ++argument_id;
@@ -449,9 +486,12 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
     } else {
       insert(add_link.get(), argument_id, std::monostate{}, link.status);
     }
-  }, {}, cancelled);
+  }, visit_target, cancelled);
   if (argument_count != argument_id) {
     throw QueryError("Incomplete argument index.");
+  }
+  if (call_count != call_id) {
+    throw QueryError("Incomplete call target index.");
   }
 }
 
@@ -918,7 +958,8 @@ struct QueryEngine::Lifetime {
   }
 };
 
-QueryEngine::QueryEngine(std::vector<SourceFile> files, const std::function<bool()> &cancelled)
+QueryEngine::QueryEngine(std::vector<SourceFile> files, const std::function<bool()> &cancelled,
+                         CallGraphIndex call_graph)
     : lifetime_(std::make_shared<Lifetime>()) {
   detail::check_cancelled(cancelled);
   if (use_disk(files, cancelled)) {
@@ -940,10 +981,16 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files, const std::function<bool
     // The flow edge rowid identifies a sparse entry only when it has aliases.
     execute(db_, "CREATE TABLE _trace_alias_sites (flow_id INTEGER PRIMARY KEY, "
                  "positions BLOB NOT NULL);");
-    load_index(db_, files, cancelled);
+    if (call_graph == CallGraphIndex::enabled) {
+      execute(db_, call_graph_schema);
+    }
+    load_index(db_, files, cancelled, call_graph);
     overview_offsets_ = std::make_shared<OverviewOffsets>(files, cancelled);
     lifetime_->files = std::move(files);
-    create_indexes(db_, cancelled);
+    create_indexes(db_, indexes, cancelled);
+    if (call_graph == CallGraphIndex::enabled) {
+      create_indexes(db_, call_graph_indexes, cancelled);
+    }
     detail::check_cancelled(cancelled);
     execute(db_, "COMMIT;");
     protect();
