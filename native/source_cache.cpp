@@ -2,8 +2,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <utility>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace sq {
 namespace {
@@ -312,13 +319,11 @@ bool needs_source(const SourceFile &file, std::string_view source) {
   return needed;
 }
 
-void write_number(std::ostream &stream, std::uint64_t value) {
-  std::array<char, 8> bytes{};
-  for (auto &byte : bytes) {
-    byte = static_cast<char>(value & 255);
+void write_number(char *bytes, std::uint64_t value) {
+  for (int i = 0; i < 8; ++i) {
+    bytes[i] = static_cast<char>(value & 255);
     value >>= 8;
   }
-  stream.write(bytes.data(), bytes.size());
 }
 
 std::uint64_t read_number(std::istream &stream) {
@@ -346,8 +351,8 @@ bool matches_source(std::istream &stream, std::string_view source) {
   return true;
 }
 
-// A private staging directory belongs to just one writer, even when two
-// processes share the cache. The rename publishes the entire closed file at once.
+// Each writer creates its own private file on the destination filesystem. The
+// rename publishes the entire closed file at once, even across processes.
 class StagedEntry {
 public:
   explicit StagedEntry(const fs::path &directory) {
@@ -356,30 +361,74 @@ public:
     for (int attempt = 0; attempt < 8; ++attempt) {
       auto candidate = directory / (".pending-" + std::to_string(time) + "-" +
                                     std::to_string(next.fetch_add(1, std::memory_order_relaxed)));
+#ifdef _WIN32
       auto file = candidate / "entry";
       if (fs::create_directory(candidate)) {
         directory_ = std::move(candidate);
         file_ = std::move(file);
+        stream_ = _wfopen(file_.c_str(), L"wb");
         return;
       }
+#else
+      const int fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      if (fd != -1) {
+        file_ = std::move(candidate);
+        stream_ = ::fdopen(fd, "wb");
+        if (stream_ == nullptr) {
+          ::close(fd);
+        }
+        return;
+      }
+      if (errno != EEXIST) {
+        break;
+      }
+#endif
     }
     throw InvalidEntry{};
   }
 
   ~StagedEntry() {
+    if (stream_ != nullptr) {
+      std::fclose(stream_);
+    }
     std::error_code ignored;
-    fs::remove(file_, ignored);
+    if (!file_.empty()) {
+      fs::remove(file_, ignored);
+    }
+#ifdef _WIN32
     fs::remove(directory_, ignored);
+#endif
   }
 
   StagedEntry(const StagedEntry &) = delete;
   StagedEntry &operator=(const StagedEntry &) = delete;
 
-  [[nodiscard]] const fs::path &file() const { return file_; }
+  void publish(const fs::path &destination, std::string_view source, std::string_view payload) {
+    if (stream_ == nullptr) {
+      return;
+    }
+    std::array<char, format.size() + 24> header{};
+    std::copy(format.begin(), format.end(), header.begin());
+    auto *numbers = header.data() + format.size();
+    write_number(numbers, source.size());
+    write_number(numbers + 8, payload.size());
+    write_number(numbers + 16, checksum(payload));
+    const auto write = [&](std::string_view bytes) {
+      return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), stream_) == bytes.size();
+    };
+    const bool written = write({header.data(), header.size()}) && write(source) && write(payload);
+    if (std::fclose(std::exchange(stream_, nullptr)) == 0 && written) {
+      fs::rename(file_, destination);
+      file_.clear();
+    }
+  }
 
 private:
+#ifdef _WIN32
   fs::path directory_;
+#endif
   fs::path file_;
+  std::FILE *stream_ = nullptr;
 };
 
 } // namespace
@@ -471,34 +520,14 @@ void SourceCache::store(const SourceFile &file, std::string_view source) const {
     writer(root_, file.path, file.language, file);
     const auto payload = writer.bytes();
 
-    if (fs::is_symlink(fs::symlink_status(directory_))) {
+    const auto status = fs::symlink_status(directory_);
+    if (fs::is_symlink(status)) {
       return;
     }
-    fs::create_directories(directory_);
-    const StagedEntry staged(directory_);
-    const auto &temporary = staged.file();
-#ifndef _WIN32
-    fs::permissions(temporary.parent_path(), fs::perms::owner_all);
-#endif
-    std::ofstream stream(temporary, std::ios::binary);
-    if (!stream) {
-      return;
+    if (!fs::is_directory(status)) {
+      fs::create_directories(directory_);
     }
-#ifndef _WIN32
-    fs::permissions(temporary, fs::perms::owner_read | fs::perms::owner_write);
-#endif
-    stream.write(format.data(), format.size());
-    write_number(stream, source.size());
-    write_number(stream, payload.size());
-    write_number(stream, checksum(payload));
-    if (!source.empty()) {
-      stream.write(source.data(), static_cast<std::streamsize>(source.size()));
-    }
-    stream.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-    stream.close();
-    if (stream) {
-      fs::rename(temporary, entry_path(file.path));
-    }
+    StagedEntry(directory_).publish(entry_path(file.path), source, payload);
   } catch (const InvalidEntry &) {
   } catch (const fs::filesystem_error &) {
   } catch (const std::bad_alloc &) {

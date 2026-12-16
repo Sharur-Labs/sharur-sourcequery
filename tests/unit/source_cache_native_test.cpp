@@ -254,6 +254,30 @@ TEST_F(SourceCacheTest, HandlesConcurrentWritersAndAnUnavailableCache) {
   EXPECT_FALSE(unavailable.load(file.path, file.language, "data=x"));
 }
 
+TEST_F(SourceCacheTest, KeepsEntriesPrivateAndCleansUpFailedPublication) {
+  const std::string source = "data=x";
+  const auto file = model(source);
+  const sq::SourceCache cache(cache_path, root);
+  cache.store(file, source);
+  const auto entry = entry_path();
+  ASSERT_FALSE(entry.empty());
+#ifndef _WIN32
+  EXPECT_EQ(fs::status(entry).permissions() & (fs::perms::group_all | fs::perms::others_all),
+            fs::perms::none);
+#endif
+
+  fs::remove(entry);
+  fs::create_directory(entry);
+  cache.store(file, source);
+  EXPECT_TRUE(fs::is_directory(entry));
+  EXPECT_EQ(std::distance(fs::directory_iterator(entry.parent_path()), fs::directory_iterator{}),
+            1);
+
+  fs::remove(entry);
+  cache.store(file, source);
+  EXPECT_TRUE(cache.load(file.path, file.language, source));
+}
+
 TEST_F(SourceCacheTest, IgnoresSymbolicLinks) {
   const std::string source = "data=x";
   const auto file = model(source);
