@@ -1,5 +1,6 @@
 #include "flow.hpp"
 #include "cancellation.hpp"
+#include "cpp_resolver.hpp"
 #include "csharp.hpp"
 #include "java.hpp"
 
@@ -329,7 +330,7 @@ Location rust_location(const fs::path &path, const RustRoots &roots) {
 class Resolver {
 public:
   Resolver(const std::vector<SourceFile> &files, const std::function<bool()> &cancelled)
-      : java_(files, cancelled), csharp_(files, cancelled) {
+      : cpp_(files, cancelled), java_(files, cancelled), csharp_(files, cancelled) {
     RustRoots rust_roots;
     for (const auto &file : files) {
       detail::check_cancelled(cancelled);
@@ -346,10 +347,78 @@ public:
       detail::check_cancelled(cancelled);
       index(file, rust_roots, cancelled);
     }
+    // Imported bases need the complete package and import indexes.
+    for (const auto &file : files) {
+      detail::check_cancelled(cancelled);
+      for (const auto &base : file.python_bases) {
+        const auto parts = name_parts(base, ".");
+        if (parts.empty()) {
+          continue;
+        }
+        const auto candidate = find(imports_, Symbols{file.path, parts.front()});
+        if (!candidate.value || candidate.ambiguous) {
+          continue;
+        }
+        const auto &binding = *candidate.value;
+        auto module = binding.module;
+        if (parts.size() == 2 && !binding.member.empty()) {
+          // from . import base; class Child(base.Parent)
+          if (!module.empty() && module.back() != '.') {
+            module += '.';
+          }
+          module += binding.member;
+        } else if (parts.size() == 1 && binding.member.empty()) {
+          continue;
+        }
+        const auto parent = python_module(file, module);
+        if (parent.value && !parent.ambiguous) {
+          subclassed_.emplace(parent.value->path, parts.size() == 1 ? binding.member : parts.back());
+        }
+      }
+    }
   }
 
   [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
+    if (source.language == "cpp") {
+      const bool template_id = call.cpp_name != 0 && call.callee.find('<') != std::string::npos;
+      if (auto method = cpp_.resolve(source, caller, call)) {
+        if (template_id && method->function && !method->function->cpp_template) {
+          return unsupported;
+        }
+        return *method;
+      }
+      if (call.supported && call.cpp_name != 0 && call.cpp_name <= source.cpp_call_names.size()) {
+        const auto &name = source.cpp_call_names[call.cpp_name - 1];
+        const auto normalized = resolve(source, caller, name, true);
+        // A namespace using-declaration may introduce a competing overload.
+        // Never replace an existing local match with an unrelated target.
+        if (template_id) {
+          if (normalized.function && !normalized.function->cpp_template) {
+            return unsupported;
+          }
+        } else {
+          const auto direct = resolve(source, caller, call.callee, true);
+          if (direct.function != nullptr || std::string_view(direct.status) == "ambiguous") {
+            return normalized.function == direct.function ? direct : ambiguous;
+          }
+        }
+        return normalized;
+      }
+    }
+    if (call.receiver != 0 && (source.language == "python" || ecmascript(source.language))) {
+      if (caller.scope.empty() || call.receiver > source.receiver_types.size()) {
+        return unsupported;
+      }
+      if (source.language == "python" &&
+          subclassed_.count({source.path, caller.scope.substr(0, caller.scope.find('@'))})) {
+        return unsupported;
+      }
+      const auto &name = source.receiver_types[call.receiver - 1];
+      auto method = resolve_match(find(script_members_, Member{source.path, caller.scope, name}));
+      method.bound_receiver = method.function != nullptr && source.language == "python";
+      return method;
+    }
     if (source.language == "java") {
       const auto names = name_parts(call.callee, ".");
       if (!call.supported || names.empty()) {
@@ -397,6 +466,7 @@ public:
 
 private:
   using Symbols = std::pair<std::string_view, std::string>;
+  using Member = std::tuple<std::string_view, std::string_view, std::string_view>;
   using Shared = std::tuple<std::string, std::string, std::string>;
   using Visited = std::set<Symbols>;
 
@@ -435,7 +505,11 @@ private:
     }
     for (const auto &function : file.functions) {
       detail::check_cancelled(cancelled);
-      if (!function.eligible) {
+      if (function.member && (file.language == "python" || ecmascript(file.language))) {
+        add_candidate(script_members_[{file.path, function.scope, function.name}], &function);
+        continue;
+      }
+      if (!function.eligible || (file.language == "cpp" && cpp_.is_member(file, function))) {
         continue;
       }
       if (file.language == "ruby") {
@@ -772,12 +846,15 @@ private:
     return from_module(source, binding.module, rest, std::move(visited));
   }
 
+  CppResolver cpp_;
   JavaResolver java_;
   CSharpResolver csharp_;
   std::map<std::string, const SourceFile *> files_;
   std::map<const SourceFile *, Location> locations_;
   std::map<Names, Candidates<SourceFile>> python_modules_, python_src_modules_;
   std::map<std::string, std::set<std::string>> go_packages_;
+  std::set<Symbols> subclassed_;
+  std::map<Member, Candidates<Function>> script_members_;
   std::map<Symbols, Candidates<Function>> local_, exports_;
   std::map<Symbols, Candidates<Import>> imports_;
   std::map<Shared, Candidates<Function>> shared_;
@@ -801,7 +878,7 @@ public:
     }
   }
 
-  std::vector<const Parameter *> bind(const Call &call) const {
+  std::vector<const Parameter *> bind(const Call &call, bool bound_receiver) const {
     std::vector<const Parameter *> parameters;
     parameters.reserve(call.arguments.size());
     std::unordered_map<const Parameter *, int> supplied;
@@ -812,11 +889,14 @@ public:
                  (argument.kind == BindingKind::variadic_positional && argument.text == "...");
         });
     bool expanded = false;
-    int position = 0;
+    int position = bound_receiver ? 1 : 0;
     for (const auto &argument : call.arguments) {
       const Parameter *parameter = nullptr;
       if (named_ && !expanded_keywords && argument.kind == BindingKind::keyword) {
         parameter = find(keywords_, argument_keyword(argument));
+        if (bound_receiver && parameter != nullptr && parameter->position == 1) {
+          parameter = nullptr;
+        }
       } else if (argument.kind == BindingKind::variadic_positional) {
         expanded = true;
       } else if (argument.kind == BindingKind::positional && !expanded) {
@@ -994,7 +1074,7 @@ void visit_links(const std::vector<SourceFile> &files,
         }
         const auto signature = signatures.try_emplace(resolution.function, *resolution.function,
                                                       file.language);
-        const auto parameters = signature.first->second.bind(call);
+        const auto parameters = signature.first->second.bind(call, resolution.bound_receiver);
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];
           visit(

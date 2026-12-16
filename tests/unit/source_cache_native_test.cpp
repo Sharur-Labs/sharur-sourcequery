@@ -41,6 +41,14 @@ sq::SourceFile model(std::string_view source) {
   file.language = "javascript";
   file.has_errors = true;
   file.package = "library";
+  file.receiver_types = {"write"};
+  file.python_bases = {"Base", "models.Record"};
+  file.cpp_call_names = {"canonical"};
+  file.cpp_classes = {"ns::Owner"};
+  file.cpp_local_classes = {"Local"};
+  file.cpp_declared_members = {"ns::Owner::run", "Local::create"};
+  file.cpp_static_members = {"Local::create"};
+  file.cpp_blocked_members = {"ns::Owner::run"};
   file.imports.push_back({"write", "disk", "save"});
   auto &function = file.functions.emplace_back();
   function.name = "store";
@@ -50,12 +58,16 @@ sq::SourceFile model(std::string_view source) {
   function.eligible = false;
   function.file_local = true;
   function.static_member = true;
+  function.cpp_template = true;
+  function.member = true;
   function.scope = "Service";
   function.exports = {"default", "store"};
   function.parameters.push_back({"data", 1, 1, 7, sq::BindingKind::keyword_only});
   const sq::BranchPath branches{{5, 8, 82, 3, 3, 2, "unless"}};
   auto &call = function.calls.emplace_back();
   call = {"write", 4, 5, {}, false, 10, 80, branches};
+  call.receiver = 1;
+  call.cpp_name = 1;
   call.arguments.push_back({"data=", 1, 4, 12, 0, {"data", "value"}, sq::BindingKind::keyword,
                             0, 4, static_cast<sq::ByteOffset>(source.size())});
   function.assignments.push_back({"saved", {"data"}, 10, 82, 4, 5, sq::CallSite{10, 80},
@@ -77,6 +89,14 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_EQ(cached->path, file.path);
   EXPECT_EQ(cached->language, file.language);
   EXPECT_EQ(cached->package, "library");
+  EXPECT_EQ(cached->receiver_types, file.receiver_types);
+  EXPECT_EQ(cached->python_bases, file.python_bases);
+  EXPECT_EQ(cached->cpp_call_names, file.cpp_call_names);
+  EXPECT_EQ(cached->cpp_classes, file.cpp_classes);
+  EXPECT_EQ(cached->cpp_local_classes, file.cpp_local_classes);
+  EXPECT_EQ(cached->cpp_declared_members, file.cpp_declared_members);
+  EXPECT_EQ(cached->cpp_static_members, file.cpp_static_members);
+  EXPECT_EQ(cached->cpp_blocked_members, file.cpp_blocked_members);
   EXPECT_TRUE(cached->has_errors);
   ASSERT_EQ(cached->imports.size(), 1U);
   EXPECT_EQ(cached->imports.front().local, "write");
@@ -94,6 +114,11 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_FALSE(function.eligible);
   EXPECT_TRUE(function.file_local);
   EXPECT_TRUE(function.static_member);
+  EXPECT_TRUE(function.cpp_template);
+  EXPECT_TRUE(function.member);
+  ASSERT_FALSE(function.calls.empty());
+  EXPECT_EQ(function.calls.front().receiver, 1U);
+  EXPECT_EQ(function.calls.front().cpp_name, 1U);
   EXPECT_EQ(function.scope, "Service");
   EXPECT_EQ(function.exports, (sq::Names{"default", "store"}));
   ASSERT_EQ(function.parameters.size(), 1U);
@@ -189,6 +214,18 @@ TEST_F(SourceCacheTest, RequiresMatchingProjectPathLanguageAndExactBytes) {
   cache.store(file, "data=y");
   EXPECT_FALSE(cache.load(file.path, file.language, source));
   EXPECT_TRUE(cache.load(file.path, file.language, "data=y"));
+}
+
+TEST_F(SourceCacheTest, RejectsDanglingCallNameIndices) {
+  const std::string source = "data=" + std::string(250, 'x');
+  sq::SourceCache cache(cache_path, root);
+  for (const bool receiver : {true, false}) {
+    auto file = model(source);
+    auto &call = file.functions.front().calls.front();
+    (receiver ? call.receiver : call.cpp_name) = 2;
+    cache.store(file, source);
+    EXPECT_FALSE(cache.load(file.path, file.language, source));
+  }
 }
 
 TEST_F(SourceCacheTest, TreatsCorruptAndUnsupportedVersionsAsMisses) {
