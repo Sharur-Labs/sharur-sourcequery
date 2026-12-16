@@ -1108,7 +1108,11 @@ void QueryWorkspace::populateTrace(const Statement &statement) {
   if (traceTree_->topLevelItemCount() == 0) {
     new QTreeWidgetItem(traceTree_, {QStringLiteral("No matching hops")});
   }
-  traceTree_->expandToDepth(result.rows.size() < 300 ? 16 : 2);
+  if (result.rows.size() < 300) {
+    traceTree_->expandAll();
+  } else {
+    traceTree_->expandToDepth(2);
+  }
   traceTree_->setCurrentItem(traceTree_->topLevelItem(0));
 }
 
