@@ -76,6 +76,31 @@ def check_pack(compare_cli, project, options, files, rows, labels=()):
         compare_cli([*arguments, "--format", layout])
 
 
+def check_methods(compare_cli):
+    with tempfile.TemporaryDirectory(prefix="sourcequery-methods-") as directory:
+        project = Path(directory)
+        (project / "Presentation.java").write_text(
+            "final class Presentation {\n"
+            "  void greet(String name) {\n"
+            "    this.reset();\n"
+            "    this.display(name);\n"
+            "  }\n"
+            "  void reset() {}\n"
+            "  void display(String text) {}\n"
+            "}\n", encoding="utf-8",
+        )
+        (project / "size.cpp").write_text(
+            "void show(const std::string &name) { draw(name.size()); }\n", encoding="utf-8",
+        )
+        args = ["-q", "CALLS FROM 'greet'", "-q", "TRACE PARAMETER 'name' IN 'greet'",
+                "-q", "TRACE PARAMETER 'name' IN 'show'", "-q", "LOCATE 'name'"]
+        check_pack(compare_cli, project, args, 2, (2, 1, 0, 2))
+        trace = compare_cli([project, "-q", args[3], "--format", "classic"])
+        require("this.display" in trace and "display(text)" in trace and "this.reset" not in trace,
+                "Only the method with an explicit forwarded argument should be a TRACE hop")
+        print("PASS  method calls, argument forwarding and receiver-only reads")
+
+
 def check_synthetic(compare_cli):
     with tempfile.TemporaryDirectory(prefix="sourcequery-ab-") as directory:
         project = Path(directory)
@@ -121,6 +146,7 @@ def main():
             path = Path("examples") / pack
             check_pack(compare_cli, path.parent, ["--pack", path], files, rows, labels)
             print(f"PASS  {path} ({files} source files, {len(rows)} queries)")
+        check_methods(compare_cli)
         check_synthetic(compare_cli)
         if args.window_test:
             env = dict(os.environ, QT_QPA_PLATFORM="offscreen")

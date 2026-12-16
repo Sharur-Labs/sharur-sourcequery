@@ -233,6 +233,27 @@ WHERE parameter = :parameter AND function_name = :caller
 ORDER BY path, call_line, argument_position;
 ```
 
+### Trace a method parameter
+
+Use the method's declared name in `IN`. Select the file relative to the
+indexed directory. For example, run this from the checkout.
+
+```sh
+build/sourcequery examples/java \
+  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'demo/app/Greeter.java'"
+```
+
+In [Greeter.java](../examples/java/demo/app/Greeter.java), `greet` assigns
+`name` to `person` and passes it to `this.render(person)`. The trace follows
+`render(text)` into `Formatter.display(text)`, where `label` receives the
+value. The last call to `System.out.println` is visible, but the example
+contains no matching implementation to follow.
+
+A call can appear in the call graph without forwarding a parameter.
+For example, `this.reset()` has no explicit arguments. Use `CALLS FROM`
+to see the call and `TRACE` to follow arguments. See the
+[language coverage](#scope-of-the-index) for static resolution limits.
+
 ### Follow calls across files
 
 `TRACE` follows statically resolved calls and their argument-to-parameter
