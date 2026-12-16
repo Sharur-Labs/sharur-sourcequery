@@ -53,7 +53,7 @@ sq::SourceFile model(std::string_view source) {
   function.scope = "Service";
   function.exports = {"default", "store"};
   function.parameters.push_back({"data", 1, 1, 7, sq::BindingKind::keyword_only});
-  const sq::BranchPath branches{{5, 8, 82, 3, 3, 2, "else"}};
+  const sq::BranchPath branches{{5, 8, 82, 3, 3, 2, "unless"}};
   auto &call = function.calls.emplace_back();
   call = {"write", 4, 5, {}, false, 10, 80, branches};
   call.arguments.push_back({"data=", 1, 4, 12, 0, {"data", "value"}, sq::BindingKind::keyword,
@@ -120,7 +120,7 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_EQ(arm.line, 3);
   EXPECT_EQ(arm.column, 3);
   EXPECT_EQ(arm.exhaustive_arms, 2U);
-  EXPECT_EQ(arm.label, "else");
+  EXPECT_EQ(arm.label, "unless");
   ASSERT_EQ(call.arguments.size(), 1U);
   const auto &argument = call.arguments.front();
   EXPECT_EQ(argument.text, "data=");
@@ -145,7 +145,7 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_EQ(assignment.result_call->offset, 10U);
   EXPECT_EQ(assignment.result_call->end_offset, 80U);
   ASSERT_EQ(assignment.branches.size(), 1U);
-  EXPECT_EQ(assignment.branches.front().label, "else");
+  EXPECT_EQ(assignment.branches.front().label, "unless");
 
   ASSERT_EQ(function.returns.size(), 1U);
   const auto &returned = function.returns.front();
@@ -156,7 +156,7 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_TRUE(returned.identifiers == sq::Names{"saved"});
   EXPECT_FALSE(returned.result_call);
   ASSERT_EQ(returned.branches.size(), 1U);
-  EXPECT_EQ(returned.branches.front().label, "else");
+  EXPECT_EQ(returned.branches.front().label, "unless");
 
   ASSERT_EQ(function.parameter_use_aliases.size(), 1U);
   EXPECT_EQ(function.parameter_use_aliases.front().assignment, 0U);
