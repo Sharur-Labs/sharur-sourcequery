@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace sq {
@@ -14,7 +15,7 @@ using query_syntax::Lexer;
 using query_syntax::Token;
 
 enum class View { files, functions, calls };
-enum class Direction { outgoing, incoming };
+enum class Direction { outgoing, incoming, around };
 
 struct Walk {
   Direction direction;
@@ -102,11 +103,17 @@ GraphQuery parse(std::string_view sql, const Bindings &parameters) {
     }
   } else if (accept("CALLS")) {
     request.view = View::calls;
-    const bool incoming = accept("TO");
-    if (incoming || accept("FROM")) {
+    std::optional<Direction> direction;
+    if (accept("FROM")) {
+      direction = Direction::outgoing;
+    } else if (accept("TO")) {
+      direction = Direction::incoming;
+    } else if (accept("AROUND")) {
+      direction = Direction::around;
+    }
+    if (direction) {
       const auto id = integer("function_id", 1, std::numeric_limits<std::uint32_t>::max());
-      request.walk = Walk{incoming ? Direction::incoming : Direction::outgoing,
-                          static_cast<std::uint32_t>(id)};
+      request.walk = Walk{*direction, static_cast<std::uint32_t>(id)};
       if (accept("HOPS")) {
         request.walk->hops = integer("HOPS", 1, max_index);
       }
@@ -127,7 +134,7 @@ GraphQuery parse(std::string_view sql, const Bindings &parameters) {
   }
   if (token.kind != Kind::end) {
     throw QueryError("Expected GRAPH [FILES | FUNCTIONS [FILE 'path'] | "
-                     "CALLS [(FROM|TO) function_id [HOPS n]]] [LIMIT n [OFFSET n]] [JSON].");
+                     "CALLS [(FROM|TO|AROUND) function_id [HOPS n]]] [LIMIT n [OFFSET n]] [JSON].");
   }
   return request;
 }
@@ -203,6 +210,22 @@ std::vector<Value> call_row(const CodeGraph &graph, const GraphCall &call, std::
           static_cast<std::int64_t>(call.column), call.status, static_cast<std::int64_t>(hop)};
 }
 
+void calls_around(const CodeGraph &graph, const Walk &walk, Page &page) {
+  const auto distances = graph_distances(graph, walk.function, walk.hops);
+  // Retain the directed call sites and original order from the snapshot.
+  for (const auto &call : graph.calls) {
+    const auto from = distances[call.from - 1];
+    const auto to = call.to == 0 ? from : distances[call.to - 1];
+    if (from == graph_unreachable || to == graph_unreachable) {
+      continue;
+    }
+    const auto hop = std::max({std::size_t{1}, from, to});
+    if (!page.add([&] { return call_row(graph, call, hop); })) {
+      return;
+    }
+  }
+}
+
 void calls(const CodeGraph &graph, const GraphQuery &request, Page &page) {
   page.result.columns = {"caller_id", "target_id", "callee", "path", "line", "column",
                          "status", "hop"};
@@ -211,6 +234,10 @@ void calls(const CodeGraph &graph, const GraphQuery &request, Page &page) {
   };
   if (request.walk && request.walk->function > graph.functions.size()) {
     throw QueryError("No graph function has ID " + std::to_string(request.walk->function) + ".");
+  }
+  if (request.walk && request.walk->direction == Direction::around) {
+    calls_around(graph, *request.walk, page);
+    return;
   }
   if (!request.walk || request.walk->hops == 1) {
     const auto first = request.walk ? 0 : page.start(graph.calls.size());
@@ -256,6 +283,56 @@ void calls(const CodeGraph &graph, const GraphQuery &request, Page &page) {
   }
 }
 } // namespace
+
+std::vector<std::size_t> graph_distances(const CodeGraph &graph, std::uint32_t focus,
+                                         std::size_t hops) {
+  std::vector<std::size_t> distances(graph.functions.size(), graph_unreachable);
+  const auto valid = [&](std::uint32_t id) { return id != 0 && id <= distances.size(); };
+  if (!valid(focus)) {
+    return distances;
+  }
+  distances[focus - 1] = 0;
+  if (hops == 0) {
+    return distances;
+  }
+
+  // Record both directions in a compact adjacency list. Unresolved calls
+  // cannot extend the walk. Parallel sites share the same endpoint distance.
+  std::vector<std::size_t> offsets(distances.size() + 1);
+  for (const auto &call : graph.calls) {
+    if (valid(call.from) && valid(call.to)) {
+      ++offsets[call.from];
+      ++offsets[call.to];
+    }
+  }
+  std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+  std::vector<std::uint32_t> neighbors(offsets.back());
+  {
+    auto cursor = offsets;
+    for (const auto &call : graph.calls) {
+      if (valid(call.from) && valid(call.to)) {
+        neighbors[cursor[call.from - 1]++] = call.to;
+        neighbors[cursor[call.to - 1]++] = call.from;
+      }
+    }
+  }
+
+  std::vector<std::uint32_t> queue{focus};
+  for (std::size_t head = 0; head < queue.size(); ++head) {
+    const auto from = queue[head];
+    if (distances[from - 1] == hops) {
+      break; // The remaining queued functions are at the same distance.
+    }
+    for (auto index = offsets[from - 1]; index < offsets[from]; ++index) {
+      const auto to = neighbors[index];
+      if (distances[to - 1] == graph_unreachable) {
+        distances[to - 1] = distances[from - 1] + 1;
+        queue.push_back(to);
+      }
+    }
+  }
+  return distances;
+}
 
 Result query_graph(const QueryEngine &engine, std::string_view sql, const Bindings &parameters) {
   const auto request = parse(sql, parameters);

@@ -63,9 +63,10 @@ OVERVIEW SUMMARY
 List files, function names and parameter names, or show totals by language.
 FILE selects an exact index-relative path. LIMIT and OFFSET paginate the rows.
 
-GRAPH [FILES | FUNCTIONS [FILE value] | CALLS [(FROM|TO) function_id [HOPS n]]]
+GRAPH [FILES | FUNCTIONS [FILE value] | CALLS [(FROM|TO|AROUND) function_id [HOPS n]]]
       [LIMIT n [OFFSET n]] [JSON]
 GRAPH lists files by default. Use function IDs to follow calls from or to a function.
+AROUND follows calls in both directions and shows calls between the functions it reaches.
 HOPS defaults to 1. LIMIT defaults to 100 and accepts up to 1000 rows.
 JSON writes one object per statement. Use its next_offset to read the next page.
 IDs are scoped to the current index. A call without a unique target has a null target_id.

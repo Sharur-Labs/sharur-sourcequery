@@ -111,6 +111,8 @@ TEST_F(NativeCliTest, HelpDocumentsVersionAndQueryOptions) {
   const auto shell_help = invoke({}, ".help\n");
   EXPECT_EQ(shell_help.status, 0);
   EXPECT_NE(shell_help.output.find("GRAPH [FILES | FUNCTIONS [FILE value]"), std::string::npos);
+  EXPECT_NE(shell_help.output.find("CALLS [(FROM|TO|AROUND) function_id [HOPS n]]"),
+            std::string::npos);
 
   const auto version = invoke({"--version"});
   EXPECT_EQ(version.status, 0);

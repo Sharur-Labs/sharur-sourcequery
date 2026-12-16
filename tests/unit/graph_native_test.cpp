@@ -1,4 +1,5 @@
 #include "graph.hpp"
+#include "graph_query.hpp"
 #include "parser.hpp"
 #include "sql.hpp"
 
@@ -118,6 +119,62 @@ TEST(NativeGraph, TraversesCallsInBothDirectionsAndKeepsDistinctCallSites) {
   EXPECT_EQ(page.rows, Rows(forward.rows.begin() + 3, forward.rows.begin() + 5));
 }
 
+TEST(NativeGraph, AroundKeepsDirectedSitesInTheWholeNeighborhood) {
+  auto engine = snapshot();
+  const auto functions = engine.query("GRAPH FUNCTIONS").rows;
+  const auto first = id_for(functions, "first");
+  const auto second = id_for(functions, "second");
+  const auto isolated = id_for(functions, "show");
+  ASSERT_GT(first, 0);
+  ASSERT_GT(second, 0);
+  ASSERT_GT(isolated, 0);
+  const sq::Bindings focus{{"id", first}, {"hops", std::int64_t{2}}};
+  const auto all = engine.query("GRAPH CALLS").rows;
+  ASSERT_EQ(all.size(), 7U);
+
+  // Both entry and sink are direct neighbors of first. The edge from sink
+  // back to entry belongs to the neighborhood and closes the cycle.
+  const auto direct = engine.query("GRAPH CALLS AROUND :id", focus);
+  EXPECT_EQ(direct.rows, (Rows{all[0], all[2], all[3], all[4], all[6]}));
+
+  // Reaching second requires changing direction. Keep both of its edges at
+  // hop two and retain the original call-site order across pages.
+  auto expanded = all;
+  expanded[1][7] = std::int64_t{2};
+  expanded[5][7] = std::int64_t{2};
+  const auto around = engine.query("GRAPH CALLS AROUND :id HOPS :hops", focus);
+  EXPECT_EQ(around.rows, expanded);
+  const auto page = engine.query("GRAPH CALLS AROUND :id HOPS :hops LIMIT 2 OFFSET 2 JSON", focus);
+  EXPECT_TRUE(page.truncated);
+  EXPECT_EQ(page.graph_offset, 2U);
+  EXPECT_EQ(page.rows, Rows(expanded.begin() + 2, expanded.begin() + 4));
+  const auto last = engine.query("GRAPH CALLS AROUND :id HOPS :hops LIMIT 2 OFFSET 6", focus);
+  EXPECT_FALSE(last.truncated);
+  EXPECT_EQ(last.rows, Rows{expanded.back()});
+  EXPECT_TRUE(engine.query("GRAPH CALLS AROUND :id", {{"id", isolated}}).rows.empty());
+
+  const auto distance =
+      sq::graph_distances(*engine.code_graph(), static_cast<std::uint32_t>(first), 2);
+  EXPECT_EQ(distance.at(first - 1), 0U);
+  EXPECT_EQ(distance.at(second - 1), 2U);
+  EXPECT_EQ(distance.at(isolated - 1), sq::graph_unreachable);
+}
+
+TEST(NativeGraph, AroundReportsUnresolvedSitesAtTheCallersDistance) {
+  sq::QueryEngine engine({sq::parse_file("chain.js", R"(function root() { middle(); }
+function middle() { leaf(); }
+function leaf() { missingCall(); }
+)", "javascript")});
+  const auto root = id_for(engine.query("GRAPH FUNCTIONS").rows, "root");
+  ASSERT_GT(root, 0);
+  const auto result = engine.query("GRAPH CALLS AROUND :root HOPS 2", {{"root", root}});
+  ASSERT_EQ(result.rows.size(), 3U);
+  const auto &site = result.rows.back();
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(site[1]));
+  EXPECT_EQ(std::get<std::string>(site[2]), "missingCall");
+  EXPECT_EQ(std::get<std::int64_t>(site[7]), 2);
+}
+
 TEST(NativeGraph, PagesAnUnfocusedViewAtTheDefaultAndMaximumSizes) {
   std::string source = "function entry() {\n";
   for (int index = 0; index < 1105; ++index) {
@@ -157,7 +214,8 @@ TEST(NativeGraph, RejectsMalformedStatementsAndBindingsAndRecovers) {
                             "GRAPH FUNCTIONS FILE 'unterminated", "GRAPH FUNCTIONS FILE ''",
                             "GRAPH FUNCTIONS FILE :missing",
                             "GRAPH CALLS HOPS 2", "GRAPH CALLS FROM 0", "GRAPH CALLS TO 4294967296",
-                            "GRAPH CALLS FROM 999", "GRAPH CALLS TO 1 HOPS 0",
+                            "GRAPH CALLS FROM 999", "GRAPH CALLS TO 1 HOPS 0", "GRAPH CALLS AROUND",
+                            "GRAPH CALLS AROUND 999",
                             "GRAPH OFFSET 1", "GRAPH LIMIT 0", "GRAPH LIMIT 1001",
                             "GRAPH LIMIT 2 OFFSET -1", "GRAPH LIMIT 999999999999999999999",
                             "GRAPH JSON LIMIT 2", "GRAPH; SELECT 1", "GRAPH;;"}) {

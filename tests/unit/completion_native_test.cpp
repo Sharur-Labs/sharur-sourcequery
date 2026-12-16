@@ -57,6 +57,10 @@ TEST(NativeCompletion, SuggestsGraphClausesAndBindingsAtTheirGrammarPositions) {
   EXPECT_EQ(replacements("GRAPH FUNCTIONS FILE :pa", &engine, bindings), Names{":path"});
   EXPECT_EQ(replacements("GRAPH CALLS F"), Names{"FROM"});
   EXPECT_EQ(replacements("GRAPH CALLS TO 1 H"), Names{"HOPS"});
+  EXPECT_EQ(replacements("GRAPH CALLS ar"), Names{"AROUND"});
+  EXPECT_EQ(replacements("GRAPH CALLS AROUND :pa", nullptr, bindings), Names{":page"});
+  EXPECT_EQ(replacements("GRAPH CALLS AROUND 1 H"), Names{"HOPS"});
+  EXPECT_EQ(replacements("GRAPH CALLS AROUND 1 HOPS 2 LIMIT 3 J"), Names{"JSON"});
   EXPECT_EQ(replacements("GRAPH CALLS FROM :page L"), Names{"LIMIT"});
   EXPECT_EQ(replacements("GRAPH CALLS FROM :pa", nullptr, bindings), Names{":page"});
   EXPECT_TRUE(replacements("GRAPH CALLS HO").empty());

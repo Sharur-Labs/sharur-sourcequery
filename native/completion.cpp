@@ -129,6 +129,7 @@ constexpr Part graph_json{"JSON"};
 constexpr Part graph_file{"FILE", Slot::file, true};
 constexpr Part graph_from{"FROM", Slot::bound_number};
 constexpr Part graph_to{"TO", Slot::bound_number};
+constexpr Part graph_around{"AROUND", Slot::bound_number};
 constexpr Part graph_hops{"HOPS", Slot::bound_number, true};
 
 constexpr Syntax syntax[] = {
@@ -174,6 +175,8 @@ constexpr Syntax syntax[] = {
     {{"GRAPH"}, {"CALLS"}, graph_from, graph_hops, graph_json},
     {{"GRAPH"}, {"CALLS"}, graph_to, graph_hops, graph_limit, graph_offset, graph_json},
     {{"GRAPH"}, {"CALLS"}, graph_to, graph_hops, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_around, graph_hops, graph_limit, graph_offset, graph_json},
+    {{"GRAPH"}, {"CALLS"}, graph_around, graph_hops, graph_json},
     {{"GRAPH"}, {"CALLS"}, graph_limit, graph_offset, graph_json},
     {{"GRAPH"}, {"CALLS"}, graph_json},
     {{"GRAPH"}, graph_limit, graph_offset, graph_json},
