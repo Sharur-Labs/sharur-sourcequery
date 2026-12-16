@@ -581,9 +581,9 @@ class IndexBuilder {
 public:
   explicit IndexBuilder(Graph &graph) : graph_(&graph) {}
 
-  void build(const std::vector<SourceFile> &files) {
+  void build(const std::vector<SourceFile> &files, const LifecycleIndex::TargetVisitor &target) {
     build_points(files);
-    connect(files);
+    connect(files, target);
     graph_->order_anchors();
     graph_->text.freeze();
   }
@@ -676,7 +676,7 @@ private:
     local_edges(*graph_, bindings, spans, events);
   }
 
-  void connect(const std::vector<SourceFile> &files) {
+  void connect(const std::vector<SourceFile> &files, const LifecycleIndex::TargetVisitor &target) {
     // A resolved call receives a return independently of argument binding.
     // Calls and arguments have the same vector order as visit_links, including
     // observations of f() with no arguments.
@@ -696,6 +696,10 @@ private:
           graph_->add_edge(argument.input, parameters_.at(link.target), argument.call);
         },
         [&](const Call &, const CallResolution &resolution) {
+          if (target) {
+            target(resolution.function ? definitions_.at(resolution.function) + 1 : 0,
+                   resolution.status);
+          }
           const auto call = calls_.at(call_index++);
           if (resolution.function != nullptr && graph_->points[call].active) {
             graph_->add_receiver(definitions_.at(resolution.function), call);
@@ -940,15 +944,17 @@ private:
 } // namespace
 
 struct LifecycleIndex::Impl {
-  explicit Impl(const std::vector<SourceFile> &files) { IndexBuilder(graph_).build(files); }
+  Impl(const std::vector<SourceFile> &files, const TargetVisitor &target) {
+    IndexBuilder(graph_).build(files, target);
+  }
   [[nodiscard]] const Graph &graph() const { return graph_; }
 
 private:
   Graph graph_;
 };
 
-LifecycleIndex::LifecycleIndex(const std::vector<SourceFile> &files)
-    : impl_(std::make_unique<Impl>(files)) {}
+LifecycleIndex::LifecycleIndex(const std::vector<SourceFile> &files, const TargetVisitor &target)
+    : impl_(std::make_unique<Impl>(files, target)) {}
 
 LifecycleIndex::~LifecycleIndex() = default;
 LifecycleIndex::LifecycleIndex(LifecycleIndex &&) noexcept = default;

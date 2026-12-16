@@ -2,6 +2,7 @@
 
 #include "query_workspace.hpp"
 #include "call_graph.hpp"
+#include "code_map.hpp"
 #include "refresh_selection.hpp"
 #include "repository_explorer.hpp"
 #include "experiments.hpp"
@@ -1040,6 +1041,11 @@ void Window::buildUi() {
   };
   graph_->onSelected = previewLocation;
   workspaceTabs_->addTab(repositoryTab, QStringLiteral("Repository"));
+  codeMap_ = new CodeMap(workspaceTabs_);
+  codeMap_->onOpen = [this, repositoryTab](const Location &location) {
+    if (repository_->selectLocation(location, true)) workspaceTabs_->setCurrentWidget(repositoryTab);
+  };
+  workspaceTabs_->addTab(codeMap_, QStringLiteral("Code map"));
   workspaceTabs_->addTab(makeExperiments(workspaceTabs_), QStringLiteral("Experiments"));
   connect(reloadButton_, &QPushButton::clicked, this, reload);
   connect(cancelIndexButton_, &QPushButton::clicked, this, &Window::cancelIndex);
@@ -1172,6 +1178,7 @@ void Window::openWorkspace(const QString &path) {
         graph_->selectFunction({});
         workspace_ = std::move(workspace);
         graph_->setSnapshot(backend_->snapshot());
+        codeMap_->setSnapshot(backend_->snapshot());
         repository_->setWorkspace(workspace_);
         repositoryLocation_->setText(QStringLiteral("Source preview"));
         repositoryLocation_->setToolTip({});

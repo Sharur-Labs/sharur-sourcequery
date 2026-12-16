@@ -2,6 +2,9 @@
 
 #include "completion.hpp"
 #include "flow.hpp"
+#include "graph.hpp"
+#include "graph_query.hpp"
+#include "query_lexer.hpp"
 #include "parser.hpp"
 #include "trace.hpp"
 #include "varint.hpp"
@@ -860,10 +863,90 @@ struct QueryEngine::Lifetime {
   std::once_flag ready;
   std::vector<SourceFile> files;
   std::unique_ptr<const LifecycleIndex> graph;
+  // Lifecycle can discard syntax before the first GRAPH. Keep only its call
+  // resolutions in that case. The desktop already has them in _call_targets.
+  struct Target {
+    std::uint32_t id;
+    const char *status; // static resolver label
+  };
+  std::mutex construction;
+  bool indexed_targets = false;
+  std::vector<Target> targets;
+  std::shared_ptr<const CodeGraph> code;
+
+  std::shared_ptr<const CodeGraph> load_code(sqlite3 *db) {
+    const std::lock_guard lock(construction);
+    if (code) return code;
+    auto result = std::make_shared<CodeGraph>();
+    const auto scan = [&](const char *sql, auto receive) {
+      auto statement = prepare(db, sql);
+      int rc;
+      while ((rc = sqlite3_step(statement.get())) == SQLITE_ROW) receive(statement.get());
+      if (rc != SQLITE_DONE) fail(db, rc);
+    };
+    const auto text = [](sqlite3_stmt *row, int col) {
+      return std::get<std::string>(read_value(row, col));
+    };
+    const auto id = [](sqlite3_stmt *row, int col) {
+      const auto value = sqlite3_column_int64(row, col);
+      if (value < 0 || value > std::numeric_limits<std::uint32_t>::max()) {
+        throw QueryError("Code graph capacity exceeded.");
+      }
+      return static_cast<std::uint32_t>(value);
+    };
+    scan("SELECT id,path,language,has_errors FROM files ORDER BY id", [&](sqlite3_stmt *row) {
+      if (id(row, 0) != result->files.size() + 1) throw QueryError("Unexpected file ID.");
+      result->files.push_back({text(row, 1), text(row, 2), sqlite3_column_int(row, 3) != 0});
+    });
+    scan("SELECT id,file_id,name,line,column FROM functions ORDER BY id", [&](sqlite3_stmt *row) {
+      if (id(row, 0) != result->functions.size() + 1) throw QueryError("Unexpected function ID.");
+      ++result->files.at(id(row, 1) - 1).functions;
+      result->functions.push_back({id(row, 1), text(row, 2), sqlite3_column_int(row, 3),
+                                   sqlite3_column_int(row, 4)});
+    });
+    if (!indexed_targets && !graph) {
+      // CLI-only graph materialization is lazy. Reuse the original resolver
+      // even for zero-argument calls, which have no argument_links record.
+      std::unordered_map<const Function *, std::uint32_t> ids;
+      for (const auto &file : files) {
+        for (const auto &fn : file.functions) ids.emplace(&fn, ids.size() + 1);
+      }
+      std::vector<Target> resolved;
+      visit_links(files, {}, [&](const Call &, const CallResolution &r) {
+        resolved.push_back({r.function ? ids.at(r.function) : 0, r.status});
+      });
+      targets.swap(resolved);
+    }
+    const char *calls = indexed_targets
+        ? "SELECT c.function_id,c.callee,c.line,c.column,t.target_function_id,t.status "
+          "FROM calls c JOIN _call_targets t ON c.id=t.call_id ORDER BY c.id"
+        : "SELECT function_id,callee,line,column FROM calls ORDER BY id";
+    scan(calls, [&](sqlite3_stmt *row) {
+      const auto index = result->calls.size();
+      const auto target = indexed_targets ? id(row, 4) : targets.at(index).id;
+      auto status = indexed_targets ? text(row, 5) : std::string(targets.at(index).status);
+      ++result->files.at(result->functions.at(id(row, 0) - 1).file - 1).calls;
+      result->calls.push_back({id(row, 0), target, text(row, 1), std::move(status),
+                               sqlite3_column_int(row, 2), sqlite3_column_int(row, 3)});
+    });
+    if (!indexed_targets && result->calls.size() != targets.size()) {
+      throw QueryError("Incomplete graph target index.");
+    }
+    std::vector<Target>().swap(targets);
+    code = std::move(result);
+    return code;
+  }
 
   Result run(const LifecycleQuery &request) {
     std::call_once(ready, [&] {
-      graph = std::make_unique<LifecycleIndex>(files);
+      const std::lock_guard lock(construction);
+      std::vector<Target> resolved;
+      LifecycleIndex::TargetVisitor save;
+      if (!indexed_targets && !code) {
+        save = [&](std::uint32_t id, const char *status) { resolved.push_back({id, status}); };
+      }
+      graph = std::make_unique<LifecycleIndex>(files, save);
+      targets.swap(resolved);
       std::vector<SourceFile>().swap(files);
     });
     LifecycleResult walk;
@@ -986,6 +1069,7 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files, const std::function<bool
     }
     load_index(db_, files, cancelled, call_graph);
     overview_offsets_ = std::make_shared<OverviewOffsets>(files, cancelled);
+    lifetime_->indexed_targets = call_graph == CallGraphIndex::enabled;
     lifetime_->files = std::move(files);
     create_indexes(db_, indexes, cancelled);
     if (call_graph == CallGraphIndex::enabled) {
@@ -1170,9 +1254,16 @@ detail::CompletionMatches QueryEngine::completion_names(detail::CompletionName k
   return matches;
 }
 
+std::shared_ptr<const CodeGraph> QueryEngine::code_graph() const {
+  return lifetime_->load_code(db_);
+}
+
 Result QueryEngine::query(std::string_view sql, const Bindings &parameters) {
   if (auto lookup = reference(sql, parameters)) {
     return std::move(*lookup);
+  }
+  if (query_syntax::keyword(query_syntax::Lexer(sql).next(), "GRAPH")) {
+    return query_graph(*this, sql, parameters);
   }
   if (auto walk = compile_lifecycle(sql, parameters)) {
     return lifetime_->run(*walk);

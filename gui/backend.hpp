@@ -112,6 +112,9 @@ class QuerySnapshot {
 public:
   virtual ~QuerySnapshot() = default;
   [[nodiscard]] virtual std::unique_ptr<QueryEngine> reader() const = 0;
+  [[nodiscard]] virtual std::shared_ptr<const CodeGraph> codeGraph() const {
+    return reader()->code_graph();
+  }
   [[nodiscard]] virtual const std::vector<Rule> &rules() const {
     static const std::vector<Rule> empty;
     return empty;

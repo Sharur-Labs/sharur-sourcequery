@@ -983,7 +983,7 @@ void visit_links(const std::vector<SourceFile> &files,
         if (target) {
           target(call, resolution);
         }
-        if (call.arguments.empty()) {
+        if (!visit || call.arguments.empty()) {
           continue;
         }
         if (resolution.function == nullptr) {

@@ -106,11 +106,82 @@ TEST_F(NativeCliTest, HelpDocumentsVersionAndQueryOptions) {
   EXPECT_NE(help.output.find("--format tree|classic"), std::string::npos);
   EXPECT_NE(help.output.find("-p, --param NAME=VALUE"), std::string::npos);
   EXPECT_NE(help.output.find("-h, --help"), std::string::npos);
+  EXPECT_NE(help.output.find("GRAPH CALLS LIMIT 100 JSON"), std::string::npos);
+
+  const auto shell_help = invoke({}, ".help\n");
+  EXPECT_EQ(shell_help.status, 0);
+  EXPECT_NE(shell_help.output.find("GRAPH [FILES | FUNCTIONS [FILE value]"), std::string::npos);
+  EXPECT_NE(shell_help.output.find("CALLS [(FROM|TO|AROUND) function_id [HOPS n]]"),
+            std::string::npos);
 
   const auto version = invoke({"--version"});
   EXPECT_EQ(version.status, 0);
   EXPECT_EQ(version.output, "sourcequery 0.2\n");
   EXPECT_TRUE(version.errors.empty());
+}
+
+TEST_F(NativeCliTest, GraphJsonUsesTypedRowsAndEscapesPaths) {
+  write("a\"\\\n雪.js", "function start() { missing(); }\n");
+  write("b.js", "function next() {}\n");
+  write("c.js", "function end() {}\n");
+
+  const auto files = invoke({"-q", "/* page */ graph limit 1 json;"});
+  ASSERT_EQ(files.status, 0) << files.errors;
+  EXPECT_TRUE(files.errors.empty());
+  EXPECT_EQ(files.output,
+            R"({"rows":[{"file_id":1,"path":"a\"\\\u000a雪.js","language":"javascript",)"
+            R"("functions":1,"calls":1,"has_errors":false}],"next_offset":1})" "\n");
+
+  const auto calls = invoke({"-q", "GRAPH CALLS FROM 1 JSON"});
+  ASSERT_EQ(calls.status, 0) << calls.errors;
+  EXPECT_TRUE(calls.errors.empty());
+  EXPECT_EQ(calls.output,
+            R"({"rows":[{"caller_id":1,"target_id":null,"callee":"missing",)"
+            R"("path":"a\"\\\u000a雪.js","line":1,"column":20,"status":"unresolved","hop":1}],)"
+            R"("next_offset":null})" "\n");
+
+  const auto shell = invoke({}, ".param page=1\nGRAPH FILES LIMIT 1 OFFSET :page JSON;\n"
+                                "GRAPH FUNCTIONS FILE 'c.js' JSON;\n"
+                                "GRAPH FILES LIMIT 1 OFFSET 3 JSON;\n");
+  ASSERT_EQ(shell.status, 0) << shell.errors;
+  EXPECT_TRUE(shell.errors.empty());
+  EXPECT_EQ(shell.output,
+            R"({"rows":[{"file_id":2,"path":"b.js","language":"javascript",)"
+            R"("functions":1,"calls":0,"has_errors":false}],"next_offset":2})" "\n"
+            R"({"rows":[{"function_id":3,"file_id":3,"path":"c.js","name":"end","line":1,)"
+            R"("column":1}],"next_offset":null})" "\n"
+            R"({"rows":[],"next_offset":null})" "\n");
+}
+
+TEST_F(NativeCliTest, GraphJsonBatchesKeepQueryOrderAndStatusOutputSeparate) {
+  write("app.js", "function run() {}\n");
+  write("graph.sql", "GRAPH FUNCTIONS FILE 'app.js' JSON;\nGRAPH CALLS JSON;\n");
+  const auto pack = (root_ / "graph.sql").string();
+
+  const auto files = invoke({"-q", "GRAPH FILES JSON"});
+  const auto functions = invoke({"-q", "GRAPH FUNCTIONS FILE 'app.js' JSON"});
+  ASSERT_EQ(files.status, 0) << files.errors;
+  ASSERT_EQ(functions.status, 0) << functions.errors;
+  const std::string no_calls = "{\"rows\":[],\"next_offset\":null}\n";
+  const auto batch = invoke({"--jobs", "3", "--pack", pack, "-q", "GRAPH FILES JSON"});
+  EXPECT_EQ(batch.status, 0) << batch.errors;
+  EXPECT_TRUE(batch.errors.empty());
+  EXPECT_EQ(batch.output, functions.output + no_calls + files.output);
+
+  const auto failed = invoke({"--jobs", "2", "-q", "GRAPH CALLS FROM 100 JSON; -- missing",
+                              "-q", "GRAPH CALLS JSON"});
+  EXPECT_EQ(failed.status, 1);
+  EXPECT_NE(failed.errors.find("error: Query 1:"), std::string::npos);
+  EXPECT_EQ(failed.output, no_calls);
+
+  const auto status = invoke({"--status-json", "-q", "GRAPH FILES JSON"});
+  EXPECT_EQ(status.status, 0) << status.errors;
+  EXPECT_TRUE(status.errors.empty());
+  EXPECT_EQ(status.output,
+            R"({"type":"coverage","indexed_files":1,"parse_error_files":0,)"
+            R"("discovery_warnings":0,"complete":true})" "\n"
+            R"({"type":"query","id":"query-1","index":1,"status":"ok","source":null,)"
+            R"("line":null,"rows":1})" "\n");
 }
 
 TEST_F(NativeCliTest, PacksAndRepeatedQueriesReportOrderedResultsAndFailures) {

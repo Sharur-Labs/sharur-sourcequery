@@ -47,6 +47,29 @@ TEST(NativeCompletion, UsesCurrentStatementAndLeavesCommentsAlone) {
   EXPECT_TRUE(replacements("SELECT * FROM ").empty());
 }
 
+TEST(NativeCompletion, SuggestsGraphClausesAndBindingsAtTheirGrammarPositions) {
+  QueryEngine engine({sq::parse_file("src/view.js", "function render() {}", "javascript")});
+  const Bindings bindings = {{"path", std::string("src/view.js")}, {"page", std::int64_t{2}}};
+  EXPECT_EQ(replacements("gr"), Names{"GRAPH"});
+  EXPECT_EQ(replacements("GRAPH "), (Names{"FILES", "FUNCTIONS", "CALLS", "LIMIT", "JSON"}));
+  EXPECT_EQ(replacements("GRAPH FUNCTIONS FI"), Names{"FILE"});
+  EXPECT_EQ(replacements("GRAPH FUNCTIONS FILE 'src/", &engine), Names{"'src/view.js'"});
+  EXPECT_EQ(replacements("GRAPH FUNCTIONS FILE :pa", &engine, bindings), Names{":path"});
+  EXPECT_EQ(replacements("GRAPH CALLS F"), Names{"FROM"});
+  EXPECT_EQ(replacements("GRAPH CALLS TO 1 H"), Names{"HOPS"});
+  EXPECT_EQ(replacements("GRAPH CALLS ar"), Names{"AROUND"});
+  EXPECT_EQ(replacements("GRAPH CALLS AROUND :pa", nullptr, bindings), Names{":page"});
+  EXPECT_EQ(replacements("GRAPH CALLS AROUND 1 H"), Names{"HOPS"});
+  EXPECT_EQ(replacements("GRAPH CALLS AROUND 1 HOPS 2 LIMIT 3 J"), Names{"JSON"});
+  EXPECT_EQ(replacements("GRAPH CALLS FROM :page L"), Names{"LIMIT"});
+  EXPECT_EQ(replacements("GRAPH CALLS FROM :pa", nullptr, bindings), Names{":page"});
+  EXPECT_TRUE(replacements("GRAPH CALLS HO").empty());
+  EXPECT_TRUE(replacements("GRAPH FILES O").empty());
+  EXPECT_EQ(replacements("GRAPH FILES LIMIT :page O"), Names{"OFFSET"});
+  EXPECT_EQ(replacements("GRAPH FILES LIMIT 1 OFFSET 2 j"), Names{"JSON"});
+  EXPECT_TRUE(replacements("GRAPH FILES JSON ").empty());
+}
+
 TEST(NativeCompletion, CompletesContextualNamesAndQuotesValues) {
   QueryEngine engine({sq::parse_file("src/renderer's;demo.js",
                                     "function greet(person) { screen.draw(person); }", "javascript"),
