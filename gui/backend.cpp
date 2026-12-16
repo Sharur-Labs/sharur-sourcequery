@@ -56,8 +56,9 @@ TraceNode readNode(const Result &result, std::size_t index) {
 
 class LocalSnapshot final : public QuerySnapshot {
 public:
-  LocalSnapshot(std::vector<SourceFile> sources, std::vector<Rule> rules)
-      : engine_(std::move(sources)), rules_(std::move(rules)) {}
+  LocalSnapshot(std::vector<SourceFile> sources, std::vector<Rule> rules,
+                const std::function<bool()> &cancelled)
+      : engine_(std::move(sources), cancelled), rules_(std::move(rules)) {}
 
   std::unique_ptr<QueryEngine> reader() const override {
     const std::lock_guard lock(readerMutex_);
@@ -139,9 +140,7 @@ public:
     workspace.warnings = QString::fromStdString(warnings.str()).trimmed();
     // Only replace a working session after the entire index is available.
     checkCancelled();
-    // The SQLite build has no cancellation hook. A cancel during it still
-    // prevents the new snapshot from being published.
-    auto replacement = std::make_shared<LocalSnapshot>(std::move(sources), std::move(rules));
+    auto replacement = std::make_shared<LocalSnapshot>(std::move(sources), std::move(rules), cancelled);
     {
       const std::lock_guard lock(snapshotMutex_);
       if (cancellation && !cancellation->tryPublish()) {
