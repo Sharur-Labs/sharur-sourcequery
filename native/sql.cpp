@@ -955,6 +955,13 @@ Result QueryEngine::navigate(std::string_view sql, const Bindings &parameters, b
   return run_query(db_, sql, parameters, trace, &navigation_cache_->statements);
 }
 
+Result QueryEngine::trace_parameter(std::int64_t id) {
+  const auto query = compile_parameter_trace(id);
+  auto result = navigate(query.sql, query.bindings, true);
+  result.builtin = query.builtin;
+  return result;
+}
+
 std::vector<TraceCallerSite> QueryEngine::trace_callers(std::int64_t origin_id) {
   if (origin_id <= 0) {
     return {};
