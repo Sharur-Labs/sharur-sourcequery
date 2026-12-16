@@ -83,6 +83,8 @@ struct Call {
   bool supported = true; // false for dynamic calls or locally shadowed callees
   ByteOffset offset = 0, end_offset = 0;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
+  std::uint32_t receiver = 0; // one-based index in SourceFile::receiver_types, zero if unknown
+  std::uint32_t cpp_name = 0; // optional one-based canonical name, preserves callee for display
 };
 struct Assignment {
   std::string name;
@@ -177,9 +179,15 @@ struct Function {
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
   ParameterUses parameter_uses = {}; // NOLINT(readability-redundant-member-init)
   std::vector<ParameterAlias> parameter_use_aliases = {}; // NOLINT(readability-redundant-member-init)
+  bool cpp_template = false; // function template definition
+  bool member = false; // method with lexical class evidence
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding
+};
+struct CppBase {
+  std::string owner, base;
+  bool final_class = false;
 };
 struct SourceFile {
   std::string path, language;
@@ -190,5 +198,19 @@ struct SourceFile {
   // For cropped arguments, use their offsets and original lengths to read the
   // full expression until it has been inserted into SQL.
   std::shared_ptr<const std::string> argument_source = nullptr;
+  // Explicit defaults keep partial aggregate initializers warning-free.
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Interned C++ receiver types or lexical script member names, by language.
+  Names receiver_types = {};
+  Names python_bases = {}; // direct base expressions for imported subclass checks
+  Names cpp_call_names = {};
+  Names cpp_classes = {};
+  Names cpp_local_classes = {};
+  std::vector<CppBase> cpp_bases = {};
+  // Qualified declarations preserve member hiding and staticness across files.
+  Names cpp_declared_members = {};
+  Names cpp_static_members = {};
+  Names cpp_blocked_members = {};
+  // NOLINTEND(readability-redundant-member-init)
 };
 } // namespace sq

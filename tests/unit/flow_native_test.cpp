@@ -74,6 +74,78 @@ func render(first, second string) {
   EXPECT_EQ(result[1].via, (sq::Names{"second"}));
 }
 
+TEST(NativeLinks, PythonDoesNotGuessDispatchAcrossKnownImportedSubclasses) {
+  for (const auto *source : {"from .base import Card as Base\nclass Child(Base): pass\n",
+                             "from . import base\nclass Child(base.Card): pass\n",
+                             "import pkg.base as base\nclass Child(base.Card): pass\n"}) {
+    const std::vector files{parse("pkg/base.py", R"(class Card:
+    def render(self, title):
+        self.caption(title)
+    def caption(self, text):
+        return text
+)"), parse("pkg/child.py", source)};
+    const auto links = sq::links(files);
+    ASSERT_EQ(links.size(), 1U);
+    EXPECT_EQ(links[0].target, nullptr) << source;
+  }
+}
+
+TEST(NativeLinks, PythonMethodRespectsImplicitClassCellAndNonlocalRebinding) {
+  const std::vector files{parse("card.py", R"(def __class__(value):
+    return value
+class Card:
+    def render(self, title):
+        def change():
+            nonlocal self
+            self = other
+        change()
+        self.caption(title)
+        __class__(title)
+    def caption(self, text):
+        return text
+)")};
+  const auto links = sq::links(files);
+  ASSERT_EQ(links.size(), 2U);
+  EXPECT_EQ(links[0].target, nullptr);
+  EXPECT_EQ(links[1].target, nullptr);
+}
+
+TEST(NativeLinks, PythonSpellingCollisionsDoNotChooseTheFirstDefinition) {
+  const std::vector files{parse("card.py", R"(class C:
+    def __paint(self, first): pass
+    def _C__paint(self, second): pass
+    def render(self, title):
+        self.__paint(title)
+class Unicode:
+    def K(self, first): pass
+    def K(self, second): pass
+    def render(self, title):
+        self.K(title)
+)")};
+  const auto links = sq::links(files);
+  ASSERT_EQ(links.size(), 2U);
+  EXPECT_EQ(links[0].target, nullptr);
+  EXPECT_EQ(links[1].target, nullptr);
+}
+
+TEST(NativeLinks, PythonBoundReceiverCannotBeSuppliedAgainByKeyword) {
+  const std::vector files{parse("card.py", R"(class Card:
+    def render(instance, title):
+        instance.caption(title, suffix=title)
+        instance.caption(instance=title)
+    def caption(instance, text, *, suffix):
+        return text
+)")};
+  const auto links = sq::links(files);
+  ASSERT_EQ(links.size(), 3U);
+  ASSERT_NE(links[0].target, nullptr);
+  ASSERT_NE(links[1].target, nullptr);
+  EXPECT_EQ(links[0].target->name, "text");
+  EXPECT_EQ(links[1].target->name, "suffix");
+  EXPECT_EQ(links[2].target, nullptr);
+  EXPECT_EQ(links[2].status, "unmapped");
+}
+
 TEST(NativeLinks, PythonBindsKeywordsThroughRelativeImportAliases) {
   const std::vector files{
       parse("gallery/app.py", R"(from . import helpers

@@ -438,9 +438,9 @@ std::optional<Call> make_call(TSNode node, const ScriptSyntax &syntax,
   result.end_offset = ts_node_end_byte(node);
   result.branches = lifecycle_syntax::branches(node, ancestors);
   const auto arguments = field(node, "arguments");
-  auto name = constructor || ts_node_has_error(node) || type(arguments) == "template_string"
-                  ? std::nullopt
-                  : call_head(callee, syntax);
+  const bool dynamic = constructor || ts_node_has_error(node) || type(arguments) == "template_string" ||
+                       (!syntax.python() && (present(field(node, "optional_chain")) || token(node, "?.")));
+  auto name = dynamic ? std::nullopt : call_head(callee, syntax);
   result.supported = name.has_value() &&
                      std::find(shadowed.begin(), shadowed.end(), *name) == shadowed.end();
   head = std::move(name).value_or(std::string{});
@@ -724,11 +724,138 @@ std::vector<std::string> binding_names(TSNode node, const ScriptSyntax &syntax) 
   if (present(target)) {
     return syntax.bindings(target);
   }
+  if (type(node) == "case_pattern") {
+    const auto names = syntax.identifiers(node, {});
+    return {names.begin(), names.end()};
+  }
   std::vector<std::string> names;
   for (auto binding : imports(node, syntax)) {
     names.push_back(std::move(binding.local));
   }
   return names;
+}
+
+struct ScriptClass {
+  std::string scope;
+  std::string python_name;
+  std::unordered_map<std::string, TSNode> methods;
+};
+
+TSNode python_definition(TSNode node) {
+  return type(node) == "decorated_definition" ? field(node, "definition") : node;
+}
+
+std::string python_receiver(TSNode method, const ScriptSyntax &syntax) {
+  const auto first = first_child(field(method, "parameters"));
+  if (!is(first, {"identifier", "typed_parameter", "default_parameter", "typed_default_parameter"})) {
+    return {};
+  }
+  if (type(first) == "typed_parameter" && type(first_child(first)) != "identifier") {
+    return {};
+  }
+  const auto binding = ScriptSyntax::parameter_binding(first);
+  return type(binding) == "identifier" ? syntax.text(binding) : std::string{};
+}
+
+bool python_dispatch_hook(std::string_view name) {
+  return name == "__getattribute__" || name == "__getattr__" || name == "__setattr__" ||
+         name == "__delattr__" || name == "__new__";
+}
+
+ScriptClass script_class(TSNode owner, const ScriptSyntax &syntax) {
+  ScriptClass result{"@" + std::to_string(ts_node_start_byte(owner)), {}, {}};
+  const auto body = field(owner, "body");
+  if (!present(body) || ts_node_has_error(owner) || present(field(owner, "decorator")) ||
+      (syntax.python() && present(field(owner, "superclasses")))) {
+    return result;
+  }
+  if (syntax.python()) {
+    result.python_name = syntax.text(field(owner, "name"));
+    result.scope.insert(0, result.python_name);
+  }
+  for (const auto item : named_children(body)) {
+    if (type(item) == "comment") {
+      continue;
+    }
+    const auto declaration = python_definition(item);
+    auto name = field(declaration, "name");
+    bool method = type(item) == "function_definition";
+    if (!syntax.python()) {
+      if (type(item) == "decorator") {
+        result.methods.clear();
+        return result;
+      }
+      if (type(item) == "field_definition") {
+        name = field(item, "property");
+      }
+      if (type(name) != "private_property_identifier") {
+        continue;
+      }
+      method = type(item) == "method_definition" && !token(item, "get") && !token(item, "set") &&
+               !present(field(item, "decorator"));
+    } else if (type(declaration) != "function_definition") {
+      if (type(item) == "pass_statement" ||
+          (type(item) == "expression_statement" && type(first_child(item)) == "string")) {
+        continue;
+      }
+      // A simple class field can shadow a method. More general class-body code
+      // can change the namespace in ways we do not model.
+      const auto assignment = first_child(item);
+      name = field(assignment, "left");
+      if (type(item) != "expression_statement" || type(assignment) != "assignment" ||
+          type(name) != "identifier" || type(field(assignment, "right")) == "assignment") {
+        result.methods.clear();
+        return result;
+      }
+    }
+    const auto spelling = syntax.text(name);
+    // Python normalizes identifiers and mangles private names. A spelling-only
+    // index cannot distinguish all collisions in such a class.
+    if (syntax.python() &&
+        (python_dispatch_hook(spelling) ||
+         (spelling.size() > 2 && spelling.compare(0, 2, "__") == 0 &&
+          spelling.compare(spelling.size() - 2, 2, "__") != 0) ||
+         std::any_of(spelling.begin(), spelling.end(), [](unsigned char ch) { return ch >= 128; }))) {
+      result.methods.clear();
+      return result;
+    }
+    auto [entry, inserted] = result.methods.try_emplace(spelling, method ? item : TSNode{});
+    if (!inserted) {
+      entry->second = {};
+    }
+  }
+  return result;
+}
+
+std::string member_call(TSNode call, const ScriptSyntax &syntax, const ScriptClass &owner,
+                        std::string_view receiver, bool static_method, const Names &shadowed) {
+  const auto callee = field(call, "function");
+  const auto object = field(callee, "object");
+  const auto arguments = field(call, "arguments");
+  if (owner.methods.empty() || ts_node_has_error(call) ||
+      !is(arguments, {"arguments", "argument_list"}) ||
+      present(field(call, "optional_chain")) || token(call, "?.") ||
+      present(field(callee, "optional_chain"))) {
+    return {};
+  }
+  if (syntax.python()) {
+    if (receiver.empty() || type(callee) != "attribute" || type(object) != "identifier" ||
+        syntax.text(object) != receiver ||
+        std::find(shadowed.begin(), shadowed.end(), receiver) != shadowed.end()) {
+      return {};
+    }
+  } else if (type(callee) != "member_expression" || type(object) != "this" ||
+             type(field(callee, "property")) != "private_property_identifier") {
+    return {};
+  }
+  const auto name = syntax.text(field(callee, syntax.python() ? "attribute" : "property"));
+  const auto method = owner.methods.find(name);
+  if (method == owner.methods.end() || !present(method->second) ||
+      (syntax.python() ? python_receiver(method->second, syntax).empty()
+                       : token(method->second, "static") != static_method)) {
+    return {};
+  }
+  return name;
 }
 
 bool script_parameter_read(TSNode node, std::string_view name, bool target,
@@ -803,10 +930,36 @@ void javascript_shadows(std::vector<Assignment> &shadows, TSNode node, const Scr
   }
 }
 
+class ScriptReceivers {
+public:
+  explicit ScriptReceivers(SourceFile &file) : file_(file) {}
+
+  void set(Call &call, const std::string &name) {
+    const auto [entry, inserted] = indices_.try_emplace(name, file_.receiver_types.size() + 1);
+    if (inserted) {
+      file_.receiver_types.push_back(name);
+    }
+    call.receiver = entry->second;
+  }
+
+private:
+  SourceFile &file_;
+  std::unordered_map<std::string, std::uint32_t> indices_;
+};
+
 void collect_function(Function &function, TSNode declaration, TSNode body, bool module_scope,
-                      const ScriptSyntax &syntax) {
+                      const ScriptSyntax &syntax, const ScriptClass *owner,
+                      ScriptReceivers &receiver_types, bool class_method) {
   std::unordered_set<std::string> local_names;
   parameters(function, local_names, declaration, syntax);
+  if (syntax.python() && class_method) {
+    local_names.insert("__class__"); // implicit class closure cell
+  }
+  const auto receiver = owner != nullptr && syntax.python() && function.member
+                            ? python_receiver(declaration, syntax)
+                            : std::string{};
+  const bool static_method = owner != nullptr && !syntax.python() && token(declaration, "static");
+  bool rebound_receiver = false;
   if (type(declaration) == "arrow_function" && type(body) != "statement_block") {
     append_returns(function, body, body, syntax, {});
   }
@@ -817,9 +970,13 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     }
   }
   std::vector<std::string> heads;
+  std::vector<std::string> members;
   std::vector<Assignment> shadows;
   sq::syntax::walk(body, [&](TSNode node, const std::vector<TSNode> &ancestors) {
     const auto locals = binding_names(node, syntax);
+    rebound_receiver = rebound_receiver ||
+                       (!receiver.empty() &&
+                        std::find(locals.begin(), locals.end(), receiver) != locals.end());
     local_names.insert(locals.begin(), locals.end());
     if (!function.parameters.empty() && !syntax.python() &&
         (!locals.empty() || type(node) == "for_in_statement")) {
@@ -828,7 +985,9 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
     const auto earlier = function.assignments.size();
     implicit_bindings(function.assignments, node, syntax, ancestors);
     for (auto index = earlier; index < function.assignments.size(); ++index) {
-      local_names.insert(function.assignments[index].name);
+      const auto &binding = function.assignments[index].name;
+      rebound_receiver = rebound_receiver || binding == receiver;
+      local_names.insert(binding);
     }
     if (syntax.nested_scope(node)) {
       return false;
@@ -839,6 +998,9 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
       std::string head;
       if (auto call = make_call(node, syntax, ancestors, shadowed, head)) {
         heads.push_back(std::move(head));
+        if (owner != nullptr) {
+          members.push_back(member_call(node, syntax, *owner, receiver, static_method, shadowed));
+        }
         function.calls.push_back(std::move(*call));
       }
     } else {
@@ -866,6 +1028,9 @@ void collect_function(Function &function, TSNode declaration, TSNode body, bool 
   for (std::size_t index = 0; index < function.calls.size(); ++index) {
     auto &call = function.calls[index];
     call.supported = call.supported && module_scope && local_names.count(heads[index]) == 0;
+    if (owner != nullptr && !rebound_receiver && !members[index].empty()) {
+      receiver_types.set(call, members[index]);
+    }
   }
 }
 
@@ -957,6 +1122,95 @@ void module_imports(SourceFile &file, TSNode root, const ScriptSyntax &syntax,
     if (wildcard) {
       for (auto &call : function.calls) {
         call.supported = false;
+        call.receiver = 0;
+      }
+    }
+  }
+}
+
+TSNode module_class_method(TSNode method, const std::vector<TSNode> &ancestors,
+                           const ScriptSyntax &syntax) {
+  if (!is(method, {"function_definition", "method_definition"})) {
+    return {};
+  }
+  auto parent = ancestors.rbegin();
+  if (parent != ancestors.rend() && type(*parent) == "decorated_definition") {
+    ++parent;
+  }
+  if (parent == ancestors.rend() || type(*parent++) != (syntax.python() ? "block" : "class_body") ||
+      parent == ancestors.rend() ||
+      !is(*parent, {"class_definition", "class_declaration", "abstract_class_declaration"})) {
+    return {};
+  }
+  const auto owner = *parent++;
+  if (parent != ancestors.rend() && is(*parent, {"decorated_definition", "export_statement"})) {
+    ++parent;
+  }
+  return parent != ancestors.rend() && parent + 1 == ancestors.rend() ? owner : TSNode{};
+}
+
+void remove_dynamic_python_members(SourceFile &file, TSNode root, const ScriptSyntax &syntax,
+                                   const std::unordered_map<ByteOffset, ScriptClass> &classes) {
+  std::unordered_set<std::string> writes;
+  std::unordered_set<std::string> bases;
+  bool dynamic = false;
+  sq::syntax::walk(root, [&](TSNode node, const std::vector<TSNode> &) {
+    if (dynamic) {
+      return false;
+    }
+    if (type(node) == "class_definition") {
+      const auto names = syntax.identifiers(field(node, "superclasses"), {});
+      bases.insert(names.begin(), names.end());
+    } else if (type(node) == "nonlocal_statement") {
+      // A nested closure can replace the enclosing receiver before dispatch.
+      dynamic = true;
+    } else if (type(node) == "call") {
+      const auto callee = field(node, "function");
+      if (type(callee) == "identifier") {
+        const auto name = syntax.text(callee);
+        dynamic = name == "setattr" || name == "delattr" || name == "exec" || name == "eval" ||
+                  name == "vars";
+      } else if (type(callee) == "attribute") {
+        const auto name = syntax.text(field(callee, "attribute"));
+        dynamic = name == "__setattr__" || name == "__delattr__";
+      }
+    } else if (type(node) == "attribute") {
+      dynamic = syntax.text(field(node, "attribute")) == "__dict__";
+    }
+    auto target = assignment_target(node);
+    if (is(node, {"for_statement", "for_in_clause"})) {
+      target = field(node, "left");
+    }
+    std::vector<TSNode> pending;
+    if (present(target)) {
+      pending.push_back(target);
+    }
+    while (!pending.empty()) {
+      const auto binding = pending.back();
+      pending.pop_back();
+      if (type(binding) == "attribute") {
+        const auto name = syntax.text(field(binding, "attribute"));
+        dynamic = dynamic || name == "__class__";
+        writes.insert(name);
+      } else if (type(binding) == "parenthesized_expression" || binding_pattern_container(binding)) {
+        append_children(pending, binding);
+      }
+    }
+    return !dynamic;
+  });
+  std::unordered_set<std::string> inherited_scopes;
+  for (const auto &entry : classes) {
+    const auto &owner = entry.second;
+    if (bases.count(owner.python_name) != 0) {
+      inherited_scopes.insert(owner.scope);
+    }
+  }
+  for (auto &function : file.functions) {
+    const bool inherited = inherited_scopes.count(function.scope) != 0;
+    for (auto &call : function.calls) {
+      if (call.receiver != 0 &&
+          (dynamic || inherited || writes.count(file.receiver_types[call.receiver - 1]) != 0)) {
+        call.receiver = 0;
       }
     }
   }
@@ -967,7 +1221,19 @@ void module_imports(SourceFile &file, TSNode root, const ScriptSyntax &syntax,
 void extract_script(SourceFile &file, TSNode root, std::string_view source) {
   const ScriptSyntax syntax(source, file.language == "python");
   std::unordered_set<std::size_t> known_bindings;
+  std::unordered_map<ByteOffset, ScriptClass> classes;
+  ScriptReceivers receiver_types(file);
   sq::syntax::walk(root, [&](TSNode node, const std::vector<TSNode> &ancestors) {
+    if (syntax.python() && type(node) == "class_definition") {
+      const auto bases = field(node, "superclasses");
+      if (present(bases)) {
+        for (const auto base : named_children(bases)) {
+          if (is(base, {"identifier", "attribute"})) {
+            file.python_bases.push_back(syntax.text(base));
+          }
+        }
+      }
+    }
     if (!syntax.function_node(node)) {
       return true;
     }
@@ -996,10 +1262,33 @@ void extract_script(SourceFile &file, TSNode root, std::string_view source) {
         add_export(function, token(statement, "default") ? "default" : name);
       }
     }
-    collect_function(function, node, body, present(statement), syntax);
+    const auto class_node = module_class_method(node, ancestors, syntax);
+    const ScriptClass *owner = nullptr;
+    if (present(class_node)) {
+      const auto offset = ts_node_start_byte(class_node);
+      auto existing = classes.find(offset);
+      if (existing == classes.end()) {
+        auto klass = script_class(class_node, syntax);
+        if (syntax.python() && ancestors.size() > 1 && type(ancestors[1]) == "decorated_definition") {
+          klass.methods.clear();
+        }
+        existing = classes.emplace(offset, std::move(klass)).first;
+      }
+      if (!existing->second.methods.empty()) {
+        owner = &existing->second;
+        function.scope = owner->scope;
+        const auto member = owner->methods.find(name);
+        function.member = member != owner->methods.end() && ts_node_eq(member->second, node);
+      }
+    }
+    collect_function(function, node, body, present(statement) || present(class_node), syntax, owner,
+                     receiver_types, present(class_node));
     file.functions.push_back(std::move(function));
     return true;
   });
+  if (syntax.python() && !file.receiver_types.empty()) {
+    remove_dynamic_python_members(file, root, syntax, classes);
+  }
   module_imports(file, root, syntax, known_bindings);
   if (!syntax.python()) {
     alias_exports(file, root, syntax);

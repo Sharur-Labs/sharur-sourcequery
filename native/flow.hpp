@@ -11,6 +11,7 @@ namespace sq {
 struct CallResolution {
   const Function *function = nullptr;
   const char *status = "unresolved";
+  bool bound_receiver = false; // Python instance supplies the first formal
 };
 
 struct Flow {

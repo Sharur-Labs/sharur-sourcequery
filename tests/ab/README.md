@@ -57,3 +57,21 @@ of `query 17`. It renders the trace, switches to a scalar query, captures RSS
 and returns to the original history entry. It verifies the restored tree
 digest and origin preview. Set `QT_QPA_PLATFORM=offscreen` and apply the same
 address-space limit as the main runner.
+
+## Static resolution on a fixed checkout
+
+Use two GRAPH-capable CLIs. Export a single snapshot so that code and
+test additions in the candidate cannot inflate the site count.
+
+```sh
+snapshot=$(mktemp -d)
+git archive ccc20f9 | tar -x -C "$snapshot"
+python3 tests/ab/static_resolution.py /path/to/baseline /path/to/candidate "$snapshot" \
+  --expect-baseline 3314 18889 --sample 32
+```
+
+The probe compares source coordinates and qualified target locations
+across paged graph results. Review gains, losses and changed targets
+separately. The control project checks expected edges and deliberately
+unresolved calls. A corpus gain alone is no measure of precision. Omit
+`--expect-baseline` for a different snapshot or baseline CLI.

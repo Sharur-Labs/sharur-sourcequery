@@ -425,6 +425,8 @@ their availability depends on the condition.
 JavaScript and TypeScript follow supported static imports with relative
 paths and named, default or namespace bindings. C and C++ use eligible
 free-function definitions and account for file-local names and ambiguity.
+C++ can also follow direct function-template calls and selected namespace
+`using` declarations. The graph preserves the written call expression.
 Rust supports selected module paths and `use` bindings. For cross-file
 module hops, it looks for the nearest enclosing directory containing
 `main.rs` or `lib.rs` and skips hops whose crate ownership is ambiguous,
@@ -432,6 +434,30 @@ such as modules beside both roots. Cargo target metadata is outside this
 model. Go resolves same-package functions and supported directory-relative
 package imports. Dynamic calls, arbitrary package resolution, overload
 selection and type inference are outside this model.
+
+### Method targets
+
+GRAPH, TRACE and LIFECYCLE use the same static call targets. A resolved
+target identifies an indexed definition. It cannot guarantee runtime
+dispatch. TRACE also requires the argument to bind to a tracked parameter.
+
+- In C++, a named local or parameter of explicit class type can establish
+  the receiver for `obj.run(x)` or `ptr->run(x)`. The resolver considers
+  implicit calls inside a class, `this->run(x)` and qualified static
+  methods, including definitions in a separate source file. It uses
+  declarations to block known overloads and virtual dispatch. It does
+  not expand macros, run the preprocessor, implement full inheritance or
+  infer types for arbitrary expressions such as `auto` receivers.
+- Python can follow `self.paint(x)` inside a simple module-level class.
+  The implicit receiver supplies the first parameter. Known subclasses,
+  decorators, rebinding and other signs of dynamic dispatch can prevent
+  a match. The checks cover the defining file and selected direct imports.
+  Dynamic modifications, re-exports and unindexed subclasses can change
+  runtime behavior.
+- JavaScript and TypeScript can follow direct private method calls such
+  as `this.#paint(x)` in supported classes. Public, computed and optional
+  method dispatch can remain unsupported. Direct method bodies can also
+  call unshadowed module helpers.
 
 The [Java](languages/java.md), [C#](languages/csharp.md) and
 [Ruby/Rails](languages/rails.md) guides describe which method calls resolve

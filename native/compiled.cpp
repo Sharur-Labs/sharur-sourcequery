@@ -1,5 +1,6 @@
 // Tree-sitter extraction for C, C++, Rust, and Go.
 
+#include "cpp_names.hpp"
 #include "extract.hpp"
 #include "uses.hpp"
 
@@ -197,12 +198,61 @@ auto is_class(std::string_view kind) -> bool {
   return is_one_of(kind, {"class_specifier", "struct_specifier", "union_specifier"});
 }
 
+struct CppReceiver {
+  ByteOffset begin, end;
+  std::string owner;
+  bool pointer;
+};
+
+using CppBindings = std::unordered_map<std::string_view, std::vector<CppReceiver>>;
+using CppTypeShadows = std::unordered_map<std::string_view, ByteOffset>;
+
+auto visible_cpp_receiver(const CppBindings &bindings, std::string_view name, ByteOffset offset)
+    -> const CppReceiver * {
+  const auto found = bindings.find(name);
+  if (found == bindings.end()) {
+    return nullptr;
+  }
+  const CppReceiver *result = nullptr;
+  for (const auto &binding : found->second) {
+    if (binding.begin <= offset && offset < binding.end &&
+        (result == nullptr || binding.begin >= result->begin)) {
+      result = &binding;
+    }
+  }
+  return result;
+}
+
+auto cpp_type_path(TSNode node) -> bool {
+  const auto kind = type(node);
+  if (kind == "qualified_identifier") {
+    const auto scope = field(node, "scope");
+    return (ts_node_is_null(scope) || cpp_type_path(scope)) && cpp_type_path(field(node, "name"));
+  }
+  return is_one_of(kind, {"type_identifier", "namespace_identifier"});
+}
+
+auto intern_cpp_name(Names &names, std::string_view name) -> std::uint32_t {
+  if (name.empty()) {
+    return 0;
+  }
+  const auto found = std::find(names.begin(), names.end(), name);
+  if (found == names.end()) {
+    names.emplace_back(name);
+    return static_cast<std::uint32_t>(names.size());
+  }
+  return static_cast<std::uint32_t>(found - names.begin()) + 1;
+}
+
 class Extractor {
 public:
   Extractor(SourceFile &file, std::string_view source) : file_(&file), source_(source) {}
 
   void extract(TSNode root) {
     switch_imports(root);
+    if (cpp()) {
+      cpp_usings_ = CppUsingDeclarations(root, source_);
+    }
     if (c_family()) {
       c_file_symbols(root);
     }
@@ -221,6 +271,8 @@ private:
   std::unordered_set<std::string> c_values_;
   std::unordered_set<std::string> c_internal_;
   std::unordered_set<std::string> c_classes_;
+  std::unordered_set<std::string> cpp_static_methods_;
+  CppUsingDeclarations cpp_usings_;
 
   auto text(TSNode node) const -> std::string_view {
     return ts_node_is_null(node) ? std::string_view{}
@@ -228,6 +280,7 @@ private:
   }
 
   auto c_family() const -> bool { return file_->language == "c" || file_->language == "cpp"; }
+  auto cpp() const -> bool { return file_->language == "cpp"; }
 
   auto path(TSNode node) const -> Names {
     const auto kind = type(node);
@@ -375,9 +428,77 @@ private:
     return result;
   }
 
+  auto cpp_unsupported_definition(const Nodes &ancestors) const -> bool {
+    return std::any_of(ancestors.begin(), ancestors.end(), [](TSNode parent) {
+      return is_definition(type(parent)) ||
+             is_one_of(type(parent), {"template_declaration", "friend_declaration"});
+    });
+  }
+
+  auto cpp_lexical_class(const Nodes &ancestors) const -> TSNode {
+    const auto owner = std::find_if(ancestors.rbegin(), ancestors.rend(),
+                                    [](TSNode node) { return is_class(type(node)); });
+    return owner == ancestors.rend() ? TSNode{} : *owner;
+  }
+
+  auto cpp_has_child(TSNode node, std::string_view kind) const -> bool {
+    for (auto i = 0U; i < ts_node_child_count(node); ++i) {
+      if (type(ts_node_child(node, i)) == kind) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void cpp_record_methods(TSNode node, const Nodes &ancestors,
+                          std::unordered_set<std::string> &seen) {
+    const auto owner = cpp_lexical_class(ancestors);
+    if (ts_node_is_null(field(owner, "name")) ||
+        std::any_of(ancestors.begin(), ancestors.end(), [](TSNode parent) {
+          return is_definition(type(parent)) || type(parent) == "friend_declaration";
+        })) {
+      return;
+    }
+    const auto scope = c_scope(ancestors);
+    const auto owner_name = join(scope, scope.size());
+    const bool final_class = cpp_has_child(owner, "virtual_specifier");
+    for (const auto declarator : fields(node, "declarator")) {
+      if (!c_declares_function(declarator)) {
+        continue;
+      }
+      const auto parts = c_declarator(declarator);
+      if (parts.empty() || !c_name(type(parts.back()))) {
+        continue;
+      }
+      const auto name = std::string(text(parts.back()));
+      const auto full = owner_name + "::" + name;
+      const auto duplicate = !seen.insert(full).second;
+      if (!duplicate) {
+        file_->cpp_declared_members.push_back(full);
+      }
+      const auto virtual_method =
+          cpp_has_child(node, "virtual") || std::any_of(parts.begin(), parts.end(), [&](TSNode part) {
+            return cpp_has_child(part, "virtual_specifier");
+          });
+      // A final receiver has no derived overrides. Its own definition is
+      // still subject to the same declaration and overload checks.
+      if (duplicate || (virtual_method && !final_class) || cpp_unsupported_definition(ancestors)) {
+        file_->cpp_blocked_members.push_back(full);
+      }
+      if (c_static(node) && cpp_static_methods_.insert(full).second) {
+        file_->cpp_static_members.push_back(full);
+      }
+    }
+  }
+
   void c_file_symbols(TSNode root) {
+    std::unordered_set<std::string> cpp_methods;
+    std::unordered_set<std::string> cpp_classes, cpp_local_classes;
     syntax::walk(root, [&](TSNode node, const Nodes &ancestors) {
       const auto kind = type(node);
+      if (cpp() && is_one_of(kind, {"function_definition", "declaration", "field_declaration"})) {
+        cpp_record_methods(node, ancestors, cpp_methods);
+      }
       if (is_definition(kind) || is_anonymous_function(kind)) {
         return false;
       }
@@ -386,7 +507,42 @@ private:
         const auto name = path(field(node, "name"));
         scope.insert(scope.end(), name.begin(), name.end());
         if (!name.empty()) {
-          c_classes_.insert(join(scope, scope.size()));
+          const auto full = join(scope, scope.size());
+          c_classes_.insert(full);
+          if (cpp() && !cpp_unsupported_definition(ancestors)) {
+            const bool local = std::any_of(ancestors.begin(), ancestors.end(), [](TSNode parent) {
+              return type(parent) == "namespace_definition" &&
+                     ts_node_is_null(field(parent, "name"));
+            });
+            auto &seen = local ? cpp_local_classes : cpp_classes;
+            auto &classes = local ? file_->cpp_local_classes : file_->cpp_classes;
+            if (seen.insert(full).second) {
+              classes.push_back(full);
+            }
+            const bool final_class = cpp_has_child(node, "virtual_specifier");
+            for (const auto child : named_children(node)) {
+              if (type(child) != "base_class_clause") {
+                continue;
+              }
+              for (const auto base : named_children(child)) {
+                if (cpp_type_path(base)) {
+                  const auto parts = path(base);
+                  if (!parts.empty()) {
+                    file_->cpp_bases.push_back({full, join(parts, parts.size()), final_class});
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (cpp() && is_one_of(kind, {"alias_declaration", "namespace_alias_definition",
+                                           "type_definition"})) {
+        auto scope = c_scope(ancestors);
+        auto aliases = fields(node, kind == "type_definition" ? "declarator" : "name");
+        for (const auto alias : aliases) {
+          scope.emplace_back(text(alias));
+          file_->cpp_blocked_members.push_back(join(scope, scope.size()) + "::");
+          scope.pop_back();
         }
       } else if (is_one_of(kind, {"declaration", "field_declaration"})) {
         auto scope = c_scope(ancestors);
@@ -396,8 +552,12 @@ private:
             scope.emplace_back(text(name));
             const auto full = join(scope, scope.size());
             scope.pop_back();
-            if (!function || kind == "field_declaration") {
+            if (!function || (!cpp() && kind == "field_declaration")) {
               c_values_.insert(full);
+              if (cpp() && kind == "field_declaration" &&
+                  !ts_node_is_null(field(cpp_lexical_class(ancestors), "name"))) {
+                file_->cpp_blocked_members.push_back(full);
+              }
             } else if (c_static(node)) {
               c_internal_.insert(full);
             }
@@ -517,15 +677,30 @@ private:
       }
     }
     function.scope = join(scope, scope.size());
+    const bool cpp_unproven = cpp() && cpp_unsupported_definition(ancestors);
+    if (cpp()) {
+      const auto owner = cpp_lexical_class(ancestors);
+      function.cpp_template = type(syntax::parent(ancestors)) == "template_declaration";
+      function.member = !cpp_unproven &&
+                        ((!ts_node_is_null(field(owner, "name")) && ts_node_is_null(qualified)) ||
+                         c_classes_.count(function.scope) != 0);
+      function.static_member =
+          function.member &&
+          (c_static(node) ||
+           cpp_static_methods_.count(function.scope + "::" + function.name) != 0);
+    }
     if (c_family() && function.eligible) {
-      function.eligible = c_classes_.count(function.scope) == 0;
+      function.eligible = c_classes_.count(function.scope) == 0 &&
+                          (!cpp_unproven || ts_node_is_null(cpp_lexical_class(ancestors)));
       scope.push_back(function.name);
-      function.file_local = function.file_local || c_static(node) ||
-                            c_internal_.count(join(scope, scope.size())) != 0;
+      if (!function.member) {
+        function.file_local = function.file_local || c_static(node) ||
+                              c_internal_.count(join(scope, scope.size())) != 0;
+      }
       scope.pop_back();
     }
     parameters(formals, function);
-    gather_body(node, function, scope);
+    gather_body(node, function, scope, formals, cpp_unproven);
     file_->functions.push_back(std::move(function));
   }
 
@@ -616,6 +791,203 @@ private:
       }
     }
     return 0;
+  }
+
+  auto cpp_declaration_end(TSNode declaration, const Nodes &ancestors) const -> ByteOffset {
+    const auto parent = syntax::parent(ancestors);
+    if (type(parent) == "else_clause" || ts_node_eq(field(parent, "body"), declaration) ||
+        ts_node_eq(field(parent, "consequence"), declaration)) {
+      return end(declaration);
+    }
+    return lexical_scope(ancestors);
+  }
+
+  auto cpp_receiver_type(TSNode declaration, const CppTypeShadows &shadows) const -> std::string {
+    const auto declared = field(declaration, "type");
+    if (!cpp_type_path(declared) || ts_node_has_error(declared)) {
+      return {};
+    }
+    const auto names = path(declared);
+    if (names.empty()) {
+      return {};
+    }
+    const auto local = shadows.find(names.front());
+    if (local != shadows.end() && start(declared) < local->second) {
+      return {};
+    }
+    if (!names.front().empty()) {
+      const auto imported = cpp_usings_.lookup(names.front(), start(declared));
+      if (imported.ambiguous) {
+        return {};
+      }
+      if (imported) {
+        auto qualified = imported.qualified();
+        for (auto name = names.begin() + 1; name != names.end(); ++name) {
+          qualified += "::" + *name;
+        }
+        return qualified;
+      }
+    }
+    return join(names, names.size());
+  }
+
+  auto cpp_value_initialization(TSNode declarator, const CppBindings &bindings) const -> bool {
+    if (type(declarator) != "function_declarator" ||
+        type(field(declarator, "declarator")) != "identifier") {
+      return false;
+    }
+    const auto arguments = named_children(field(declarator, "parameters"));
+    // Tree-sitter can read "Widget w(value)" as a prototype. A bare argument
+    // that names a visible local value distinguishes this from a declaration.
+    return !arguments.empty() &&
+           std::all_of(arguments.begin(), arguments.end(), [&](TSNode argument) {
+             const auto value = field(argument, "type");
+             const auto parts = named_children(argument);
+             return type(argument) == "parameter_declaration" && parts.size() == 1 &&
+                    type(value) == "type_identifier" &&
+                    visible_cpp_receiver(bindings, text(value), start(value)) != nullptr;
+           });
+  }
+
+  void cpp_bind(TSNode declaration, ByteOffset scope_end, CppBindings &bindings,
+                const CppTypeShadows &shadows, bool local, bool conditional,
+                ByteOffset visible_from = 0) const {
+    if (scope_end == 0) {
+      return;
+    }
+    const auto owner = conditional ? std::string{} : cpp_receiver_type(declaration, shadows);
+    for (const auto declarator : fields(declaration, "declarator")) {
+      const bool direct_init = local && cpp_value_initialization(declarator, bindings);
+      if (local && !direct_init && c_declares_function(declarator)) {
+        for (const auto binding : c_bindings(declarator)) {
+          bindings[text(binding)].push_back({end(declarator), scope_end, {}, false});
+        }
+        continue;
+      }
+      const auto parts = c_declarator(declarator);
+      const auto pointers = std::count_if(parts.begin(), parts.end(), [](TSNode part) {
+        return type(part) == "pointer_declarator";
+      });
+      const bool simple = direct_init || (pointers <= 1 &&
+          std::all_of(parts.begin(), parts.end(), [](TSNode part) {
+            return is_one_of(type(part), {"init_declarator", "identifier", "pointer_declarator",
+                                          "reference_declarator", "parenthesized_declarator"});
+          }));
+      for (const auto name : c_bindings(declarator)) {
+        if (ts_node_is_missing(name)) {
+          continue;
+        }
+        const auto declared_at = direct_init ? end(field(declarator, "declarator"))
+                                            : end(prefer(field(declarator, "declarator"), declarator));
+        bindings[text(name)].push_back(
+            {std::max(visible_from, declared_at), scope_end, simple ? owner : std::string{},
+             pointers == 1});
+      }
+    }
+  }
+
+  void cpp_local_bindings(TSNode node, const Nodes &ancestors, CppBindings &bindings,
+                          CppTypeShadows &shadows) const {
+    const auto kind = type(node);
+    if (kind == "declaration" || kind == "for_range_loop" || kind == "catch_clause") {
+      const bool conditional = std::any_of(ancestors.begin(), ancestors.end(), [](TSNode parent) {
+        return type(parent).compare(0, 8, "preproc_") == 0;
+      });
+      if (kind == "declaration") {
+        cpp_bind(node, cpp_declaration_end(node, ancestors), bindings, shadows, true, conditional);
+      } else if (const auto body = field(node, "body"); !ts_node_is_null(body)) {
+        if (kind == "for_range_loop") {
+          cpp_bind(node, end(body), bindings, shadows, false, conditional, start(body));
+        } else {
+          for (const auto parameter : named_children(field(node, "parameters"))) {
+            cpp_bind(parameter, end(body), bindings, shadows, false, conditional, start(body));
+          }
+        }
+      }
+    } else if (is_one_of(kind, {"alias_declaration", "namespace_alias_definition",
+                                "type_definition", "using_declaration", "enum_specifier"}) ||
+               is_class(kind)) {
+      const auto scope = cpp_declaration_end(node, ancestors);
+      auto aliases = fields(node, kind == "type_definition" ? "declarator" : "name");
+      if (kind == "using_declaration" && !cpp_has_child(node, "namespace")) {
+        auto imported = first_named(node);
+        if (type(imported) == "qualified_identifier") {
+          while (type(imported) == "qualified_identifier") {
+            imported = field(imported, "name");
+          }
+          aliases.push_back(imported);
+        }
+      }
+      for (const auto alias : aliases) {
+        auto &active_end = shadows[text(alias)];
+        active_end = std::max(active_end, scope);
+      }
+    }
+  }
+
+  void cpp_call_name(Call &call, TSNode callee, const CppBindings &bindings,
+                     const CppTypeShadows &shadows, const Names &target,
+                     const Function &function, bool typed) const {
+    if (call.supported) {
+      if (!target.empty() && !target.front().empty()) {
+        const auto local = shadows.find(target.front());
+        if (local != shadows.end() && start(callee) < local->second) {
+          call.supported = false;
+          return;
+        }
+        if (target.size() > 1) {
+          const auto imported = cpp_usings_.lookup(target.front(), start(callee));
+          if (imported || imported.ambiguous) {
+            call.supported = false;
+            return;
+          }
+        }
+      }
+      if (target.size() == 1) {
+        if (visible_cpp_receiver(bindings, target.front(), start(callee)) != nullptr) {
+          call.supported = false;
+          return;
+        }
+        const auto imported = cpp_usings_.lookup(target.front(), start(callee));
+        if (imported.ambiguous) {
+          call.supported = false;
+          return;
+        }
+        if (imported) {
+          call.cpp_name = intern_cpp_name(file_->cpp_call_names, imported.qualified());
+          return;
+        }
+      }
+      call.cpp_name =
+          intern_cpp_name(file_->cpp_call_names, cpp_template_call_name(callee, source_));
+      return;
+    }
+    const auto member = field(callee, "field");
+    if (!typed || type(callee) != "field_expression" || type(member) != "field_identifier" ||
+        ts_node_has_error(callee)) {
+      return;
+    }
+    const auto op = type(field(callee, "operator"));
+    if (op != "." && op != "->") {
+      return;
+    }
+    auto receiver = field(callee, "argument");
+    while (type(receiver) == "parenthesized_expression") {
+      receiver = first_named(receiver);
+    }
+    std::string_view owner;
+    if (type(receiver) == "this" && op == "->" && !function.static_member) {
+      owner = "this";
+    } else if (type(receiver) == "identifier") {
+      const auto *binding = visible_cpp_receiver(bindings, text(receiver), start(receiver));
+      if (binding != nullptr && binding->pointer == (op == "->")) {
+        owner = binding->owner;
+      }
+    }
+    if (!owner.empty()) {
+      call.receiver = intern_cpp_name(file_->receiver_types, owner);
+      call.cpp_name = intern_cpp_name(file_->cpp_call_names, text(member));
+    }
   }
 
   void assign(Function &function, TSNode target, TSNode value, ByteOffset offset,
@@ -912,9 +1284,18 @@ private:
     return true;
   }
 
-  void gather_body(TSNode node, Function &function, const Names &scope) const {
+  void gather_body(TSNode node, Function &function, const Names &scope, TSNode formals,
+                   bool cpp_unproven) const {
     std::vector<std::pair<ByteOffset, Names>> sites;
     std::vector<Assignment> shadows;
+    CppBindings receiver_bindings;
+    CppTypeShadows receiver_shadows;
+    const bool typed_cpp = cpp() && !cpp_unproven;
+    if (typed_cpp) {
+      for (const auto parameter : named_children(formals)) {
+        cpp_bind(parameter, end(node), receiver_bindings, receiver_shadows, false, false);
+      }
+    }
     const auto body = field(node, "body");
     const auto body_end = ts_node_is_null(body) ? 0 : end(body);
     const auto body_roots = roots(node);
@@ -924,12 +1305,27 @@ private:
         if (is_definition(kind) || is_anonymous_function(kind) || kind == "macro_invocation") {
           return false;
         }
+        const bool declaration = is_one_of(kind, {"declaration", "for_range_loop", "catch_clause",
+                                                  "alias_declaration", "namespace_alias_definition",
+                                                  "type_definition", "using_declaration",
+                                                  "enum_specifier"}) || is_class(kind);
+        const bool typed = typed_cpp && (declaration || kind == "call_expression") &&
+                           ts_node_is_null(cpp_lexical_class(ancestors));
+        if (typed && declaration) {
+          cpp_local_bindings(child, ancestors, receiver_bindings, receiver_shadows);
+        }
         if (kind == "call_expression") {
           const auto callee = field(child, "function");
           const auto list = field(child, "arguments");
           if (!ts_node_is_null(callee) && !ts_node_is_missing(callee) && !ts_node_is_null(list)) {
-            function.calls.push_back(call(child, callee, list, ancestors));
-            sites.emplace_back(start(callee), path(callee));
+            auto site = call(child, callee, list, ancestors);
+            auto target = path(callee);
+            if (cpp()) {
+              cpp_call_name(site, callee, receiver_bindings, receiver_shadows, target, function,
+                            typed);
+            }
+            function.calls.push_back(std::move(site));
+            sites.emplace_back(start(callee), std::move(target));
           }
         }
         assignments(child, function, ancestors, shadows, body_end);
