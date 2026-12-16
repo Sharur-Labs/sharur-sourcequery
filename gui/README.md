@@ -27,11 +27,16 @@ Use **Ctrl+O** to choose another folder or reindex the current one.
 
 ## Repository
 
-Open **Repository** to browse folders, files and functions. Select a function
-to see its source and one hop of callers and outgoing calls. Each side shows
-up to eight sites per page. Select a call site or definition link to open
-that location in the source pane. Incoming calls require a resolved argument
-link. Calls without mapped arguments can appear only on the outgoing side.
+Open **Repository** to browse folders, files, functions and methods.
+Select a definition to see its source and one hop of callers and outgoing
+calls. Both sides show up to eight sites per page. Select a call site or
+definition link to open that location in the source pane.
+
+Incoming calls include sites whose target the engine can identify, even
+when the call takes no arguments. Ambiguous and unresolved calls remain
+visible on the outgoing side without a link to a guessed definition.
+Use the [Java example](../docs/querying.md#trace-a-method-parameter) to
+compare the call graph with a parameter trace through two methods.
 
 With **Reload** or **Ctrl+R**, the previous snapshot stays available until
 the replacement is ready. **Cancel indexing** discards a pending replacement.
