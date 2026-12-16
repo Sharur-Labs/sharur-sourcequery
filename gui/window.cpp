@@ -96,7 +96,6 @@ QFont displayFont(int pixels, QFont::Weight weight = QFont::DemiBold) {
 
 constexpr int nodeRole = Qt::UserRole;
 constexpr int argumentRole = Qt::UserRole + 1;
-constexpr int maxSourceBytes = 4 * 1024 * 1024;
 constexpr int maxPreviewBytes = 64 * 1024;
 constexpr int previewRadius = 100;
 constexpr auto utf8Bom = "\xEF\xBB\xBF";
@@ -193,7 +192,13 @@ QIcon appIcon() {
   return QIcon(pixmap);
 }
 
-std::optional<QByteArray> readIndexedSource(const QString &absolute) {
+struct SourceExcerpt {
+  QByteArray bytes;
+  QByteArray digest;
+  int skippedLines = 0;
+};
+
+std::optional<SourceExcerpt> readIndexedSource(const QString &absolute, int line) {
   QFile file(absolute);
 #if defined(Q_OS_UNIX)
   // Open from a directory descriptor and resolve each component without following symlinks.
@@ -221,14 +226,45 @@ std::optional<QByteArray> readIndexedSource(const QString &absolute) {
     return std::nullopt;
   }
 #endif
-  if (file.size() > maxSourceBytes) {
-    return std::nullopt;
+  // Hash the complete snapshot, retaining only the chunks around the requested
+  // line. One preceding chunk covers the maximum visible context before it.
+  QCryptographicHash hash(QCryptographicHash::Sha256);
+  SourceExcerpt result;
+  QByteArray previous;
+  int remaining = std::max(1, line) - 1;
+  bool found = false;
+  constexpr qsizetype chunkSize = maxPreviewBytes + 2;
+  while (!file.atEnd()) {
+    const auto chunk = file.read(chunkSize);
+    if (chunk.isEmpty() || file.error() != QFileDevice::NoError) {
+      return std::nullopt;
+    }
+    hash.addData(chunk);
+    if (!found) {
+      const auto breaks = static_cast<int>(chunk.count('\n'));
+      if (remaining > breaks) {
+        remaining -= breaks;
+        result.skippedLines += static_cast<int>(previous.count('\n'));
+        previous = chunk;
+        continue;
+      }
+      found = true;
+      result.bytes = std::move(previous);
+      // The first retained chunk might start inside a multibyte character.
+      if (result.skippedLines > 0 && !result.bytes.isEmpty()) {
+        const auto end = result.bytes.indexOf('\n');
+        if (end >= 0) {
+          result.bytes.remove(0, end + 1);
+          ++result.skippedLines;
+        }
+      }
+    }
+    if (result.bytes.size() < 4 * chunkSize) {
+      result.bytes += chunk;
+    }
   }
-  auto bytes = file.read(maxSourceBytes + 1);
-  if (bytes.size() > maxSourceBytes || file.error() != QFileDevice::NoError) {
-    return std::nullopt;
-  }
-  return bytes;
+  result.digest = hash.result();
+  return result;
 }
 
 class SourceHighlighter final : public QSyntaxHighlighter {
@@ -409,18 +445,17 @@ public:
   }
 
   void showMessage(const QString &message) {
-    sourcePath_.clear();
     source_.clear();
     lineOffsets_.clear();
     setUnavailable(message);
   }
 
-  void showFile(const QString &path, QByteArray source, const QString &language) {
+  void showFile(QByteArray source, const QString &language, int skippedLines) {
     if (source.isEmpty()) {
       showMessage(QStringLiteral("The indexed file is empty."));
       return;
     }
-    sourcePath_ = path;
+    skippedLines_ = skippedLines;
     source_ = std::move(source);
     lineOffsets_.clear();
     lineOffsets_.push_back(0);
@@ -433,14 +468,12 @@ public:
     highlighter_->setLanguage(language);
   }
 
-  const QString &sourcePath() const { return sourcePath_; }
-
   void highlightLine(int sourceLine, int sourceColumn) {
     if (lineOffsets_.empty()) {
       return;
     }
-    const int line = sourceLine > 0 ? sourceLine - 1 : 0;
-    if (line >= static_cast<int>(lineOffsets_.size())) {
+    const int line = sourceLine > 0 ? sourceLine - 1 - skippedLines_ : 0;
+    if (line < 0 || line >= static_cast<int>(lineOffsets_.size())) {
       setUnavailable(QStringLiteral("The source location is unavailable."));
       return;
     }
@@ -456,7 +489,7 @@ public:
       const int begin = lineOffsets_[static_cast<std::size_t>(line)];
       const int rawColumn = std::clamp(sourceColumn - 1, 0, lineEnd(line) - begin);
       const auto prefix = QByteArrayView(source_).sliced(begin, rawColumn);
-      const auto utf16Column = decode(prefix, line == 0).size();
+      const auto utf16Column = decode(prefix, line + skippedLines_ == 0).size();
       cursor.setPosition(block.position() + std::min<qsizetype>(utf16Column, block.length() - 1));
       QTextEdit::ExtraSelection highlight;
       highlight.format.setBackground(slate);
@@ -539,7 +572,7 @@ private:
       }
     }
     const int begin = lineOffsets_[static_cast<std::size_t>(first)];
-    auto excerpt = decode(QByteArrayView(source_).sliced(begin, lineEnd(last) - begin), first == 0);
+    auto excerpt = decode(QByteArrayView(source_).sliced(begin, lineEnd(last) - begin), first + skippedLines_ == 0);
     // Qt interprets these characters as line breaks. Keep them visible inline so the
     // document uses the same LF-based line numbers and UTF-16 columns as the preview cursor.
     excerpt.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
@@ -550,8 +583,8 @@ private:
     pastRenderedLine_ = last + 1;
     sourceVisible_ = true;
     setPlaceholderText({});
-    setToolTip(first > 0 || last < finalLine
-                   ? QStringLiteral("Source excerpt · lines %1–%2").arg(first + 1).arg(last + 1)
+    setToolTip(first + skippedLines_ > 0 || last < finalLine
+                   ? QStringLiteral("Source excerpt · lines %1–%2").arg(first + skippedLines_ + 1).arg(last + skippedLines_ + 1)
                    : QString{});
     setPlainText(excerpt);
     updateGutter();
@@ -561,7 +594,7 @@ private:
     if (!gutter_) {
       return;
     }
-    const auto digits = std::max<qsizetype>(2, QString::number(lineOffsets_.size()).size());
+    const auto digits = std::max<qsizetype>(2, QString::number(lineOffsets_.size() + skippedLines_).size());
     const auto width = sourceVisible_ ? 20 + static_cast<int>(digits) * fontMetrics().horizontalAdvance(u'0') : 0;
     if (viewportMargins().left() != width) {
       setViewportMargins(width, 0, 0, 0);
@@ -577,7 +610,7 @@ private:
     painter.fillRect(event->rect(), basalt);
     painter.setFont(font());
     auto block = firstVisibleBlock();
-    auto number = block.blockNumber() + firstRenderedLine_;
+    auto number = block.blockNumber() + firstRenderedLine_ + skippedLines_;
     int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
     while (block.isValid() && top <= event->rect().bottom()) {
       const auto height = qRound(blockBoundingRect(block).height());
@@ -598,7 +631,7 @@ private:
 
   Gutter *gutter_ = nullptr;
   SourceHighlighter *highlighter_ = nullptr;
-  QString sourcePath_;
+  int skippedLines_ = 0;
   QByteArray source_;
   std::vector<int> lineOffsets_;
   int firstRenderedLine_ = -1;
@@ -1242,19 +1275,17 @@ void Window::showSource(SourceView &view, QLabel &label, const Location &locatio
     view.showMessage(QStringLiteral("The indexed file is unavailable."));
     return;
   }
-  auto bytes = readIndexedSource(absolute);
-  if (!bytes) {
+  auto excerpt = readIndexedSource(absolute, location.line);
+  if (!excerpt) {
     view.showMessage(QStringLiteral("The indexed file could not be read."));
     return;
   }
   if (!indexed->digest.isEmpty() &&
-      QCryptographicHash::hash(*bytes, QCryptographicHash::Sha256) != indexed->digest) {
+      excerpt->digest != indexed->digest) {
     view.showMessage(QStringLiteral("Source changed. Reopen the folder to refresh the index."));
     return;
   }
-  if (view.sourcePath() != absolute || indexed->digest.isEmpty()) {
-    view.showFile(absolute, std::move(*bytes), indexed->language);
-  }
+  view.showFile(std::move(excerpt->bytes), indexed->language, excerpt->skippedLines);
   view.highlightLine(location.line, location.column);
 }
 
