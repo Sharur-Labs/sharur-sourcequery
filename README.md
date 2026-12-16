@@ -9,7 +9,9 @@ and [Ruby, including Rails application code](docs/languages/rails.md).
 ## v0.3 development
 
 The optional [Qt desktop workspace](gui/README.md) adds a repository tree,
-a call graph and source previews. The [Python tools](docs/python.md) expose
+a [zoomable code map](gui/README.md#code-map) and source previews.
+The [GRAPH commands](docs/querying.md#explore-the-code-graph) expose the same
+call relationships as tables or paged JSON. The [Python tools](docs/python.md) expose
 named operations over the native index. See the [integration plan](docs/v0.3.md)
 for current scope and verification.
 

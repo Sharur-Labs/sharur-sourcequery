@@ -193,6 +193,77 @@ WHERE functions.name = 'greet'
 ORDER BY files.path, functions.line;
 ```
 
+## Explore the code graph
+
+Start with the definitions, then follow their IDs. Run the following from
+the project root with a v0.3 build. In the REPL, terminate statements with
+a semicolon.
+
+```sh
+build/sourcequery examples/forwarding -q "GRAPH FUNCTIONS JSON"
+build/sourcequery examples/forwarding -q "GRAPH CALLS FROM 1 HOPS 2"
+```
+
+In this fixture, `greet` in `compose.js` has ID 1. It calls `addSalutation`
+in `salutation.js`, which calls `frame` in `frame.js`. A second `greet`
+in `preview.js` has a different ID. IDs are one-based and local to the
+indexed snapshot. Refresh the lookup after a reload or source edit.
+
+```sql
+GRAPH FILES;
+GRAPH FUNCTIONS FILE 'compose.js';
+GRAPH CALLS;
+GRAPH CALLS FROM 1 HOPS 2;
+GRAPH CALLS TO 2 HOPS 2;
+GRAPH CALLS AROUND 4 HOPS 2 JSON;
+```
+
+| View | Returned records |
+| --- | --- |
+| `GRAPH` or `GRAPH FILES` | One per indexed file, including files with no definitions. Includes file ID, relative path, language, function and call counts and a parse error flag. |
+| `GRAPH FUNCTIONS` | A definition ID, file ID, relative path, name and one-based source coordinates. Optional `FILE` matches an exact index-relative path. Methods and functions share this view. |
+| `GRAPH CALLS` | One row per call site with caller and target function IDs, callee spelling, relative path, line, UTF-8 byte column, resolution status and hop. Unfocused rows have hop 1. |
+| `GRAPH CALLS FROM id` or `TO id` | Outgoing or incoming sites in breadth-first order. Cycles terminate. Repeated calls at distinct coordinates stay separate. |
+| `GRAPH CALLS AROUND id` | The [Code map](../gui/README.md#code-map) neighborhood. Follow links in either direction, then return directed sites between the reached functions in snapshot order. A call's hop is the larger endpoint distance, with a minimum of one. |
+
+The three focused forms take `HOPS n` with a default of one. Calls that
+lack a unique static definition have a null target and a status of
+`unresolved`, `ambiguous` or `unsupported`. They are present in unfocused
+and forward output and for reached callers in `AROUND`, where their hop
+uses the caller's distance. They do not introduce a guessed edge.
+Zero-argument calls can be resolved. Use `TRACE` to follow the value of
+a parameter through handoffs.
+
+### Read a graph from an agent
+
+Append `JSON` for one JSON object per successful statement. The following
+command requests one site from a two-hop walk.
+
+```sh
+build/sourcequery examples/forwarding -q "GRAPH CALLS FROM :id HOPS 2 LIMIT 1 JSON" --param id=1
+```
+
+```json
+{"rows":[{"caller_id":1,"target_id":4,"callee":"addSalutation","path":"compose.js","line":5,"column":12,"status":"resolved","hop":1}],"next_offset":1}
+```
+
+- Every view accepts `LIMIT n [OFFSET n]` before `JSON`. The default page
+  size is 100, with a maximum of 1,000. Offset is zero-based. Repeat the
+  same query using the returned `next_offset` until it is null. For this
+  example, the second page uses `LIMIT 1 OFFSET 1 JSON`.
+- Join `caller_id` and non-null `target_id` to `function_id`. Keep isolated
+  definitions and files even when no call refers to them. A full export
+  uses all pages of the three unfocused views on the same snapshot.
+- Use integer bindings for IDs, page sizes, offsets and hop counts. Pass
+  paths as text. A mixed pack can also produce human-readable output.
+  Use all-JSON graph statements for a stream of JSON objects. Check stderr
+  and the exit status for errors.
+- `--status-json` emits query status records instead of graph rows. A page
+  with more results has truncated status and counts as incomplete under
+  `--strict`. Leave strict mode off when intentionally paging.
+- The first graph request materializes shared snapshot data. Limiting a page
+  bounds output. It does not constrain index construction or TRACE depth.
+
 ## Follow a named parameter into call arguments
 
 For a specific variable, argument or return location, use the [lifecycle query](lifecycle.md).
