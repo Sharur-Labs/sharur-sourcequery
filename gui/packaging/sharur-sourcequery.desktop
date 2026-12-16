@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sharur Sourcequery
+Comment=Explore parameter flow in a local source folder
+Exec=@EXEC@
+TryExec=@TRY_EXEC@
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;
