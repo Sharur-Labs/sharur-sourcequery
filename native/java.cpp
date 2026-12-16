@@ -1,4 +1,5 @@
 #include "java.hpp"
+#include "cancellation.hpp"
 #include "extract.hpp"
 #include "uses.hpp"
 
@@ -443,12 +444,15 @@ void extract_java(SourceFile &file, TSNode root, std::string_view source) {
   Extractor(file, source).extract(root);
 }
 
-JavaResolver::JavaResolver(const std::vector<SourceFile> &files) {
+JavaResolver::JavaResolver(const std::vector<SourceFile> &files,
+                           const std::function<bool()> &cancelled) {
   for (const auto &file : files) {
+    detail::check_cancelled(cancelled);
     if (file.language != "java") {
       continue;
     }
     for (const auto &function : file.functions) {
+      detail::check_cancelled(cancelled);
       if (function.eligible) {
         types_[type_name(file.package, function.scope)][&file][function.name].push_back(&function);
       }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cancellation.hpp"
 #include "model.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -58,7 +59,8 @@ struct CompletionMatches;
 struct CompletionResult;
 class QueryEngine {
 public:
-  explicit QueryEngine(std::vector<SourceFile> files);
+  explicit QueryEngine(std::vector<SourceFile> files,
+                       const std::function<bool()> &cancelled = {});
   ~QueryEngine();
   // Create readers before dispatch. Give each worker its own connection.
   [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;

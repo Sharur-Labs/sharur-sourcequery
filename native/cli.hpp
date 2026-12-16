@@ -1,12 +1,12 @@
 #pragma once
 
+#include "cancellation.hpp"
 #include "model.hpp"
 #include "rules.hpp"
 
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
-#include <stdexcept>
 #include <string_view>
 
 namespace sq {
@@ -19,11 +19,6 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
 
 // Runs on discovery workers. Both views expire when the callback returns.
 using SourceObserver = std::function<void(std::string_view relative, std::string_view bytes)>;
-
-class DiscoveryCancelled : public std::runtime_error {
-public:
-  DiscoveryCancelled() : std::runtime_error("Indexing cancelled") {}
-};
 
 struct DiscoveryOptions {
   SourceCache *cache = nullptr;
