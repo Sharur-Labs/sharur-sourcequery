@@ -6,8 +6,10 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QLabel>
+#include <QPersistentModelIndex>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTableView>
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTextBrowser>
@@ -85,12 +87,13 @@ int hashTree(const QAbstractItemModel &model, const QModelIndex &parent, QCrypto
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   try {
-    require(argc == 3, "Usage: trace_memory explorer|query FUNCTION_COUNT");
+    require(argc == 3, "Usage: trace_memory explorer|query|history FUNCTION_COUNT");
     const std::string mode(argv[1]);
-    require(mode == "explorer" || mode == "query", "Expected explorer or query");
+    require(mode == "explorer" || mode == "query" || mode == "history",
+            "Expected explorer, query or history");
     const int functions = std::stoi(argv[2]);
     require(functions >= 2 && functions <= 17, "Use 2 to 17 functions");
-    const bool query = mode == "query";
+    const bool query = mode != "explorer";
     QTemporaryDir directory;
     require(directory.isValid(), "Could not create fixture directory");
     QFile file(directory.filePath(QStringLiteral("branch.js")));
@@ -164,12 +167,41 @@ int main(int argc, char **argv) {
     QCryptographicHash hash(QCryptographicHash::Sha256);
     const auto count = hashTree(model, {}, hash);
     require(count == (1 << functions) - 1, "Trace tree has an unexpected total node count");
+    const auto digest = hash.result().toHex();
     std::cout << "mode=" << mode << " functions=" << functions << " hops=" << count - 1
               << " render_ms=" << renderMs << " indexed_rss_kib=" << indexed.resident
               << " rendered_rss_kib=" << rendered.resident << " rendered_peak_kib=" << rendered.peak
               << " selected_rss_kib=" << selected.resident << " selected_peak_kib=" << selected.peak
-              << " selected_depth=" << nestedRows << " tree_sha256=" << hash.result().toHex().constData()
+              << " selected_depth=" << nestedRows << " tree_sha256=" << digest.constData()
               << '\n';
+    if (mode == "history") {
+      auto &history = control<QTreeView>(window, "queryHistory");
+      const QPersistentModelIndex previous(history.currentIndex());
+      require(previous.parent().isValid(), "The original statement is unavailable in history");
+      control<QPlainTextEdit>(window, "queryEditor").setPlainText(QStringLiteral("SELECT 1;"));
+      QTest::mouseClick(&run, Qt::LeftButton);
+      auto &table = control<QTableView>(window, "queryResults");
+      require(QTest::qWaitFor([&] { return table.isVisible() && table.model()->rowCount() == 1; }, 10000),
+              "Replacement query did not finish");
+      QTest::qWait(100);
+      const auto switched = readMemory();
+      history.scrollTo(previous);
+      const auto restoreRect = history.visualRect(previous);
+      require(restoreRect.isValid(), "The original statement is not visible in history");
+      timer.restart();
+      QTest::mouseClick(history.viewport(), Qt::LeftButton, Qt::NoModifier, restoreRect.center());
+      require(QTest::qWaitFor([&] { return tree.isVisible(); }, 120000), "History did not restore the trace");
+      const auto restoreMs = timer.elapsed();
+      QTest::qWait(100);
+      const auto restored = readMemory();
+      QCryptographicHash restoredHash(QCryptographicHash::Sha256);
+      require(hashTree(*tree.model(), {}, restoredHash) == count && restoredHash.result().toHex() == digest,
+              "History restore changed the tree");
+      require(source.text() == QStringLiteral("branch.js:1:16"), "History restored the wrong source");
+      std::cout << "restored_ms=" << restoreMs << " switched_rss_kib=" << switched.resident
+                << " restored_rss_kib=" << restored.resident << " restored_peak_kib=" << restored.peak
+                << " restored_tree_sha256=" << digest.constData() << '\n';
+    }
   } catch (const std::exception &ex) {
     std::cerr << ex.what() << '\n';
     return 1;

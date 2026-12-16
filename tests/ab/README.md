@@ -51,3 +51,9 @@ The graph probe captures incoming and outgoing cards for an imported
 JavaScript function and overloaded Java methods. It opens call-site and
 definition links to check their coordinates and prints the JavaScript and Java
 parameter trace results for comparison.
+
+For a separate history check, run either trace probe with `history 17` instead
+of `query 17`. It renders the trace, switches to a scalar query, captures RSS
+and returns to the original history entry. It verifies the restored tree
+digest and origin preview. Set `QT_QPA_PLATFORM=offscreen` and apply the same
+address-space limit as the main runner.
