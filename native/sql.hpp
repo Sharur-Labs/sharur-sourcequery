@@ -70,6 +70,8 @@ public:
   [[nodiscard]] static std::optional<Result> reference(std::string_view input,
                                                        const Bindings &parameters = {});
   Result query(std::string_view sql, const Bindings &parameters = {});
+  // Follow one indexed parameter, independent of same-named overloads.
+  [[nodiscard]] Result trace_parameter(std::int64_t id);
   // Direct call arguments resolved to a TRACE origin, in source order.
   [[nodiscard]] std::vector<TraceCallerSite> trace_callers(std::int64_t origin_id);
   [[nodiscard]] static std::string schema();

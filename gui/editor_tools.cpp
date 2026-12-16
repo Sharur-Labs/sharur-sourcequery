@@ -67,7 +67,7 @@ void QueryWorkspace::installEditorTools() {
     if (!parameters.isEmpty()) explore->addSeparator();
     for (const auto &parameter : parameters) {
       draft(QStringLiteral("Trace ") + parameter, QStringLiteral("TRACE PARAMETER ") +
-            literal(parameter) + QStringLiteral(" IN ") + literal(function) + scope + QStringLiteral(" DEPTH 3"));
+            literal(parameter) + QStringLiteral(" IN ") + literal(function) + scope);
       draft(QStringLiteral("Locate uses of ") + parameter, QStringLiteral("LOCATE ") + literal(parameter));
     }
   });

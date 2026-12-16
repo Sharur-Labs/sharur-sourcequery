@@ -152,7 +152,7 @@ void load_rules(const fs::path &root, const std::vector<std::string> &paths,
 } // namespace
 
 std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
-                                 std::vector<Rule> *rules) {
+                                 std::vector<Rule> *rules, const SourceObserver &observe) {
   const auto root = fs::canonical(path);
   if (!fs::is_directory(root)) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
@@ -184,6 +184,9 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
       warnings[index] = read_file(root / relative, relative, source,
                                   std::min(max_source_bytes, source.max_size()), &large_source);
       if (warnings[index] == nullptr) {
+        if (observe) {
+          observe(relative, source);
+        }
         auto language = language_for(relative);
         files[index] = parse_file(std::move(relative), source, std::move(language));
         share_argument_source(files[index], source);

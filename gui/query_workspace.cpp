@@ -3,6 +3,7 @@
 
 #include "../native/cli.hpp"
 #include "../native/pack.hpp"
+#include "../native/tree.hpp"
 
 #include <QAbstractTableModel>
 #include <QApplication>
@@ -19,6 +20,7 @@
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineEdit>
@@ -58,8 +60,14 @@ constexpr int sqlTypeRole = Qt::UserRole + 3;
 constexpr int traceRowRole = Qt::UserRole + 4;
 constexpr int traceOriginRole = Qt::UserRole + 5;
 
+using RuleLabelsByRow = std::map<std::size_t, QStringList>;
+
 QString plain(std::string_view value, std::size_t limit = 300) {
   return QString::fromStdString(detail::display_text(value, limit));
+}
+
+QString plainTooltip(const QString &text) {
+  return QStringLiteral("<qt>%1</qt>").arg(text.toHtmlEscaped().replace(u'\n', QStringLiteral("<br>")));
 }
 
 QLabel *caption(const QString &text, const QString &name = QStringLiteral("queryPanelTitle")) {
@@ -153,7 +161,22 @@ const Value *field(const Result &result, std::size_t row,
   return nullptr;
 }
 
+Location traceOriginLocation(const Result &result, std::size_t row) {
+  Location location;
+  const auto *value = field(result, row, {"origin_path"});
+  if (const auto *path = value ? std::get_if<std::string>(value) : nullptr) {
+    location.path = QString::fromStdString(*path);
+  }
+  const auto &trace = result.trace_rows.at(row);
+  location.line = static_cast<int>(trace.origin_parameter_line);
+  location.column = static_cast<int>(trace.origin_parameter_column);
+  return location;
+}
+
 Location sourceLocation(const Result &result, std::size_t row, bool target) {
+  if (target && result.trace && !field(result, row, {"target_path"})) {
+    return traceOriginLocation(result, row);
+  }
   const auto *pathValue = target ? field(result, row, {"target_path", "origin_path"})
                                  : field(result, row, {"path", "file_path", "file"});
   const auto *path = pathValue ? std::get_if<std::string>(pathValue) : nullptr;
@@ -169,20 +192,27 @@ Location sourceLocation(const Result &result, std::size_t row, bool target) {
                     : number({"call_line", "line", "start_line", "function_line", "definition_line"});
   int column = target ? number({"target_column", "origin_column"})
                       : number({"call_column", "column", "start_column", "function_column", "definition_column"});
-  if (!target && result.trace && row < result.trace_rows.size() && result.trace_rows[row].call_column > 0) {
-    column = static_cast<int>(result.trace_rows[row].call_column);
+  if (result.trace) {
+    const auto &trace = result.trace_rows.at(row);
+    if (!target) {
+      column = static_cast<int>(trace.call_column);
+    } else if (column == 0) {
+      column = static_cast<int>(trace.target_parameter_column);
+    }
   }
   return {QString::fromStdString(*path), line, column};
 }
+
 } // namespace
 
 class ResultModel final : public QAbstractTableModel {
 public:
   explicit ResultModel(QObject *parent = nullptr) : QAbstractTableModel(parent) {}
 
-  void show(const Result *result) {
+  void show(const Result *result, const RuleLabelsByRow *labels = nullptr) {
     beginResetModel();
     result_ = result;
+    labels_ = labels;
     endResetModel();
   }
 
@@ -210,7 +240,14 @@ public:
     if (role == Qt::DisplayRole) return displayValue(value);
     if (role == typedValueRole) return nativeValue(value);
     if (role == sqlTypeRole) return typeOf(value);
-    if (role == Qt::ToolTipRole) return QStringLiteral("%1 · %2").arg(typeOf(value), displayValue(value, 1024));
+    if (role == Qt::ToolTipRole) {
+      auto tooltip = QStringLiteral("%1 · %2").arg(typeOf(value), displayValue(value, 1024));
+      if (labels_) {
+        const auto labels = labels_->find(static_cast<std::size_t>(index.row()));
+        if (labels != labels_->end()) tooltip += u'\n' + labels->second.join(u'\n');
+      }
+      return plainTooltip(tooltip);
+    }
     if (role == Qt::TextAlignmentRole &&
         (std::holds_alternative<std::int64_t>(value) || std::holds_alternative<double>(value))) {
       return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
@@ -220,6 +257,7 @@ public:
 
 private:
   const Result *result_ = nullptr;
+  const RuleLabelsByRow *labels_ = nullptr;
 };
 
 struct QueryWorkspace::Statement {
@@ -230,6 +268,8 @@ struct QueryWorkspace::Statement {
   std::optional<std::size_t> rows;
   std::size_t line = 0;
   std::optional<Result> result;
+  RuleLabelsByRow rowLabels;
+  QJsonArray statusLabels;
   QString error;
   bool omitted = false;
 };
@@ -513,7 +553,7 @@ void QueryWorkspace::buildQuery() {
   depth->setObjectName(QStringLiteral("builderDepth"));
   for (auto *coordinate : {line, column, targetLine, targetColumn}) coordinate->setRange(1, 2'000'000'000);
   depth->setRange(1, 64);
-  depth->setValue(3);
+  depth->setValue(32);
   file->setPlaceholderText(QStringLiteral("Path relative to the index root"));
   form->addRow(QStringLiteral("Name or symbol"), name);
   form->addRow(QStringLiteral("File"), file);
@@ -538,8 +578,7 @@ void QueryWorkspace::buildQuery() {
     form->setRowVisible(targetLine, index == 6);
     form->setRowVisible(targetColumn, index == 6);
     form->setRowVisible(targetSymbol, index == 6);
-    form->setRowVisible(depth, index == 5 || index == 6);
-    depth->setMaximum(index == 5 ? 16 : 64);
+    form->setRowVisible(depth, index == 6);
     dialog.adjustSize();
   };
   connect(command, &QComboBox::currentIndexChanged, &dialog, fields);
@@ -566,7 +605,6 @@ void QueryWorkspace::buildQuery() {
   if (index == 5) {
     statement = QStringLiteral("TRACE PARAMETER %1").arg(sqlLiteral(name->text()));
     if (!file->text().isEmpty()) statement += QStringLiteral(" FILE %1").arg(fromFile);
-    statement += QStringLiteral(" DEPTH %1").arg(depth->value());
   }
   if (index == 6) {
     statement = QStringLiteral("LIFECYCLE FROM %1 LINE %2 COLUMN %3%4")
@@ -708,7 +746,7 @@ void QueryWorkspace::showGuide() {
       "CALLS TO 'frame';  CALLS FROM 'greet';\n"
       "OVERVIEW SUMMARY;  LOCATE ':name';\n"
       "LOCATE 'compose.js' LINE 5;\n"
-      "TRACE PARAMETER :name IN 'greet' FILE 'compose.js' DEPTH 2;\n"
+      "TRACE PARAMETER :name IN 'greet' FILE 'compose.js';\n"
       "LIFECYCLE FROM 'app.js' LINE 4 COLUMN 25 TO 'board.js' LINE 1 COLUMN 22;\n"
       "  Optionally add TO 'path' LINE n COLUMN n [SYMBOL 'name'] before DEPTH.\n"
       "DANGEROUS 'strcpy';  Exact offline migration reference for one known API.\n\n"
@@ -828,6 +866,20 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
         statement.status = pack_status(outcome);
         if (auto *result = std::get_if<Result>(&outcome)) {
           statement.rows = result->rows.size();
+          if (snapshot) {
+            visit_rule_labels(*result, snapshot->rules(), [&](const RuleLabel &label) {
+              const auto name = QString::fromUtf8(QByteArrayView(label.name.data(), label.name.size()));
+              const auto message = QString::fromUtf8(QByteArrayView(label.message.data(), label.message.size()));
+              statement.rowLabels[label.row].append(QStringLiteral("%1 — %2").arg(name, message));
+              statement.statusLabels.append(QJsonObject{
+                  {QStringLiteral("row"), static_cast<qint64>(label.row + 1)},
+                  {QStringLiteral("path"), QString::fromUtf8(QByteArrayView(label.path.data(), label.path.size()))},
+                  {QStringLiteral("line"), static_cast<qint64>(label.line)},
+                  {QStringLiteral("column"), static_cast<qint64>(label.column)},
+                  {QStringLiteral("rule"), name},
+                  {QStringLiteral("message"), message}});
+            });
+          }
           std::size_t bytes = result->rows.size() * sizeof(std::vector<Value>);
           for (const auto &row : result->rows) {
             bytes += row.size() * sizeof(Value);
@@ -836,8 +888,9 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
               if (const auto *blob = std::get_if<Blob>(&cell)) bytes += blob->size();
             }
           }
-          if (bytes <= maxRetainedResultBytes - retainedBytes) {
-            retainedBytes += bytes;
+          const auto budget = maxRetainedResultBytes - retainedBytes;
+          if (bytes <= budget || (queries.size() == 1 && result->trace)) {
+            retainedBytes += std::min(bytes, budget);
             statement.result = std::move(*result);
           } else {
             statement.omitted = true;
@@ -968,13 +1021,15 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
     status += request.coverage.indexed_files == 0 ? QStringLiteral(" · Empty index") : QStringLiteral(" · Partial index");
   }
   if (result.truncated) status += QStringLiteral(" · Truncated");
-  if (result.trace_limited) status += QStringLiteral(" · Trace limit");
+  if (!statement.statusLabels.isEmpty()) {
+    status += QStringLiteral(" · %1 rule labels").arg(statement.statusLabels.size());
+  }
   resultStatus_->setText(status);
   format_->setEnabled(result.trace);
-  model_->show(&result);
+  model_->show(&result, &statement.rowLabels);
   if (result.trace && format_->currentIndex() == 0) {
     output_->setCurrentWidget(traceTree_);
-    populateTrace(result);
+    populateTrace(statement);
   } else {
     output_->setCurrentWidget(table_);
     const auto font = table_->fontMetrics();
@@ -997,7 +1052,8 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
   updateControls();
 }
 
-void QueryWorkspace::populateTrace(const Result &result) {
+void QueryWorkspace::populateTrace(const Statement &statement) {
+  const auto &result = *statement.result;
   traceTree_->clear();
   std::map<std::pair<std::int64_t, std::string>, QTreeWidgetItem *> items;
   const auto locationText = [](const Location &location) {
@@ -1012,10 +1068,7 @@ void QueryWorkspace::populateTrace(const Result &result) {
       const auto *value = field(result, row, names);
       return value ? displayValue(*value) : QString{};
     };
-    auto origin = sourceLocation(result, row, false);
-    if (result.cross_trace) origin.path = text({"origin_path"});
-    origin.line = static_cast<int>(trace.origin_line);
-    origin.column = static_cast<int>(trace.origin_column);
+    const auto origin = traceOriginLocation(result, row);
     const auto id = trace.origin_id > 0 ? trace.origin_id : -static_cast<std::int64_t>(row + 1);
     auto &root = items[{id, {}}];
     if (!root) {
@@ -1045,7 +1098,12 @@ void QueryWorkspace::populateTrace(const Result &result) {
     node->setText(0, line);
     node->setText(1, locationText(sourceLocation(result, row, false)));
     node->setData(0, traceRowRole, static_cast<int>(row));
-    node->setToolTip(0, QStringLiteral("%1\nVia %2\n%3").arg(line, text({"via"}), text({"breadcrumbs"})));
+    auto tooltip = QStringLiteral("%1\nVia %2\n%3").arg(line, text({"via"}), text({"breadcrumbs"}));
+    if (const auto found = statement.rowLabels.find(row); found != statement.rowLabels.end()) {
+      node->setText(0, line + QStringLiteral(" · ") + found->second.join(QStringLiteral(" · ")));
+      tooltip += u'\n' + found->second.join(u'\n');
+    }
+    node->setToolTip(0, plainTooltip(tooltip));
   }
   if (traceTree_->topLevelItemCount() == 0) {
     new QTreeWidgetItem(traceTree_, {QStringLiteral("No matching hops")});
@@ -1062,12 +1120,7 @@ Location QueryWorkspace::selectedLocation(const Result &result, bool target) con
   if (output_->currentWidget() != traceTree_ || !item || !item->data(0, traceRowRole).isValid()) return {};
   const auto row = static_cast<std::size_t>(item->data(0, traceRowRole).toInt());
   if (!item->data(0, traceOriginRole).toBool()) return sourceLocation(result, row, target);
-  const auto &trace = result.trace_rows.at(row);
-  auto location = sourceLocation(result, row, false);
-  if (const auto *origin = field(result, row, {"origin_path"})) location.path = displayValue(*origin);
-  location.line = static_cast<int>(trace.origin_line);
-  location.column = static_cast<int>(trace.origin_column);
-  return location;
+  return traceOriginLocation(result, row);
 }
 
 void QueryWorkspace::openSelectedLocation(bool target) {
@@ -1102,6 +1155,7 @@ void QueryWorkspace::copyRequestStatus() {
                        {key("line"), statement.source.isEmpty() ? QJsonValue() : QJsonValue(static_cast<qint64>(statement.line))},
                        {key("rows"), statement.rows ? QJsonValue(static_cast<qint64>(*statement.rows)) : QJsonValue()}};
     if (statement.status == PackStatus::error) record.insert(key("error"), statement.error);
+    if (!statement.statusLabels.isEmpty()) record.insert(key("labels"), statement.statusLabels);
     output += jsonLine(record);
   }
   QApplication::clipboard()->setText(QString::fromUtf8(output));

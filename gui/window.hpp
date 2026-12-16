@@ -74,7 +74,6 @@ private:
   QComboBox *fileBox_ = nullptr;
   QComboBox *functionBox_ = nullptr;
   QComboBox *parameterBox_ = nullptr;
-  QSpinBox *depthBox_ = nullptr;
   QPushButton *runButton_ = nullptr;
   QLabel *treeCount_ = nullptr;
   QPushButton *expandButton_ = nullptr;

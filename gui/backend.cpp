@@ -2,6 +2,7 @@
 
 #include "cli.hpp"
 #include "sql.hpp"
+#include "tree.hpp"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -10,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 namespace sq::gui {
 namespace {
@@ -46,21 +48,26 @@ TraceNode readNode(const Result &result, std::size_t index) {
   node.via = text("via");
   node.location = {text("path"), number("call_line"),
                    static_cast<int>(result.trace_rows.at(index).call_column)};
-  node.target = {text("target_path"), number("target_line"), 0};
+  node.target = {text("target_path"), number("target_line"),
+                 static_cast<int>(result.trace_rows.at(index).target_parameter_column)};
   return node;
 }
 
 class LocalSnapshot final : public QuerySnapshot {
 public:
-  explicit LocalSnapshot(std::vector<SourceFile> sources) : engine_(std::move(sources)) {}
+  LocalSnapshot(std::vector<SourceFile> sources, std::vector<Rule> rules)
+      : engine_(std::move(sources)), rules_(std::move(rules)) {}
 
   std::unique_ptr<QueryEngine> reader() const override {
     const std::lock_guard lock(readerMutex_);
     return engine_.reader();
   }
 
+  const std::vector<Rule> &rules() const override { return rules_; }
+
 private:
   QueryEngine engine_;
+  const std::vector<Rule> rules_;
   mutable std::mutex readerMutex_;
 };
 
@@ -73,15 +80,20 @@ public:
   Workspace index(const QString &directory) override {
     Workspace workspace;
     workspace.root = QDir(directory).canonicalPath();
-    if (directory.isEmpty() || workspace.root.isEmpty()) {
+    if (directory.isEmpty() || workspace.root.isEmpty() || !QDir(workspace.root).exists()) {
       throw QueryError("Select an existing project directory.");
     }
     std::ostringstream warnings;
-    std::vector<QByteArray> digests;
+    std::mutex digestMutex;
+    std::unordered_map<std::string, QByteArray> digests;
+    std::vector<Rule> rules;
     auto sources = discover(
-        QFile::encodeName(workspace.root).toStdString(), warnings, [&](std::string_view bytes) {
+        QFile::encodeName(workspace.root).toStdString(), warnings, &rules,
+        [&](std::string_view path, std::string_view bytes) {
           const QByteArrayView view(bytes.data(), static_cast<qsizetype>(bytes.size()));
-          digests.push_back(QCryptographicHash::hash(view, QCryptographicHash::Sha256));
+          auto digest = QCryptographicHash::hash(view, QCryptographicHash::Sha256);
+          const std::lock_guard lock(digestMutex);
+          digests.emplace(path, std::move(digest));
         });
     workspace.files.reserve(sources.size());
     const auto discoveryWarnings = warnings.str();
@@ -91,12 +103,13 @@ public:
       File file{QString::fromStdString(source.path),
                 QString::fromStdString(source.language),
                 {},
-                std::move(digests.at(workspace.files.size()))};
+                std::move(digests.at(source.path))};
       for (const auto &item : source.functions) {
         Function fn{QString::fromStdString(item.name), {file.path, item.line, item.column}, {}};
         for (const auto &parameter : item.parameters) {
           fn.parameters.push_back(
-              {QString::fromStdString(parameter.name), fn.name, fn.location, parameter.position});
+              {QString::fromStdString(parameter.name), fn.name, fn.location, parameter.position,
+               {file.path, parameter.line, parameter.column}});
         }
         file.functions.push_back(std::move(fn));
       }
@@ -107,7 +120,7 @@ public:
     }
     workspace.warnings = QString::fromStdString(warnings.str()).trimmed();
     // Only replace a working session after the entire index is available.
-    auto replacement = std::make_shared<LocalSnapshot>(std::move(sources));
+    auto replacement = std::make_shared<LocalSnapshot>(std::move(sources), std::move(rules));
     {
       const std::lock_guard lock(snapshotMutex_);
       active_ = std::move(replacement);
@@ -121,10 +134,10 @@ public:
     return active_;
   }
 
-  TraceResult trace(const Parameter &parameter, int depth) override {
+  TraceResult trace(const Parameter &parameter) override {
     const auto current = snapshot();
-    if (!current || depth < 1 || depth > 16) {
-      throw QueryError("Open a project and choose a trace depth between 1 and 16.");
+    if (!current) {
+      throw QueryError("Open a project and choose a parameter.");
     }
     auto engine = current->reader();
     const Bindings bindings{{"param", parameter.name.toStdString()},
@@ -145,15 +158,18 @@ AND p.name = :param AND p.position = :pos
       throw QueryError("The selected parameter is unavailable. Reload the project.");
     }
     const auto id = std::get<std::int64_t>(origin.rows.front().front());
-    // Scope in SQL before the result cap. A busy overload must not hide this one.
-    const auto result = engine->trace_parameter(id, depth);
+    const auto result = engine->trace_parameter(id);
+    std::map<std::size_t, QStringList> labels;
+    visit_rule_labels(result, current->rules(), [&](const RuleLabel &label) {
+      labels[label.row].append(QStringLiteral("%1 — %2")
+          .arg(QString::fromUtf8(label.name.data(), static_cast<qsizetype>(label.name.size())),
+               QString::fromUtf8(label.message.data(), static_cast<qsizetype>(label.message.size()))));
+    });
     TraceResult tree;
     tree.root.name = signature(parameter.function, parameter.name);
-    tree.root.location = parameter.location;
-    tree.root.target = parameter.location;
+    tree.root.location = parameter.declaration;
+    tree.root.target = tree.root.location;
     tree.root.status = "origin";
-    tree.truncated = result.truncated;
-    tree.limited = result.trace_limited;
 
     // TRACE returns parents before children. Store child indexes, never pointers
     // to vector elements that could move when a sibling is inserted.
@@ -172,7 +188,11 @@ AND p.name = :param AND p.position = :pos
         parent = &parent->children.at(child);
       }
       path.push_back(parent->children.size());
-      parent->children.push_back(readNode(result, index));
+      auto node = readNode(result, index);
+      if (auto label = labels.find(index); label != labels.end()) {
+        node.ruleLabels = std::move(label->second);
+      }
+      parent->children.push_back(std::move(node));
       routes.emplace(route.argument_path, std::move(path));
     }
     return tree;

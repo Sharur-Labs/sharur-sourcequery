@@ -25,6 +25,7 @@ struct TraceQuery {
 
 std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindings &parameters,
                                              bool file_ids_in_path_order = false);
+TraceQuery compile_parameter_trace(std::int64_t id);
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters);
 std::optional<TraceQuery> compile_locate(std::string_view input, const Bindings &parameters);
 } // namespace sq

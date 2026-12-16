@@ -701,12 +701,6 @@ void Window::buildUi() {
   parameterBox_->setPlaceholderText(QStringLiteral("Choose a parameter"));
   parameterBox_->setMinimumContentsLength(8);
   parameterBox_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-  depthBox_ = makeStepper();
-  depthBox_->setObjectName(QStringLiteral("depthSelector"));
-  depthBox_->setRange(1, 16);
-  depthBox_->setValue(3);
-  depthBox_->setFixedWidth(88);
-  depthBox_->setToolTip(QStringLiteral("Maximum number of call hops to follow"));
   runButton_ = button(QStringLiteral("Run trace"), QStringLiteral("runTrace"));
   runButton_->setIcon(drawIcon(QStringLiteral("play")));
   runButton_->setMinimumWidth(116);
@@ -714,7 +708,6 @@ void Window::buildUi() {
   controlRow->addWidget(field(QStringLiteral("File"), fileBox_), 5);
   controlRow->addWidget(field(QStringLiteral("Function"), functionBox_), 4);
   controlRow->addWidget(field(QStringLiteral("Parameter"), parameterBox_), 3);
-  controlRow->addWidget(field(QStringLiteral("Depth"), depthBox_));
   controlRow->addWidget(runButton_, 0, Qt::AlignBottom);
   body->addWidget(controls);
 
@@ -949,7 +942,6 @@ void Window::buildUi() {
   connect(fileBox_, &QComboBox::currentIndexChanged, this, &Window::populateFunctions);
   connect(functionBox_, &QComboBox::currentIndexChanged, this, &Window::populateParameters);
   connect(parameterBox_, &QComboBox::currentIndexChanged, this, &Window::invalidateTrace);
-  connect(depthBox_, &QSpinBox::valueChanged, this, &Window::invalidateTrace);
   connect(runButton_, &QPushButton::clicked, this, &Window::runTrace);
   connect(expandButton_, &QPushButton::clicked, tree_, &QTreeWidget::expandAll);
   connect(collapseButton_, &QPushButton::clicked, tree_, &QTreeWidget::collapseAll);
@@ -1149,15 +1141,14 @@ void Window::runTrace() {
   const auto &file = workspace_.files.at(static_cast<std::size_t>(fileBox_->currentIndex()));
   const auto &function = file.functions.at(static_cast<std::size_t>(functionBox_->currentIndex()));
   const auto parameter = function.parameters.at(static_cast<std::size_t>(parameterBox_->currentIndex()));
-  const int depth = depthBox_->value();
   invalidateTrace();
   setBusy(true);
   showTreeMessage(QStringLiteral("Tracing %1").arg(parameter.name),
                   QStringLiteral("Following call arguments through the source index."));
   setStatus(QStringLiteral("Running parameter trace…"));
-  QMetaObject::invokeMethod(worker_, [this, parameter, depth] {
+  QMetaObject::invokeMethod(worker_, [this, parameter] {
     try {
-      auto result = backend_->trace(parameter, depth);
+      auto result = backend_->trace(parameter);
       QMetaObject::invokeMethod(this, [this, result = std::move(result)]() mutable {
         setBusy(false);
         showTrace(std::move(result));
@@ -1187,10 +1178,8 @@ void Window::showTrace(TraceResult result) {
   tree_->setCurrentItem(root);
   tree_->setFocus(Qt::OtherFocusReason);
   updateActions();
-  if (trace_.truncated || trace_.limited) {
-    setStatus(QStringLiteral("Trace complete · results limited"), true);
-  } else if (count == 0) {
-    setStatus(QStringLiteral("No matching call arguments at this depth"));
+  if (count == 0) {
+    setStatus(QStringLiteral("No matching call arguments"));
   } else {
     setStatus(QStringLiteral("Trace complete"));
   }
@@ -1242,8 +1231,11 @@ void Window::inspectNode(const QTreeWidgetItem *item) {
     addDetail(QStringLiteral("Via"), node.via);
     addDetail(QStringLiteral("Target"), displayLocation(node.target));
     addDetail(QStringLiteral("Path"), node.breadcrumbs);
+    for (const auto &rule : node.ruleLabels) {
+      addDetail(QStringLiteral("Rule"), rule);
+    }
   } else {
-    addDetail(QStringLiteral("Definition"), displayLocation(node.location));
+    addDetail(QStringLiteral("Parameter"), displayLocation(node.location));
   }
   inspectDetails_->setHtml(QStringLiteral("<table cellspacing='3' width='100%'>%1</table>").arg(details));
   showSource(node.location);
@@ -1328,7 +1320,6 @@ void Window::updateActions() {
   fileBox_->setEnabled(!busy_ && fileBox_->count() > 0);
   functionBox_->setEnabled(!busy_ && functionBox_->count() > 0);
   parameterBox_->setEnabled(ready);
-  depthBox_->setEnabled(ready);
   runButton_->setEnabled(ready);
   traceShortcut_->setEnabled(ready && workspaceTabs_->currentIndex() == 0);
   expandButton_->setEnabled(canExpand);

@@ -115,3 +115,4 @@ benchmark: $(BENCHMARK) $(BIN)
 -include $(BENCHMARK_OBJ:.o=.d)
 
 include utils/python.mk
+include gui/gui.mk
