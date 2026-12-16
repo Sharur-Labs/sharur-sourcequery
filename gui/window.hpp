@@ -24,6 +24,8 @@ namespace sq::gui {
 
 class SourceView;
 class QueryWorkspace;
+class RepositoryExplorer;
+class CallGraph;
 
 class Window final : public QMainWindow {
 public:
@@ -65,6 +67,10 @@ private:
   QPushButton *reloadButton_ = nullptr;
   QTabWidget *workspaceTabs_ = nullptr;
   QueryWorkspace *queryWorkspace_ = nullptr;
+  RepositoryExplorer *repository_ = nullptr;
+  CallGraph *graph_ = nullptr;
+  SourceView *repositorySource_ = nullptr;
+  QLabel *repositoryLocation_ = nullptr;
   QComboBox *fileBox_ = nullptr;
   QComboBox *functionBox_ = nullptr;
   QComboBox *parameterBox_ = nullptr;

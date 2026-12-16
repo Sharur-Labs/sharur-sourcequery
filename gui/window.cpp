@@ -1,6 +1,8 @@
 #include "window.hpp"
 
 #include "query_workspace.hpp"
+#include "call_graph.hpp"
+#include "repository_explorer.hpp"
 #include "experiments.hpp"
 
 #include <QAbstractItemView>
@@ -877,6 +879,34 @@ void Window::buildUi() {
         showSource(*querySource, *queryLocation, location);
       }, reload);
   workspaceTabs_->addTab(queryWorkspace_, QStringLiteral("Query workspace"));
+  auto *repositoryTab = new QSplitter(Qt::Horizontal);
+  repositoryTab->setObjectName(QStringLiteral("repositoryTab"));
+  repository_ = new RepositoryExplorer(repositoryTab);
+  auto *detail = new QSplitter(Qt::Vertical, repositoryTab);
+  graph_ = new CallGraph(detail);
+  auto *preview = new QWidget(detail);
+  auto *previewLayout = new QVBoxLayout(preview);
+  previewLayout->setContentsMargins(0, 0, 0, 0);
+  repositoryLocation_ = label(QStringLiteral("Source preview"), QStringLiteral("repositoryLocation"));
+  repositoryLocation_->setFont(monoFont(11));
+  repositoryLocation_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  repositoryLocation_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  repositorySource_ = new SourceView;
+  repositorySource_->setObjectName(QStringLiteral("repositorySource"));
+  previewLayout->addWidget(repositoryLocation_);
+  previewLayout->addWidget(repositorySource_, 1);
+  repositoryTab->setSizes({355, 835});
+  detail->setSizes({410, 210});
+  repositoryTab->setStretchFactor(1, 1);
+  const auto previewLocation = [this](const Location &location) {
+    showSource(*repositorySource_, *repositoryLocation_, location);
+  };
+  repository_->onSelected = [this, previewLocation](const Location &location) {
+    graph_->selectFunction(location.line > 0 ? location : Location{});
+    previewLocation(location);
+  };
+  graph_->onSelected = previewLocation;
+  workspaceTabs_->addTab(repositoryTab, QStringLiteral("Repository"));
   workspaceTabs_->addTab(makeExperiments(workspaceTabs_), QStringLiteral("Experiments"));
   connect(reloadButton_, &QPushButton::clicked, this, reload);
   auto *reloadShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_R), this);
@@ -975,7 +1005,13 @@ void Window::openWorkspace(const QString &path) {
         const auto file = fileBox_->currentText();
         const auto function = functionBox_->currentText();
         const auto parameter = parameterBox_->currentText();
+        graph_->selectFunction({});
         workspace_ = std::move(workspace);
+        graph_->setSnapshot(backend_->snapshot());
+        repository_->setWorkspace(workspace_);
+        repositoryLocation_->setText(QStringLiteral("Source preview"));
+        repositoryLocation_->setToolTip({});
+        repositorySource_->showMessage(QStringLiteral("Select a file or function to view its source."));
         queryWorkspace_->setSnapshot(workspace_.generation, workspace_.coverage, backend_->snapshot());
         auto name = QFileInfo(workspace_.root).fileName();
         if (name.isEmpty()) {
