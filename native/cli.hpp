@@ -4,6 +4,7 @@
 #include "rules.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <string_view>
 
@@ -14,8 +15,11 @@ int run(int argc, char **argv);
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
         bool interactive = false, LineEditor *editor = nullptr);
 
+// Runs on discovery workers. Both views expire when the callback returns.
+using SourceObserver = std::function<void(std::string_view relative, std::string_view bytes)>;
 std::vector<SourceFile> discover(const std::filesystem::path &path, std::ostream &errors,
-                                 std::vector<Rule> *rules = nullptr);
+                                 std::vector<Rule> *rules = nullptr,
+                                 const SourceObserver &observe = {});
 
 namespace detail {
 inline constexpr std::size_t display_text_limit = 120;
