@@ -25,6 +25,12 @@ inspector highlights the caller's source line. Arrow keys navigate the
 tree. **Ctrl+C** copies the selected node's details when the tree has focus.
 Use **Ctrl+O** to choose another folder or reindex the current one.
 
+For traces with 10,000 hops or more, **Expand next branch** opens the
+next collapsed branch in display order, starting at the selection. Smaller
+trees offer **Expand all**. You can reach every hop with the arrow keys
+or by opening individual branches. This display choice leaves TRACE
+traversal unlimited.
+
 ## Repository
 
 Open **Repository** to browse folders, files, functions and methods.
@@ -82,8 +88,13 @@ coordinate query, **Bindings** to set typed values for `:name` placeholders,
 and **Schema** to inspect the tables and views for the current index.
 
 The request list records which generation each submission used. Requests
-can finish in a different order and always keep their own results. For a
-multi-statement script, choose the number of readers and use **Strict** to
+can finish in a different order. The workspace keeps up to 12 requests
+with a 24 MiB result budget per request. A standalone `TRACE` can exceed
+that budget. The most recent such trace keeps all its rows. Earlier
+oversized traces keep their history entries and row counts with a notice
+to rerun the query to see its rows again.
+
+For a multi-statement script, choose the number of readers and use **Strict** to
 flag partial indexing or a truncated result. With one reader you can clear
 **Continue after errors** to stop on the first error. **Copy status** copies
 CLI-compatible coverage and per-statement JSON Lines to the clipboard.
