@@ -334,18 +334,25 @@ void verifyWidgets(const QString &root, const QString &images) {
 
 struct SlowIndexState {
   std::atomic_bool started{false};
-  std::atomic_bool finished{false};
+  std::atomic_bool cancelled{false};
 };
 
 class StressBackend : public sq::gui::Backend {
 public:
   explicit StressBackend(std::shared_ptr<SlowIndexState> slow = {}) : slow_(std::move(slow)) {}
 
-  sq::gui::Workspace index(const QString &directory) override {
+  sq::gui::Workspace index(const QString &directory,
+                           sq::gui::IndexCancellation *cancellation) override {
     if (slow_) {
       slow_->started = true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(150));
-      slow_->finished = true;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!cancellation->cancelled() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      slow_->cancelled = cancellation->cancelled();
+    }
+    if (cancellation && !cancellation->tryPublish()) {
+      throw std::runtime_error("Indexing cancelled");
     }
     const sq::gui::Parameter parameter{QStringLiteral("name"), QStringLiteral("available"),
                                        location_, 1};
@@ -402,11 +409,9 @@ void verifyStress(const QString &directory) {
   closing->show();
   closing->openWorkspace(directory);
   waitFor([&] { return slow->started.load(); }, "Index worker did not start");
-  require(!slow->finished.load(), "Index worker was already idle at close");
   closing->close();
+  waitFor([&] { return slow->cancelled.load(); }, "Closing the window did not cancel indexing");
   closing.reset();
-  QApplication::processEvents();
-  require(slow->finished.load(), "Window destruction did not finish the in-progress worker job");
   std::cout << "Qt stress checks passed for 1,128 trace nodes and for closing during indexing.\n";
 }
 
@@ -470,6 +475,8 @@ void verifyUnicodePositions() {
 struct ReaderGate {
   std::atomic<bool> holdNext{false};
   std::atomic<bool> failNextIndex{false};
+  std::atomic<bool> holdNextIndex{false};
+  std::atomic<bool> indexHeld{false};
   std::atomic<bool> held{false};
   std::mutex mutex;
   std::condition_variable released;
@@ -502,9 +509,17 @@ class HoldingBackend final : public sq::gui::Backend {
 public:
   explicit HoldingBackend(ReaderGate &gate) : gate_(gate), native_(sq::gui::makeBackend()) {}
 
-  sq::gui::Workspace index(const QString &directory) override {
+  sq::gui::Workspace index(const QString &directory,
+                           sq::gui::IndexCancellation *cancellation) override {
     if (gate_.failNextIndex.exchange(false)) throw sq::QueryError("Fixture reload failed");
-    return native_->index(directory);
+    if (gate_.holdNextIndex.exchange(false)) {
+      std::unique_lock lock(gate_.mutex);
+      gate_.indexHeld = true;
+      if (!gate_.released.wait_for(lock, std::chrono::seconds(5), [this] { return !gate_.indexHeld; })) {
+        throw std::runtime_error("Held index was not released");
+      }
+    }
+    return native_->index(directory, cancellation);
   }
   sq::gui::TraceResult trace(const sq::gui::Parameter &parameter) override {
     return native_->trace(parameter);
@@ -762,6 +777,43 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   request = submit(QStringLiteral("SELECT :typed;"));
   finish(request, 1);
   require(model->index(0, 0).data(Qt::UserRole + 2).toInt() == 17, "Binding did not survive reload");
+
+  QTemporaryDir replacement;
+  require(replacement.isValid(), "Could not create replacement fixture");
+  write(QDir(replacement.path()), "new.py", "def alternate(value):\n    print(value)\n");
+  auto &cancel = control<QPushButton>(window, "cancelIndex");
+  auto &workspaceLabel = control<QLabel>(window, "workspaceLabel");
+  auto &fileBox = control<QComboBox>(window, "fileSelector");
+  const auto originalWorkspace = workspaceLabel.toolTip();
+  const auto originalFile = fileBox.currentText();
+  require(!cancel.isVisible() && !cancel.isEnabled(), "Idle window allows index cancellation");
+  gate.holdNextIndex = true;
+  window.openWorkspace(replacement.path());
+  waitFor([&] { return gate.indexHeld.load(); }, "Index worker did not hold the replacement workspace");
+  require(cancel.isVisible() && cancel.isEnabled() && !reload.isEnabled(),
+          "Index cancellation control did not become available");
+  request = submit(QStringLiteral("SELECT count(*) FROM files;"));
+  finish(request, 1);
+  require(model->index(0, 0).data(Qt::UserRole + 2).toInt() == 9,
+          "Running an index prevented queries on the previous snapshot");
+  cancel.click();
+  require(!cancel.isEnabled(), "Cancel is still enabled after requesting cancellation");
+  {
+    const std::lock_guard lock(gate.mutex);
+    gate.indexHeld = false;
+  }
+  gate.released.notify_all();
+  waitFor([&] { return reload.isEnabled(); }, "Cancelled index did not restore controls");
+  require(!cancel.isVisible() &&
+              control<QLabel>(window, "statusMessage").text() == QStringLiteral("Indexing cancelled") &&
+              metadata.text().contains(QStringLiteral("Generation 2")) &&
+              workspaceLabel.toolTip() == originalWorkspace && fileBox.currentText() == originalFile,
+          "Cancelling the replacement changed the open workspace");
+  request = submit(QStringLiteral("SELECT count(*) FROM files;"));
+  finish(request, 1);
+  require(model->index(0, 0).data(Qt::UserRole + 2).toInt() == 9,
+          "Cancelling the replacement changed its query snapshot");
+
   control<QCheckBox>(window, "queryStrict").setChecked(false);
   reload.click();
   waitFor([&] { return metadata.text().contains(QStringLiteral("Generation 3")); }, "Fixture did not reload for final layout");

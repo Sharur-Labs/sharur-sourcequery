@@ -7,6 +7,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -75,10 +76,30 @@ public:
   }
 };
 
+class IndexCancellation {
+public:
+  bool cancel() {
+    auto expected = State::pending;
+    return state_.compare_exchange_strong(expected, State::cancelled);
+  }
+
+  [[nodiscard]] bool cancelled() const { return state_.load() == State::cancelled; }
+
+  // Publication and cancellation race for the same pending state.
+  bool tryPublish() {
+    auto expected = State::pending;
+    return state_.compare_exchange_strong(expected, State::published);
+  }
+
+private:
+  enum class State { pending, cancelled, published };
+  std::atomic<State> state_{State::pending};
+};
+
 class Backend {
 public:
   virtual ~Backend() = default;
-  virtual Workspace index(const QString &directory) = 0;
+  virtual Workspace index(const QString &directory, IndexCancellation *cancellation = nullptr) = 0;
   virtual TraceResult trace(const Parameter &parameter) = 0;
   [[nodiscard]] virtual std::shared_ptr<const QuerySnapshot> snapshot() const { return {}; }
 };

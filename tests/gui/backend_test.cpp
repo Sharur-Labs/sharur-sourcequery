@@ -4,6 +4,7 @@
 #include <QTemporaryDir>
 #include <cassert>
 #include <stdexcept>
+#include <string_view>
 
 int main(int argc, char **argv) {
   QCoreApplication app(argc, argv);
@@ -37,7 +38,22 @@ int main(int argc, char **argv) {
   source.write("void present(int x) { first(x); second(x); }\n"
                "void present(double x) { third(x); }\n");
   source.close();
-  const auto overloads = backend->index(directory.path());
+  const auto originalSnapshot = backend->snapshot();
+  sq::gui::IndexCancellation cancelled;
+  assert(cancelled.cancel());
+  bool interrupted = false;
+  try {
+    backend->index(directory.path(), &cancelled);
+  } catch (const std::runtime_error &error) {
+    interrupted = std::string_view(error.what()) == "Indexing cancelled";
+  }
+  assert(interrupted && backend->snapshot() == originalSnapshot);
+  assert(backend->trace(parameter).root.name == "greet(name)");
+
+  sq::gui::IndexCancellation completed;
+  const auto overloads = backend->index(directory.path(), &completed);
+  assert(overloads.generation == project.generation + 1);
+  assert(!completed.cancel());
   const auto &functions = overloads.files.at(0).functions;
   assert(functions.size() == 2);
   const auto a = backend->trace(functions.at(0).parameters.at(0));
