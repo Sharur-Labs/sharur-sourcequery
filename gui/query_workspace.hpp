@@ -18,12 +18,14 @@ class QPushButton;
 class QSpinBox;
 class QStackedWidget;
 class QTableView;
+class QTreeView;
 class QTreeWidget;
 class QTreeWidgetItem;
 
 namespace sq::gui {
 
 class ResultModel;
+class QueryTraceModel;
 
 class QueryWorkspace final : public QWidget {
 public:
@@ -55,11 +57,11 @@ private:
   void launch(QString script, QString title, int jobs);
   void renderRequest(QTreeWidgetItem *item);
   void openSelectedLocation(bool target = false);
-  void populateTrace(const Statement &statement);
   void traceSourceMenu(const QPoint &point);
   [[nodiscard]] Location selectedLocation(const Result &result, bool target) const;
   void copySelectedCells();
   void copyRequestStatus();
+  void expireLargeTraces();
   void finish(std::uint64_t id, std::vector<Statement> statements, double queueMs, double runMs);
 
   QThreadPool workers_;
@@ -73,7 +75,8 @@ private:
   SourceCallback openSource_;
   std::function<void()> reload_;
   QPlainTextEdit *editor_ = nullptr;
-  QTreeWidget *traceTree_ = nullptr;
+  QTreeView *traceTree_ = nullptr;
+  QueryTraceModel *traceModel_ = nullptr;
   QPlainTextEdit *notice_ = nullptr;
   QLabel *generationLabel_ = nullptr;
   QLabel *resultStatus_ = nullptr;

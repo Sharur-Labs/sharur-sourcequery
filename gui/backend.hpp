@@ -3,6 +3,7 @@
 #include "../native/pack.hpp"
 #include "../native/rules.hpp"
 
+#include <QAbstractItemModel>
 #include <QByteArray>
 #include <QString>
 #include <QStringList>
@@ -59,11 +60,52 @@ struct TraceNode {
   Location target;
   int argumentPosition = 0;
   QStringList ruleLabels;
-  std::vector<TraceNode> children;
 };
 
+using TraceLabels = std::map<std::size_t, QStringList>;
+using TraceCallers = std::map<std::int64_t, std::vector<TraceCallerSite>>;
+
 struct TraceResult {
-  TraceNode root;
+  enum class Detail { summary, full };
+
+  Parameter parameter;
+  Result rows;
+  TraceLabels labels;
+
+  [[nodiscard]] TraceNode origin() const;
+  [[nodiscard]] TraceNode hop(std::size_t row, Detail detail = Detail::full) const;
+};
+
+class TraceTreeModel : public QAbstractItemModel {
+public:
+  TraceTreeModel(QStringList headers, QObject *parent);
+
+  QModelIndex index(int row, int column, const QModelIndex &parent = {}) const override;
+  QModelIndex parent(const QModelIndex &index) const override;
+  int rowCount(const QModelIndex &parent = {}) const override;
+  int columnCount(const QModelIndex & = {}) const override;
+  QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
+
+protected:
+  enum class Kind { origin, hop, missing, callers, caller, empty };
+  struct Node {
+    std::size_t row;
+    int parent;
+    int position;
+    Kind kind;
+    int first = 0;
+    int count = 0;
+  };
+
+  // Call between beginResetModel() and endResetModel() when replacing the backing result.
+  void build(const Result *result, const TraceCallers *callers = nullptr, bool singleOrigin = false);
+  [[nodiscard]] const Node &node(const QModelIndex &index) const;
+  [[nodiscard]] const Node &parentNode(const Node &child) const;
+
+private:
+  QStringList headers_;
+  std::vector<Node> nodes_;
+  std::vector<int> children_;
 };
 
 class QuerySnapshot {

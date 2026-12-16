@@ -1,5 +1,6 @@
 #include "window.hpp"
 
+#include <QAbstractItemModelTester>
 #include <QApplication>
 #include <QClipboard>
 #include <QCheckBox>
@@ -26,6 +27,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBrowser>
+#include <QTreeView>
 #include <QTreeWidget>
 
 #include <atomic>
@@ -74,12 +76,24 @@ void select(QComboBox &box, const QString &text) {
   selectIndex(box, box.findText(text, Qt::MatchStartsWith));
 }
 
-void chooseNode(QTreeWidget &tree, QTreeWidgetItem *item) {
-  tree.scrollToItem(item);
-  const auto region = tree.visualItemRect(item);
+void chooseNode(QTreeView &tree, const QModelIndex &item) {
+  tree.scrollTo(item);
+  const auto region = tree.visualRect(item);
   require(region.isValid() && !region.isEmpty(), "Tree item is not visible");
   QTest::mouseClick(tree.viewport(), Qt::LeftButton, Qt::NoModifier, region.center());
-  require(tree.currentItem() == item, "The selected trace node did not change");
+  require(tree.currentIndex().siblingAtColumn(0) == item, "The selected trace node did not change");
+}
+
+QModelIndex child(const QModelIndex &parent, int row) {
+  return parent.model()->index(row, 0, parent);
+}
+
+int childCount(const QModelIndex &parent) {
+  return parent.model()->rowCount(parent);
+}
+
+QString text(const QModelIndex &index, int column = 0) {
+  return index.siblingAtColumn(column).data().toString();
 }
 
 void buildFixture(const QDir &root) {
@@ -150,7 +164,7 @@ void verifyWidgets(const QString &root, const QString &images) {
   auto &parameter = control<QComboBox>(window, "parameterSelector");
   auto &run = control<QPushButton>(window, "runTrace");
   auto &open = control<QPushButton>(window, "openFolder");
-  auto &tree = control<QTreeWidget>(window, "callTree");
+  auto &tree = control<QTreeView>(window, "callTree");
   auto &status = control<QLabel>(window, "statusMessage");
   auto &details = control<QTextBrowser>(window, "inspectDetails");
   auto &source = control<QPlainTextEdit>(window, "sourcePreview");
@@ -176,33 +190,33 @@ void verifyWidgets(const QString &root, const QString &images) {
   QTest::mouseClick(&run, Qt::LeftButton);
   require(!run.isEnabled() && !file.isEnabled(), "Tracing did not disable input");
   waitFor([&] { return run.isEnabled() && tree.isVisible(); }, "Trace tree did not render");
-  require(tree.topLevelItemCount() == 1, "Trace tree did not group by origin");
-  auto *origin = tree.topLevelItem(0);
-  require(origin->text(0) == QStringLiteral("browse(label)") && origin->childCount() == 2,
+  require(tree.model()->rowCount() == 1, "Trace tree did not group by origin");
+  auto origin = tree.model()->index(0, 0);
+  require(text(origin, 0) == QStringLiteral("browse(label)") && childCount(origin) == 2,
           "Origin or branch count differs");
-  auto *render = origin->child(0);
-  auto *store = origin->child(1);
-  require(render->text(0) == QStringLiteral("render(title)") && render->childCount() == 1,
+  auto render = child(origin, 0);
+  auto store = child(origin, 1);
+  require(text(render, 0) == QStringLiteral("render(title)") && childCount(render) == 1,
           "Render branch is missing");
-  require(store->text(0) == QStringLiteral("store(text)") && store->childCount() == 1,
+  require(text(store, 0) == QStringLiteral("store(text)") && childCount(store) == 1,
           "Store branch is missing");
-  auto *present = render->child(0);
-  require(present->text(0) == QStringLiteral("present(value)") && present->childCount() == 1,
+  auto present = child(render, 0);
+  require(text(present, 0) == QStringLiteral("present(value)") && childCount(present) == 1,
           "Second hop is missing");
-  require(present->child(0)->text(2) == QStringLiteral("Cycle") &&
-              present->child(0)->childCount() == 0 &&
-              store->child(0)->text(2) == QStringLiteral("Unresolved") &&
-              store->child(0)->childCount() == 0,
+  require(text(child(present, 0), 2) == QStringLiteral("Cycle") &&
+              childCount(child(present, 0)) == 0 &&
+              text(child(store, 0), 2) == QStringLiteral("Unresolved") &&
+              childCount(child(store, 0)) == 0,
           "Stopped routes should appear as distinct leaves");
-  require(render->toolTip(0).contains(QStringLiteral("argument 1: title")),
+  require(render.data(Qt::ToolTipRole).toString().contains(QStringLiteral("argument 1: title")),
           "Argument evidence is missing");
 
   auto &expand = control<QPushButton>(window, "expandTree");
   auto &collapse = control<QPushButton>(window, "collapseTree");
   QTest::mouseClick(&collapse, Qt::LeftButton);
-  require(!origin->isExpanded(), "Collapse did not change the widget tree");
+  require(!tree.isExpanded(origin), "Collapse did not change the widget tree");
   QTest::mouseClick(&expand, Qt::LeftButton);
-  require(origin->isExpanded() && render->isExpanded(), "Expand did not expose nested branches");
+  require(tree.isExpanded(origin) && tree.isExpanded(render), "Expand did not expose nested branches");
   chooseNode(tree, present);
   require(location.text() == QStringLiteral("renderer.py:5:5"),
           "Inspector lost call-site location");
@@ -229,29 +243,29 @@ void verifyWidgets(const QString &root, const QString &images) {
   QTest::keyClick(&run, Qt::Key_Return, Qt::ControlModifier);
   waitFor([&] { return run.isEnabled() && tree.isVisible(); },
           "Keyboard trace shortcut did not run");
-  origin = tree.topLevelItem(0);
-  require(origin && origin->childCount() == 2 && origin->child(0)->childCount() == 1,
+  origin = tree.model()->index(0, 0);
+  require(origin.isValid() && childCount(origin) == 2 && childCount(child(origin, 0)) == 1,
           "Keyboard trace omitted nested handoffs");
 
   select(parameter, QStringLiteral("spare"));
-  require(tree.topLevelItemCount() == 0, "Parameter change left stale results");
+  require(tree.model()->rowCount() == 0, "Parameter change left stale results");
   QTest::mouseClick(&run, Qt::LeftButton);
   waitFor([&] { return run.isEnabled() && tree.isVisible(); }, "Empty trace did not finish");
-  require(tree.topLevelItem(0) && tree.topLevelItem(0)->childCount() == 0 &&
+  require(tree.model()->index(0, 0).isValid() && childCount(tree.model()->index(0, 0)) == 0 &&
               status.text().contains(QStringLiteral("No matching call")),
           "Empty trace did not present a meaningful status");
 
   const auto trace = [&] {
     QTest::mouseClick(&run, Qt::LeftButton);
     waitFor([&] { return run.isEnabled() && tree.isVisible(); }, "Additional trace did not finish");
-    auto *result = tree.topLevelItem(0);
-    require(result != nullptr, "Trace lost its origin");
+    auto result = tree.model()->index(0, 0);
+    require(result.isValid(), "Trace lost its origin");
     return result;
   };
   const auto onlyCall = [&] {
-    auto *result = trace();
-    require(result->childCount() == 1, "Trace should contain exactly one call");
-    return result->child(0)->text(0);
+    auto result = trace();
+    require(childCount(result) == 1, "Trace should contain exactly one call");
+    return text(child(result, 0), 0);
   };
 
   select(file, QStringLiteral("a.py"));
@@ -264,19 +278,19 @@ void verifyWidgets(const QString &root, const QString &images) {
   require(onlyCall() == QStringLiteral("color"), "Wrong second same-line definition");
 
   select(file, QStringLiteral("é.py"));
-  auto *unicode = trace();
-  require(unicode->text(0) == QStringLiteral("témoin(prénom)") && unicode->childCount() == 1,
+  auto unicode = trace();
+  require(text(unicode, 0) == QStringLiteral("témoin(prénom)") && childCount(unicode) == 1,
           "Unicode file, function or parameter was not retained");
-  chooseNode(tree, unicode->child(0));
+  chooseNode(tree, child(unicode, 0));
   require(source.textCursor().positionInBlock() == QStringLiteral("    é = prénom; ").size() &&
               source.toPlainText().contains(QStringLiteral("note(é)")),
           "UTF-8 byte column did not map to the correct Qt character position");
 
   select(file, QStringLiteral("catalog/card.py"));
   origin = trace();
-  render = origin->child(0);
-  require(render && render->childCount() == 1, "Reloaded branch lost its child");
-  present = render->child(0);
+  render = child(origin, 0);
+  require(render.isValid() && childCount(render) == 1, "Reloaded branch lost its child");
+  present = child(render, 0);
   const auto renderer = QDir(root).filePath(QStringLiteral("renderer.py"));
   QTemporaryDir outside;
   require(outside.isValid(), "Could not create isolated source-change fixture");
@@ -308,16 +322,16 @@ void verifyWidgets(const QString &root, const QString &images) {
           "Source changed on disk without refreshing its stale index coordinates");
   window.openWorkspace(QDir(root).filePath(QStringLiteral("unavailable")));
   waitFor([&] { return open.isEnabled(); }, "Failed reopen did not finish");
-  require(tree.isVisible() && tree.topLevelItemCount() == 1 && run.isEnabled(),
+  require(tree.isVisible() && tree.model()->rowCount() == 1 && run.isEnabled(),
           "Failed reopen discarded the previous usable session");
   window.openWorkspace(root);
   waitFor([&] { return status.text().startsWith(QStringLiteral("Index ready")); },
           "Reopening changed sources did not finish");
   select(file, QStringLiteral("catalog/card.py"));
   origin = trace();
-  render = origin->child(0);
-  require(render && render->childCount() == 1, "Fresh index lost the render branch");
-  chooseNode(tree, render->child(0));
+  render = child(origin, 0);
+  require(render.isValid() && childCount(render) == 1, "Fresh index lost the render branch");
+  chooseNode(tree, child(render, 0));
   require(source.toPlainText().contains(QStringLiteral("# refreshed")) &&
               !source.extraSelections().isEmpty(),
           "Reopened index did not show refreshed source");
@@ -365,19 +379,24 @@ public:
 
   sq::gui::TraceResult trace(const sq::gui::Parameter &parameter) override {
     sq::gui::TraceResult result;
-    result.root.name = parameter.function;
-    result.root.location = location_;
+    result.parameter = parameter;
+    result.rows.columns = {"callee", "target_function", "target_parameter", "status", "argument",
+                           "argument_position", "breadcrumbs", "via", "path", "call_line",
+                           "target_path", "target_line"};
+    const auto add = [&](QString name, std::string path) {
+      result.rows.rows.push_back({name.toStdString(), {}, {}, {}, {}, {}, {}, {},
+                                  std::string("a.py"), std::int64_t(1), {}, {}});
+      sq::TraceRow row;
+      row.origin_id = 1;
+      row.argument_path = std::move(path);
+      result.rows.trace_rows.push_back(std::move(row));
+    };
     for (int branch = 0; branch < 8; ++branch) {
-      sq::gui::TraceNode group;
-      group.name = QStringLiteral("Branch %1").arg(branch);
-      group.location = location_;
-      for (int leaf = 0; leaf < 140; ++leaf) {
-        sq::gui::TraceNode node;
-        node.name = QStringLiteral("Leaf %1").arg(leaf);
-        node.location = location_;
-        group.children.push_back(std::move(node));
+      const auto path = std::to_string(branch);
+      add(QStringLiteral("Branch %1").arg(branch), path);
+      for (int leaf = 0; leaf < 1400; ++leaf) {
+        add(QStringLiteral("Leaf %1").arg(leaf), path + "/" + std::to_string(leaf));
       }
-      result.root.children.push_back(std::move(group));
     }
     return result;
   }
@@ -395,15 +414,22 @@ void verifyStress(const QString &directory) {
     auto &run = control<QPushButton>(window, "runTrace");
     waitFor([&] { return run.isEnabled(); }, "Synthetic large-tree workspace did not open");
     QTest::mouseClick(&run, Qt::LeftButton);
-    auto &tree = control<QTreeWidget>(window, "callTree");
+    auto &tree = control<QTreeView>(window, "callTree");
     waitFor([&] { return run.isEnabled() && tree.isVisible(); }, "Large tree did not render");
-    const auto *root = tree.topLevelItem(0);
-    require(root && root->childCount() == 8 &&
+    const auto root = tree.model()->index(0, 0);
+    require(root.isValid() && childCount(root) == 8 &&
                 control<QLabel>(window, "statusMessage").text() == QStringLiteral("Trace complete"),
             "Large tree lost branches or completed with a warning");
-    for (int branch = 0; branch < root->childCount(); ++branch) {
-      require(root->child(branch)->childCount() == 140, "Large tree silently omitted nodes");
+    for (int branch = 0; branch < childCount(root); ++branch) {
+      require(childCount(child(root, branch)) == 1400, "Large tree silently omitted nodes");
     }
+    control<QPushButton>(window, "collapseTree").click();
+    control<QPushButton>(window, "expandTree").click();
+    require(tree.isExpanded(root), "Large trace expansion did not open the origin");
+    control<QPushButton>(window, "expandTree").click();
+    require(tree.isExpanded(child(root, 0)), "Large trace expansion did not find the next branch");
+    require(text(child(child(root, 7), 1399)) == QStringLiteral("Leaf 1399"),
+            "Large trace lost the final leaf");
   }
 
   auto slow = std::make_shared<SlowIndexState>();
@@ -414,7 +440,7 @@ void verifyStress(const QString &directory) {
   closing->close();
   waitFor([&] { return slow->cancelled.load(); }, "Closing the window did not cancel indexing");
   closing.reset();
-  std::cout << "Qt stress checks passed for 1,128 trace nodes and for closing during indexing.\n";
+  std::cout << "Qt stress checks passed for 11,208 trace nodes and for closing during indexing.\n";
 }
 
 void verifyRepository(const QString &images) {
@@ -485,7 +511,7 @@ void verifyUnicodePositions() {
   window.openWorkspace(root.path());
   auto &file = control<QComboBox>(window, "fileSelector");
   auto &run = control<QPushButton>(window, "runTrace");
-  auto &tree = control<QTreeWidget>(window, "callTree");
+  auto &tree = control<QTreeView>(window, "callTree");
   auto &source = control<QPlainTextEdit>(window, "sourcePreview");
   auto &location = control<QLabel>(window, "sourceLocation");
   waitFor([&] { return run.isEnabled() && file.count() == 3; },
@@ -494,10 +520,10 @@ void verifyUnicodePositions() {
   const auto traceFile = [&](const QString &path) {
     select(file, path);
     QTest::mouseClick(&run, Qt::LeftButton);
-    waitFor([&] { return run.isEnabled() && tree.isVisible() && tree.topLevelItemCount() == 1; },
+    waitFor([&] { return run.isEnabled() && tree.isVisible() && tree.model()->rowCount() == 1; },
             "Unicode preview trace did not render");
-    auto *origin = tree.topLevelItem(0);
-    require(origin->childCount() == 1, "Unicode preview trace lost its call");
+    auto origin = tree.model()->index(0, 0);
+    require(childCount(origin) == 1, "Unicode preview trace lost its call");
     return origin;
   };
   const auto pointsAt = [&](const QString &text) {
@@ -507,24 +533,24 @@ void verifyUnicodePositions() {
            cursor.selectedText() == text;
   };
 
-  auto *origin = traceFile(QStringLiteral("bom.js"));
+  auto origin = traceFile(QStringLiteral("bom.js"));
   require(location.text() == QStringLiteral("bom.js:1:18") &&
               source.textCursor().blockNumber() == 0 && pointsAt(QStringLiteral("name")),
           "UTF-8 BOM displaced the parameter highlight");
-  chooseNode(tree, origin->child(0));
+  chooseNode(tree, child(origin, 0));
   require(location.text() == QStringLiteral("bom.js:1:26") &&
               pointsAt(QStringLiteral("note(name)")),
           "UTF-8 BOM displaced a call on the first line");
 
   origin = traceFile(QStringLiteral("paragraph.js"));
-  chooseNode(tree, origin->child(0));
+  chooseNode(tree, child(origin, 0));
   require(location.text() == QStringLiteral("paragraph.js:2:29") &&
               source.textCursor().blockNumber() == 1 && source.blockCount() == 4 &&
               pointsAt(QStringLiteral("note(name)")),
           "U+2029 introduced a preview line or displaced the call highlight");
 
   origin = traceFile(QStringLiteral("large.js"));
-  chooseNode(tree, origin->child(0));
+  chooseNode(tree, child(origin, 0));
   waitFor([&] { return pointsAt(QStringLiteral("note(name)")); },
           "The asynchronous large-file preview did not finish");
   require(location.text() == QStringLiteral("large.js:4201:24") &&
@@ -682,7 +708,7 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   auto &reload = control<QPushButton>(window, "reloadWorkspace");
   auto &history = control<QTreeWidget>(window, "queryHistory");
   auto &table = control<QTableView>(window, "queryResults");
-  auto &tree = control<QTreeWidget>(window, "queryTree");
+  auto &tree = control<QTreeView>(window, "queryTree");
   auto &notices = control<QPlainTextEdit>(window, "queryNotice");
   auto &source = control<QPlainTextEdit>(window, "querySourcePreview");
   auto &sourceLocation = control<QLabel>(window, "querySourceLocation");
@@ -744,26 +770,26 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
           "LOCATE evidence did not link to the source line");
   request = submit(QStringLiteral("TRACE PARAMETER 'label' IN 'browse' FILE 'catalog/card.py';"));
   finish(request, 1);
-  auto *origin = tree.topLevelItem(0);
-  require(tree.isVisible() && origin->childCount() == 3 &&
-          origin->text(0) == QStringLiteral("browse(label)"), "Workspace trace lost branch topology");
+  auto origin = tree.model()->index(0, 0);
+  require(tree.isVisible() && childCount(origin) == 3 &&
+          text(origin, 0) == QStringLiteral("browse(label)"), "Workspace trace lost branch topology");
   require(sourceLocation.text() == QStringLiteral("catalog/card.py:4:12"),
           "Tree did not preview the parameter declaration");
-  auto *hop = origin->child(0);
-  tree.setCurrentItem(hop);
+  auto hop = child(origin, 0);
+  tree.setCurrentIndex(hop);
   require(sourceLocation.text() == QStringLiteral("catalog/card.py:6:5"), "Tree did not preview the call site");
-  const auto provenance = hop->toolTip(0);
+  const auto provenance = hop.data(Qt::ToolTipRole).toString();
   require(provenance.contains(QStringLiteral("Assignment to title at catalog/card.py:5:5")) &&
               provenance.contains(QStringLiteral("Argument at catalog/card.py:6:12")) &&
               provenance.contains(QStringLiteral("Receiving parameter at renderer.py:3:12")),
           "Workspace trace lost structural provenance coordinates");
-  require(hop->child(0)->text(0).contains(QStringLiteral("preview handoff")),
+  require(text(child(hop, 0), 0).contains(QStringLiteral("preview handoff")),
           "Workspace trace did not display the matched rule");
-  auto *incoming = origin->child(2);
-  require(incoming->text(0) == QStringLiteral("Incoming callers") && incoming->childCount() == 1 &&
-              incoming->child(0)->text(0).contains(QStringLiteral("schedule argument 1")),
+  auto incoming = child(origin, 2);
+  require(text(incoming, 0) == QStringLiteral("Incoming callers") && childCount(incoming) == 1 &&
+              text(child(incoming, 0), 0).contains(QStringLiteral("schedule argument 1")),
           "Workspace trace lost incoming callers");
-  tree.setCurrentItem(incoming->child(0));
+  tree.setCurrentIndex(child(incoming, 0));
   require(sourceLocation.text() == QStringLiteral("catalog/card.py:13:12") &&
               source.toPlainText().contains(QStringLiteral("browse(label, None)")),
           "Tree did not preview the incoming argument");
@@ -988,6 +1014,75 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
   std::cout << "Desktop query parity passed for typed values, navigation, trace tree/table, strict pack records, retained generations and lifecycle coordinates.\n";
 }
 
+void verifyLargeQueryTrace() {
+  QTemporaryDir fixture;
+  require(fixture.isValid(), "Could not create a branching trace fixture");
+  QByteArray source;
+  constexpr int depth = 15;
+  for (int step = 0; step < depth; ++step) {
+    const auto name = QByteArray::number(step);
+    const auto next = QByteArray::number(step + 1);
+    source += "function step" + name + "(x) { step" + next + "(x); step" + next + "(x); }\n";
+  }
+  source += "function step15(x) {}\n";
+  write(QDir(fixture.path()), "tree.js", source);
+  sq::gui::Window window(sq::gui::makeBackend());
+  window.show();
+  window.openWorkspace(fixture.path());
+  auto &run = control<QPushButton>(window, "runQuery");
+  auto &editor = control<QPlainTextEdit>(window, "queryEditor");
+  auto &history = control<QTreeWidget>(window, "queryHistory");
+  auto &tree = control<QTreeView>(window, "queryTree");
+  auto &table = control<QTableView>(window, "queryResults");
+  auto &format = control<QComboBox>(window, "queryTraceFormat");
+  auto &notice = control<QPlainTextEdit>(window, "queryNotice");
+  auto &tabs = control<QTabWidget>(window, "workspaceTabs");
+  waitFor([&] { return control<QPushButton>(window, "reloadWorkspace").isEnabled(); },
+          "Branching trace fixture was not indexed");
+  tabs.setCurrentWidget(&control<QWidget>(window, "queryWorkspace"));
+  const auto submit = [&] {
+    run.click();
+    auto *request = history.topLevelItem(0);
+    require(QTest::qWaitFor([&] { return request->childCount() == 1; }, 20000),
+            "Branching query did not finish");
+    return request;
+  };
+  editor.setPlainText(QStringLiteral("TRACE PARAMETER 'x' IN 'step0' TO 'step3';"));
+  submit();
+  auto node = tree.model()->index(0, 0);
+  require(childCount(node) == 2 && text(child(node, 0)) == QStringLiteral("Earlier hop omitted"),
+          "Filtered trace lost omitted ancestors");
+  {
+    const QAbstractItemModelTester modelTester(tree.model(), QAbstractItemModelTester::FailureReportingMode::Fatal);
+  }
+  node = child(child(node, 0), 0);
+  require(text(node) == QStringLiteral("Earlier hop omitted") &&
+              text(child(node, 0)).startsWith(QStringLiteral("step3(x)")),
+          "Filtered trace lost its terminal evidence or parent topology");
+  editor.setPlainText(QStringLiteral("TRACE PARAMETER 'x' IN 'step0';"));
+  auto *older = submit();
+  require(table.model()->rowCount() == (1 << (depth + 1)) - 2, "Large query lost rows");
+  node = tree.model()->index(0, 0);
+  for (int hop = 0; hop < depth; ++hop) {
+    require(childCount(node) == 2, "Large query lost a branch");
+    tree.expand(node);
+    node = child(node, 1);
+  }
+  chooseNode(tree, node);
+  require(text(node).contains(QStringLiteral("step15(x)")), "Large query could not navigate to the final hop");
+  format.setCurrentIndex(1);
+  require(table.isVisible() && table.model()->rowCount() == (1 << (depth + 1)) - 2,
+          "Classic view lost large trace rows");
+  auto *newer = submit();
+  history.setCurrentItem(older->child(0));
+  require(notice.isVisible() && notice.toPlainText().contains(QStringLiteral("newer large trace")),
+          "Expired large trace history did not explain how to restore rows");
+  history.setCurrentItem(newer->child(0));
+  require(table.isVisible() && table.model()->rowCount() == (1 << (depth + 1)) - 2,
+          "Large trace replacement lost the latest result");
+  std::cout << "Query trace checks passed for filtered branches, 65,534 rows, and large-result history.\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1009,6 +1104,7 @@ int main(int argc, char **argv) {
     verifyWidgets(fixture.path(), images);
     verifyStress(fixture.path());
     verifyQueryWorkspace(args.at(1), fixture.path(), images);
+    verifyLargeQueryTrace();
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "GUI A/B failed: " << error.what() << '\n';

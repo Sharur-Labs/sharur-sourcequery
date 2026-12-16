@@ -14,8 +14,8 @@ class QLabel;
 class QPushButton;
 class QSpinBox;
 class QStackedWidget;
-class QTreeWidget;
-class QTreeWidgetItem;
+class QModelIndex;
+class QTreeView;
 class QTextBrowser;
 class QWidget;
 class QShortcut;
@@ -27,6 +27,7 @@ class SourceView;
 class QueryWorkspace;
 class RepositoryExplorer;
 class CallGraph;
+class ExplorerTraceModel;
 
 class Window final : public QMainWindow {
 public:
@@ -49,8 +50,7 @@ private:
   void invalidateTrace();
   void runTrace();
   void showTrace(TraceResult result);
-  QTreeWidgetItem *addNode(QTreeWidgetItem *parent, const TraceNode &node);
-  void inspectNode(const QTreeWidgetItem *item);
+  void inspectNode(const QModelIndex &index);
   void clearInspector();
   void showSource(const Location &location);
   void showSource(SourceView &view, QLabel &label, const Location &location);
@@ -64,8 +64,6 @@ private:
   QThread workerThread_;
   QObject *worker_ = nullptr;
   Workspace workspace_;
-  TraceResult trace_;
-  std::vector<const TraceNode *> visibleNodes_;
   bool busy_ = false;
   std::shared_ptr<IndexCancellation> indexCancellation_;
 
@@ -90,7 +88,8 @@ private:
   QShortcut *traceShortcut_ = nullptr;
   QShortcut *copyShortcut_ = nullptr;
   QStackedWidget *treeStack_ = nullptr;
-  QTreeWidget *tree_ = nullptr;
+  QTreeView *tree_ = nullptr;
+  ExplorerTraceModel *traceModel_ = nullptr;
   QWidget *treeMessage_ = nullptr;
   QLabel *treeMessageTitle_ = nullptr;
   QLabel *treeMessageBody_ = nullptr;

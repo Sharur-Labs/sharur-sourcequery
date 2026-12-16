@@ -44,7 +44,7 @@
 #include <QTabBar>
 #include <QTextBlock>
 #include <QTextBrowser>
-#include <QTreeWidget>
+#include <QTreeView>
 #include <QThreadPool>
 #include <atomic>
 #include <QVBoxLayout>
@@ -99,8 +99,8 @@ QFont displayFont(int pixels, QFont::Weight weight = QFont::DemiBold) {
   return font;
 }
 
-constexpr int nodeRole = Qt::UserRole;
 constexpr int argumentRole = Qt::UserRole + 1;
+constexpr std::size_t maxExpandAllHops = 10000;
 constexpr int maxPreviewBytes = 64 * 1024;
 constexpr int previewRadius = 100;
 constexpr auto utf8Bom = "\xEF\xBB\xBF";
@@ -325,9 +325,9 @@ protected:
   }
 };
 
-class TraceTree final : public QTreeWidget {
+class TraceTree final : public QTreeView {
 public:
-  using QTreeWidget::QTreeWidget;
+  using QTreeView::QTreeView;
 
 protected:
   void drawBranches(QPainter *painter, const QRect &rect, const QModelIndex &index) const override {
@@ -425,6 +425,50 @@ public:
 };
 
 } // namespace
+
+class ExplorerTraceModel final : public TraceTreeModel {
+public:
+  explicit ExplorerTraceModel(QObject *parent)
+      : TraceTreeModel({QStringLiteral("Call / parameter"), QStringLiteral("Source location"),
+                        QStringLiteral("Status")}, parent) {}
+
+  void show(std::optional<TraceResult> trace) {
+    beginResetModel();
+    trace_ = std::move(trace);
+    build(trace_ ? &trace_->rows : nullptr, nullptr, true);
+    endResetModel();
+  }
+
+  [[nodiscard]] std::size_t hops() const { return trace_ ? trace_->rows.rows.size() : 0; }
+
+  [[nodiscard]] TraceNode traceNode(const QModelIndex &index) const {
+    const auto &entry = node(index);
+    return entry.kind == Kind::origin ? trace_->origin() : trace_->hop(entry.row);
+  }
+
+  QVariant data(const QModelIndex &index, int role) const override {
+    if (!index.isValid() || !trace_) return {};
+    if (role != Qt::DisplayRole && role != Qt::ToolTipRole &&
+        role != argumentRole && role != Qt::AccessibleTextRole) return {};
+    const auto &entry = node(index);
+    const auto item = entry.kind == Kind::origin ? trace_->origin()
+        : trace_->hop(entry.row, TraceResult::Detail::summary);
+    if (index.column() == 0) {
+      if (role == Qt::DisplayRole) return item.name;
+      if (item.argument.isEmpty()) return {};
+      if (role == argumentRole) return QStringLiteral("←  %1").arg(item.argument);
+      return QStringLiteral("%1 ← argument %2: %3").arg(item.name).arg(item.argumentPosition).arg(item.argument);
+    }
+    if (index.column() == 1 && (role == Qt::DisplayRole || role == Qt::ToolTipRole)) {
+      return displayLocation(item.location);
+    }
+    if (index.column() == 2 && role == Qt::DisplayRole) return displayStatus(item.status);
+    return {};
+  }
+
+private:
+  std::optional<TraceResult> trace_;
+};
 
 class SourceView final : public QPlainTextEdit {
 public:
@@ -846,9 +890,8 @@ void Window::buildUi() {
   tree_ = new TraceTree;
   tree_->setObjectName(QStringLiteral("callTree"));
   tree_->setAccessibleName(QStringLiteral("Call tree"));
-  tree_->setColumnCount(3);
-  tree_->setHeaderLabels({QStringLiteral("Call / parameter"), QStringLiteral("Source location"),
-                          QStringLiteral("Status")});
+  traceModel_ = new ExplorerTraceModel(tree_);
+  tree_->setModel(traceModel_);
   tree_->header()->setFont(captionFont());
   tree_->setUniformRowHeights(true);
   tree_->setIndentation(23);
@@ -1041,15 +1084,39 @@ void Window::buildUi() {
   connect(functionBox_, &QComboBox::currentIndexChanged, this, &Window::populateParameters);
   connect(parameterBox_, &QComboBox::currentIndexChanged, this, &Window::invalidateTrace);
   connect(runButton_, &QPushButton::clicked, this, &Window::runTrace);
-  connect(expandButton_, &QPushButton::clicked, tree_, &QTreeWidget::expandAll);
-  connect(collapseButton_, &QPushButton::clicked, tree_, &QTreeWidget::collapseAll);
-  connect(tree_, &QTreeWidget::currentItemChanged, this, &Window::inspectNode);
-  connect(tree_, &QTreeWidget::customContextMenuRequested, this, [this](const QPoint &point) {
-    auto *item = tree_->itemAt(point);
-    if (!item) {
+  connect(expandButton_, &QPushButton::clicked, this, [this] {
+    if (traceModel_->hops() < maxExpandAllHops) {
+      tree_->expandAll();
+    } else {
+      auto branch = tree_->currentIndex().siblingAtColumn(0);
+      while (branch.isValid()) {
+        if (traceModel_->hasChildren(branch)) {
+          if (!tree_->isExpanded(branch)) {
+            tree_->expand(branch);
+            tree_->setCurrentIndex(branch);
+            tree_->scrollTo(branch);
+            break;
+          }
+          branch = traceModel_->index(0, 0, branch);
+          continue;
+        }
+        auto next = branch.siblingAtRow(branch.row() + 1);
+        while (!next.isValid() && branch.parent().isValid()) {
+          branch = branch.parent();
+          next = branch.siblingAtRow(branch.row() + 1);
+        }
+        branch = next;
+      }
+    }
+  });
+  connect(collapseButton_, &QPushButton::clicked, tree_, &QTreeView::collapseAll);
+  connect(tree_->selectionModel(), &QItemSelectionModel::currentChanged, this, &Window::inspectNode);
+  connect(tree_, &QTreeView::customContextMenuRequested, this, [this](const QPoint &point) {
+    const auto item = tree_->indexAt(point);
+    if (!item.isValid()) {
       return;
     }
-    tree_->setCurrentItem(item);
+    tree_->setCurrentIndex(item);
     QMenu menu(tree_);
     menu.addAction(QStringLiteral("Copy trace node"), this, &Window::copySelection);
     menu.exec(tree_->viewport()->mapToGlobal(point));
@@ -1231,12 +1298,7 @@ void Window::populateParameters() {
 }
 
 void Window::invalidateTrace() {
-  {
-    const QSignalBlocker blocker(tree_);
-    tree_->clear();
-  }
-  visibleNodes_.clear();
-  trace_ = {};
+  traceModel_->show(std::nullopt);
   treeCount_->clear();
   clearInspector();
   if (workspace_.root.isEmpty()) {
@@ -1291,9 +1353,9 @@ void Window::runTrace() {
 }
 
 void Window::showTrace(TraceResult result) {
-  trace_ = std::move(result);
-  auto *root = addNode(nullptr, trace_.root);
-  const auto count = static_cast<int>(visibleNodes_.size()) - 1;
+  traceModel_->show(std::move(result));
+  const auto root = traceModel_->index(0, 0);
+  const auto count = traceModel_->hops();
   treeCount_->setText(count == 1 ? QStringLiteral("1 hop") : QStringLiteral("%1 hops").arg(count));
   treeStack_->setCurrentWidget(tree_);
   if (count < 300) {
@@ -1301,7 +1363,7 @@ void Window::showTrace(TraceResult result) {
   } else {
     tree_->expandToDepth(2);
   }
-  tree_->setCurrentItem(root);
+  tree_->setCurrentIndex(root);
   tree_->setFocus(Qt::OtherFocusReason);
   updateActions();
   if (count == 0) {
@@ -1311,35 +1373,14 @@ void Window::showTrace(TraceResult result) {
   }
 }
 
-QTreeWidgetItem *Window::addNode(QTreeWidgetItem *parent, const TraceNode &node) {
-  auto *item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(tree_);
-  item->setText(0, node.name);
-  item->setData(0, nodeRole, static_cast<int>(visibleNodes_.size()));
-  if (!node.argument.isEmpty()) {
-    item->setData(0, argumentRole, QStringLiteral("←  %1").arg(node.argument));
-    item->setToolTip(0, QStringLiteral("%1 ← argument %2: %3")
-                            .arg(node.name).arg(node.argumentPosition).arg(node.argument));
-    item->setData(0, Qt::AccessibleTextRole, item->toolTip(0));
-  }
-  const auto location = displayLocation(node.location);
-  item->setText(1, location);
-  item->setToolTip(1, location);
-  item->setText(2, parent ? displayStatus(node.status) : QStringLiteral("Origin"));
-  visibleNodes_.push_back(&node);
-  for (const auto &child : node.children) {
-    addNode(item, child);
-  }
-  return item;
-}
-
-void Window::inspectNode(const QTreeWidgetItem *item) {
-  if (!item) {
+void Window::inspectNode(const QModelIndex &index) {
+  if (!index.isValid()) {
     clearInspector();
     return;
   }
-  const auto &node = *visibleNodes_.at(static_cast<std::size_t>(item->data(0, nodeRole).toInt()));
+  const auto node = traceModel_->traceNode(index);
   inspectTitle_->setText(node.name);
-  inspectKind_->setText(item->text(2));
+  inspectKind_->setText(displayStatus(node.status));
   QString details;
   const auto addDetail = [&details](const QString &name, const QString &value) {
     if (!value.isEmpty()) {
@@ -1348,7 +1389,7 @@ void Window::inspectNode(const QTreeWidgetItem *item) {
                      .arg(muted.name(), name, chalk.name(), value.toHtmlEscaped());
     }
   };
-  if (item->parent()) {
+  if (index.parent().isValid()) {
     addDetail(QStringLiteral("Call site"), displayLocation(node.location));
     addDetail(QStringLiteral("Callee"), node.callee);
     if (!node.argument.isEmpty()) {
@@ -1400,19 +1441,13 @@ void Window::showSource(SourceView &view, QLabel &label, const Location &locatio
 }
 
 void Window::copySelection() const {
-  const auto *item = tree_->currentItem();
-  if (!item) {
-    return;
-  }
-  auto text = item->toolTip(0);
-  if (text.isEmpty()) {
-    text = item->text(0);
-  }
-  if (!item->text(1).isEmpty()) {
-    text += QStringLiteral("\n%1").arg(item->text(1));
-  }
-  if (!item->text(2).isEmpty()) {
-    text += QStringLiteral("\n%1").arg(item->text(2));
+  const auto item = tree_->currentIndex().siblingAtColumn(0);
+  if (!item.isValid()) return;
+  auto text = item.data(Qt::ToolTipRole).toString();
+  if (text.isEmpty()) text = item.data().toString();
+  for (int column = 1; column < traceModel_->columnCount(); ++column) {
+    const auto value = item.siblingAtColumn(column).data().toString();
+    if (!value.isEmpty()) text += QStringLiteral("\n%1").arg(value);
   }
   QApplication::clipboard()->setText(text);
 }
@@ -1425,7 +1460,9 @@ void Window::setBusy(bool busy) {
 
 void Window::updateActions() {
   const bool ready = !busy_ && parameterBox_->currentIndex() >= 0;
-  const bool canExpand = !visibleNodes_.empty() && !trace_.root.children.empty();
+  const bool canExpand = traceModel_->hops() > 0;
+  expandButton_->setText(traceModel_->hops() < maxExpandAllHops ? QStringLiteral("Expand all")
+                                                   : QStringLiteral("Expand next branch"));
   openButton_->setEnabled(!busy_);
   reloadButton_->setEnabled(!busy_ && !workspace_.root.isEmpty());
   cancelIndexButton_->setVisible(bool(indexCancellation_));
@@ -1502,7 +1539,7 @@ void applyAppearance() {
     QLabel#repositoryLocation { color: @mist; padding: 6px; }
     QWidget#queryPreviewPanel { background: @inset; }
     QTreeWidget#queryHistory, QTableView#queryResults, QPlainTextEdit#queryEditor,
-    QPlainTextEdit#queryNotice, QTreeWidget#queryTree { border: 1px solid @slate; background: @inset; }
+    QPlainTextEdit#queryNotice, QTreeView#queryTree { border: 1px solid @slate; background: @inset; }
     QPushButton#runQuery {
       background: @ochre; color: @basalt; border-color: @ochre; font-weight: 600;
     }
@@ -1561,9 +1598,9 @@ void applyAppearance() {
     QLabel#panelTitle, QLabel#emptyTitle { color: @chalk; }
     QLabel#panelMeta { color: @muted; margin-left: 3px; }
     QLabel#emptyBody { color: @muted; margin-bottom: 6px; }
-    QTreeWidget#callTree { background: @inset; border: 0; outline: 0; }
-    QTreeWidget::item:selected { background: @edge; color: @chalk; }
-    QTreeWidget::item:hover { background: @slate; }
+    QTreeView#callTree { background: @inset; border: 0; outline: 0; }
+    QTreeView::item:selected { background: @edge; color: @chalk; }
+    QTreeView::item:hover { background: @slate; }
     QHeaderView { background: @inset; }
     QHeaderView::section {
       background: @basalt; color: @muted; border: 0; border-bottom: 1px solid @edge; padding: 8px 10px;

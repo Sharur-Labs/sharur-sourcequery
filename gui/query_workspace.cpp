@@ -36,6 +36,7 @@
 #include <QStackedWidget>
 #include <QTableView>
 #include <QTextBlock>
+#include <QTreeView>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -60,9 +61,6 @@ constexpr int typedValueRole = Qt::UserRole + 2;
 constexpr int sqlTypeRole = Qt::UserRole + 3;
 constexpr int traceRowRole = Qt::UserRole + 4;
 constexpr int traceOriginRole = Qt::UserRole + 5;
-constexpr int traceSourceRole = Qt::UserRole + 6;
-
-using RuleLabelsByRow = std::map<std::size_t, QStringList>;
 
 QString plain(std::string_view value, std::size_t limit = 300) {
   return QString::fromStdString(detail::display_text(value, limit));
@@ -249,7 +247,7 @@ class ResultModel final : public QAbstractTableModel {
 public:
   explicit ResultModel(QObject *parent = nullptr) : QAbstractTableModel(parent) {}
 
-  void show(const Result *result, const RuleLabelsByRow *labels = nullptr) {
+  void show(const Result *result, const TraceLabels *labels = nullptr) {
     beginResetModel();
     result_ = result;
     labels_ = labels;
@@ -297,7 +295,107 @@ public:
 
 private:
   const Result *result_ = nullptr;
-  const RuleLabelsByRow *labels_ = nullptr;
+  const TraceLabels *labels_ = nullptr;
+};
+
+class QueryTraceModel final : public TraceTreeModel {
+public:
+  explicit QueryTraceModel(QObject *parent)
+      : TraceTreeModel({QStringLiteral("Trace hop"), QStringLiteral("Source location")}, parent) {}
+
+  void clear() { show(nullptr, nullptr, nullptr); }
+
+  void show(const Result *result, const TraceLabels *labels, const TraceCallers *callers) {
+    beginResetModel();
+    result_ = result;
+    labels_ = labels;
+    callers_ = callers;
+    build(result, callers);
+    endResetModel();
+  }
+
+  [[nodiscard]] Location location(const QModelIndex &index, bool target) const {
+    if (!index.isValid()) return {};
+    const auto &entry = node(index);
+    switch (entry.kind) {
+    case Kind::origin: return traceOriginLocation(*result_, entry.row);
+    case Kind::hop: return sourceLocation(*result_, entry.row, target);
+    case Kind::caller: return callerLocation(caller(entry));
+    default: return {};
+    }
+  }
+
+  QVariant data(const QModelIndex &index, int role) const override {
+    if (!index.isValid()) return {};
+    const auto &entry = node(index);
+    if (role == traceRowRole && (entry.kind == Kind::origin || entry.kind == Kind::hop)) {
+      return QVariant::fromValue<qulonglong>(entry.row);
+    }
+    if (role == traceOriginRole) return entry.kind == Kind::origin;
+    if (role != Qt::DisplayRole && role != Qt::ToolTipRole) return {};
+    if (index.column() == 1) {
+      return role == Qt::DisplayRole ? locationText(location(index, false)) : QVariant{};
+    }
+    const auto text = [&](std::initializer_list<std::string_view> names) {
+      const auto *value = field(*result_, entry.row, names);
+      return value ? displayValue(*value) : QString{};
+    };
+    switch (entry.kind) {
+    case Kind::empty: return QStringLiteral("No matching hops");
+    case Kind::missing: return QStringLiteral("Earlier hop omitted");
+    case Kind::callers: return QStringLiteral("Incoming callers");
+    case Kind::caller: {
+      const auto &site = caller(entry);
+      const auto display = QStringLiteral("%1 argument %2 · %3")
+          .arg(plain(site.function_name)).arg(site.argument_position).arg(plain(site.argument_preview));
+      return role == Qt::DisplayRole ? display
+          : plainTooltip(display + u'\n' + locationText(callerLocation(site)));
+    }
+    case Kind::origin:
+      if (role == Qt::DisplayRole) {
+        return QStringLiteral("%1(%2)").arg(text({"origin_function", "function_name"}),
+                                             text({"origin_parameter", "parameter"}));
+      }
+      return plainTooltip(QStringLiteral("Parameter at %1\nFunction defined at %2")
+          .arg(locationText(location(index, false)), locationText(traceOriginLocation(*result_, entry.row, true))));
+    case Kind::hop: {
+      const auto target = text({"target_function"});
+      const auto label = target.isEmpty() ? text({"callee"})
+                                          : QStringLiteral("%1(%2)").arg(target, text({"target_parameter"}));
+      const auto status = text({"status"});
+      auto line = QStringLiteral("%1 ← %2").arg(label, text({"argument"}));
+      if (!status.isEmpty()) line += QStringLiteral(" [%1]").arg(status);
+      const auto labels = labels_->find(entry.row);
+      if (role == Qt::DisplayRole) {
+        if (labels != labels_->end()) line += QStringLiteral(" · ") + labels->second.join(QStringLiteral(" · "));
+        return line;
+      }
+      for (const auto &[source, position] : traceSources(*result_, entry.row)) {
+        line += QStringLiteral("\n%1 at %2").arg(source, locationText(position));
+      }
+      const auto breadcrumbs = text({"breadcrumbs"});
+      if (!breadcrumbs.isEmpty()) line += u'\n' + breadcrumbs;
+      if (labels != labels_->end()) line += u'\n' + labels->second.join(u'\n');
+      return plainTooltip(line);
+    }
+    }
+    return {};
+  }
+
+private:
+  const TraceCallerSite &caller(const Node &entry) const {
+    const auto origin = result_->trace_rows.at(parentNode(entry).row).origin_id;
+    return callers_->at(origin).at(entry.row);
+  }
+
+  static Location callerLocation(const TraceCallerSite &site) {
+    return {QString::fromStdString(site.path), static_cast<int>(site.argument_line),
+            static_cast<int>(site.argument_column)};
+  }
+
+  const Result *result_ = nullptr;
+  const TraceLabels *labels_ = nullptr;
+  const TraceCallers *callers_ = nullptr;
 };
 
 struct QueryWorkspace::Statement {
@@ -308,8 +406,9 @@ struct QueryWorkspace::Statement {
   std::optional<std::size_t> rows;
   std::size_t line = 0;
   std::optional<Result> result;
-  std::map<std::int64_t, std::vector<TraceCallerSite>> traceCallers;
-  RuleLabelsByRow rowLabels;
+  bool oversizedTrace = false;
+  TraceCallers traceCallers;
+  TraceLabels rowLabels;
   QJsonArray statusLabels;
   QString error;
   bool omitted = false;
@@ -454,12 +553,13 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   model_ = new ResultModel(table_);
   table_->setModel(model_);
   output_->addWidget(table_);
-  traceTree_ = new QTreeWidget;
+  traceTree_ = new QTreeView;
   traceTree_->setObjectName(QStringLiteral("queryTree"));
   traceTree_->setAccessibleName(QStringLiteral("Trace tree"));
   traceTree_->setFont(editorFont());
   traceTree_->setUniformRowHeights(true);
-  traceTree_->setHeaderLabels({QStringLiteral("Trace hop"), QStringLiteral("Source location")});
+  traceModel_ = new QueryTraceModel(traceTree_);
+  traceTree_->setModel(traceModel_);
   traceTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
   traceTree_->header()->setSectionResizeMode(1, QHeaderView::Interactive);
   traceTree_->setColumnWidth(1, 135);
@@ -496,7 +596,7 @@ QueryWorkspace::QueryWorkspace(QWidget *preview, SourceCallback openSource,
   connect(sourceButton_, &QPushButton::clicked, this, [this] { openSelectedLocation(); });
   connect(copyStatus_, &QPushButton::clicked, this, &QueryWorkspace::copyRequestStatus);
   connect(table_, &QAbstractItemView::activated, this, [this] { openSelectedLocation(); });
-  connect(traceTree_, &QTreeWidget::currentItemChanged, this, [this] {
+  connect(traceTree_->selectionModel(), &QItemSelectionModel::currentChanged, this, [this] {
     updateControls();
     if (sourceButton_->isEnabled()) openSelectedLocation();
   });
@@ -857,6 +957,7 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
     if (oldest != requests_.end()) {
       const QSignalBlocker blocker(history_);
       model_->show(nullptr);
+      traceModel_->clear();
       delete (*oldest)->item;
       requests_.erase(oldest);
     }
@@ -933,8 +1034,13 @@ void QueryWorkspace::launch(QString script, QString title, int jobs) {
               if (const auto *blob = std::get_if<Blob>(&cell)) bytes += blob->size();
             }
           }
+          for (const auto &trace : result->trace_rows) {
+            bytes += sizeof(TraceRow) + trace.argument_path.size() + trace.parent_chain.size() +
+                     trace.alias_sites.size() * sizeof(SourcePosition);
+          }
           const auto budget = maxRetainedResultBytes - retainedBytes;
-          if (bytes <= budget || (queries.size() == 1 && result->trace)) {
+          statement.oversizedTrace = result->trace && queries.size() == 1 && bytes > budget;
+          if (bytes <= budget || statement.oversizedTrace) {
             retainedBytes += std::min(bytes, budget);
             if (reader && result->trace) {
               for (const auto &trace : result->trace_rows) {
@@ -1023,14 +1129,45 @@ void QueryWorkspace::finish(std::uint64_t id, std::vector<Statement> statements,
   request.item->setToolTip(0, QStringLiteral("Request %1 · generation %2\nQueued %3 · ran %4")
                                     .arg(id).arg(request.generation).arg(formatDuration(queueMs), formatDuration(runMs)));
   request.item->setExpanded(true);
+  expireLargeTraces();
   if (history_->currentItem() == request.item && request.item->childCount() > 0) {
     history_->setCurrentItem(request.item->child(0));
   }
   updateControls();
 }
 
+void QueryWorkspace::expireLargeTraces() {
+  // Keep the newest oversized standalone trace. Small results still follow
+  // the regular request history budget.
+  bool keep = true;
+  bool refresh = false;
+  const auto *current = history_->currentItem();
+  for (auto request = requests_.rbegin(); request != requests_.rend(); ++request) {
+    for (auto &statement : (*request)->statements) {
+      if (!statement.oversizedTrace || !statement.result) continue;
+      if (keep) {
+        keep = false;
+        continue;
+      }
+      if (current && current->parent() == (*request)->item) {
+        model_->show(nullptr);
+        traceModel_->clear();
+        refresh = true;
+      }
+      statement.result.reset();
+      statement.traceCallers.clear();
+      statement.rowLabels.clear();
+      statement.omitted = true;
+      statement.error = QStringLiteral("This trace returned %1 rows. A newer large trace replaced these rows in history. Rerun this statement to see them again.")
+                            .arg(statement.rows.value_or(0));
+    }
+  }
+  if (refresh) renderRequest(history_->currentItem());
+}
+
 void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
   model_->show(nullptr);
+  traceModel_->clear();
   openSource_({}, generation_);
   output_->setCurrentWidget(notice_);
   format_->setEnabled(false);
@@ -1079,7 +1216,13 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
   model_->show(&result, &statement.rowLabels);
   if (result.trace && format_->currentIndex() == 0) {
     output_->setCurrentWidget(traceTree_);
-    populateTrace(statement);
+    traceModel_->show(&result, &statement.rowLabels, &statement.traceCallers);
+    if (result.rows.size() < 300) {
+      traceTree_->expandAll();
+    } else {
+      traceTree_->expandToDepth(2);
+    }
+    traceTree_->setCurrentIndex(traceModel_->index(0, 0));
   } else {
     output_->setCurrentWidget(table_);
     const auto font = table_->fontMetrics();
@@ -1102,105 +1245,19 @@ void QueryWorkspace::renderRequest(QTreeWidgetItem *item) {
   updateControls();
 }
 
-void QueryWorkspace::populateTrace(const Statement &statement) {
-  const auto &result = *statement.result;
-  traceTree_->clear();
-  std::map<std::pair<std::int64_t, std::string>, QTreeWidgetItem *> items;
-  for (std::size_t row = 0; row < result.rows.size(); ++row) {
-    const auto &trace = result.trace_rows.at(row);
-    const auto text = [&](std::initializer_list<std::string_view> names) {
-      const auto *value = field(result, row, names);
-      return value ? displayValue(*value) : QString{};
-    };
-    const auto origin = traceOriginLocation(result, row);
-    const auto id = trace.origin_id > 0 ? trace.origin_id : -static_cast<std::int64_t>(row + 1);
-    auto &root = items[{id, {}}];
-    if (!root) {
-      root = new QTreeWidgetItem(traceTree_, {QStringLiteral("%1(%2)")
-          .arg(text({"origin_function", "function_name"}), text({"origin_parameter", "parameter"})),
-          locationText(origin)});
-      root->setData(0, traceRowRole, static_cast<int>(row));
-      root->setData(0, traceOriginRole, true);
-      root->setToolTip(0, plainTooltip(QStringLiteral("Parameter at %1\nFunction defined at %2")
-          .arg(locationText(origin), locationText(traceOriginLocation(result, row, true)))));
-    }
-    const auto path = trace.argument_path.empty() ? std::string("-") + std::to_string(row) : trace.argument_path;
-    auto *parent = root;
-    std::size_t offset = 0;
-    for (std::size_t slash = path.find('/'); slash != std::string::npos; slash = path.find('/', offset)) {
-      auto &branch = items[{id, path.substr(0, slash)}];
-      if (!branch) branch = new QTreeWidgetItem(parent, {QStringLiteral("Earlier hop omitted")});
-      parent = branch;
-      offset = slash + 1;
-    }
-    auto &node = items[{id, path}];
-    if (!node) node = new QTreeWidgetItem(parent);
-    const auto target = text({"target_function"});
-    const auto label = target.isEmpty() ? text({"callee"})
-                                        : QStringLiteral("%1(%2)").arg(target, text({"target_parameter"}));
-    const auto status = text({"status"});
-    auto line = QStringLiteral("%1 ← %2").arg(label, text({"argument"}));
-    if (!status.isEmpty()) line += QStringLiteral(" [%1]").arg(status);
-    node->setText(0, line);
-    node->setText(1, locationText(sourceLocation(result, row, false)));
-    node->setData(0, traceRowRole, static_cast<int>(row));
-    auto tooltip = line;
-    for (const auto &[label, position] : traceSources(result, row)) {
-      tooltip += QStringLiteral("\n%1 at %2").arg(label, locationText(position));
-    }
-    const auto breadcrumbs = text({"breadcrumbs"});
-    if (!breadcrumbs.isEmpty()) tooltip += u'\n' + breadcrumbs;
-    if (const auto found = statement.rowLabels.find(row); found != statement.rowLabels.end()) {
-      node->setText(0, line + QStringLiteral(" · ") + found->second.join(QStringLiteral(" · ")));
-      tooltip += u'\n' + found->second.join(u'\n');
-    }
-    node->setToolTip(0, plainTooltip(tooltip));
-  }
-  for (const auto &[id, callers] : statement.traceCallers) {
-    if (callers.empty()) continue;
-    const auto root = items.find({id, {}});
-    if (root == items.end()) continue;
-    auto *group = new QTreeWidgetItem(root->second, {QStringLiteral("Incoming callers")});
-    for (const auto &caller : callers) {
-      const Location location{QString::fromStdString(caller.path), static_cast<int>(caller.argument_line),
-                              static_cast<int>(caller.argument_column)};
-      const auto text = QStringLiteral("%1 argument %2 · %3")
-          .arg(plain(caller.function_name)).arg(caller.argument_position).arg(plain(caller.argument_preview));
-      auto *item = new QTreeWidgetItem(group, {text, locationText(location)});
-      item->setToolTip(0, plainTooltip(text + u'\n' + locationText(location)));
-      item->setData(0, traceSourceRole, QVariantList{location.path, location.line, location.column});
-    }
-  }
-  if (traceTree_->topLevelItemCount() == 0) {
-    new QTreeWidgetItem(traceTree_, {QStringLiteral("No matching hops")});
-  }
-  if (result.rows.size() < 300) {
-    traceTree_->expandAll();
-  } else {
-    traceTree_->expandToDepth(2);
-  }
-  traceTree_->setCurrentItem(traceTree_->topLevelItem(0));
-}
-
 Location QueryWorkspace::selectedLocation(const Result &result, bool target) const {
   if (output_->currentWidget() == table_ && table_->currentIndex().isValid()) {
     return sourceLocation(result, static_cast<std::size_t>(table_->currentIndex().row()), target);
   }
-  const auto *item = traceTree_->currentItem();
-  if (output_->currentWidget() != traceTree_ || !item) return {};
-  const auto source = item->data(0, traceSourceRole).toList();
-  if (!source.isEmpty()) return {source.at(0).toString(), source.at(1).toInt(), source.at(2).toInt()};
-  if (!item->data(0, traceRowRole).isValid()) return {};
-  const auto row = static_cast<std::size_t>(item->data(0, traceRowRole).toInt());
-  if (!item->data(0, traceOriginRole).toBool()) return sourceLocation(result, row, target);
-  return traceOriginLocation(result, row);
+  if (output_->currentWidget() == traceTree_) return traceModel_->location(traceTree_->currentIndex(), target);
+  return {};
 }
 
 void QueryWorkspace::traceSourceMenu(const QPoint &point) {
   const auto *result = model_->result();
-  auto *item = traceTree_->itemAt(point);
-  if (!result || !item) return;
-  traceTree_->setCurrentItem(item);
+  const auto item = traceTree_->indexAt(point).siblingAtColumn(0);
+  if (!result || !item.isValid()) return;
+  traceTree_->setCurrentIndex(item);
   const auto location = selectedLocation(*result, false);
   if (location.path.isEmpty()) return;
   QMenu menu(this);
@@ -1212,9 +1269,9 @@ void QueryWorkspace::traceSourceMenu(const QPoint &point) {
     });
   };
   add(QStringLiteral("Open source"), location);
-  if (const auto rowData = item->data(0, traceRowRole); rowData.isValid()) {
-    const auto row = static_cast<std::size_t>(rowData.toInt());
-    if (item->data(0, traceOriginRole).toBool()) {
+  if (const auto rowData = item.data(traceRowRole); rowData.isValid()) {
+    const auto row = static_cast<std::size_t>(rowData.toULongLong());
+    if (item.data(traceOriginRole).toBool()) {
       add(QStringLiteral("Open function definition"), traceOriginLocation(*result, row, true));
     } else {
       for (const auto &[label, source] : traceSources(*result, row)) {
