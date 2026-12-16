@@ -2,6 +2,7 @@
 
 #include "cli.hpp"
 #include "sql.hpp"
+#include "source_cache.hpp"
 #include "tree.hpp"
 
 #include <QCryptographicHash>
@@ -72,11 +73,14 @@ private:
 };
 
 class LocalBackend final : public Backend {
+  const QString cacheDirectory_;
   mutable std::mutex snapshotMutex_;
   std::shared_ptr<const QuerySnapshot> active_;
   std::uint64_t generation_ = 0;
 
 public:
+  explicit LocalBackend(QString cache) : cacheDirectory_(std::move(cache)) {}
+
   Workspace index(const QString &directory, IndexCancellation *cancellation) override {
     const auto cancelled = [cancellation] { return cancellation && cancellation->cancelled(); };
     const auto checkCancelled = [&] {
@@ -94,6 +98,11 @@ public:
     std::mutex digestMutex;
     std::unordered_map<std::string, QByteArray> digests;
     std::vector<Rule> rules;
+    std::optional<SourceCache> cache;
+    if (!cacheDirectory_.isEmpty()) {
+      cache.emplace(QFile::encodeName(cacheDirectory_).toStdString(),
+                    QFile::encodeName(workspace.root).toStdString());
+    }
     auto sources = discover(
         QFile::encodeName(workspace.root).toStdString(), warnings, &rules,
         [&](std::string_view path, std::string_view bytes) {
@@ -101,7 +110,7 @@ public:
           auto digest = QCryptographicHash::hash(view, QCryptographicHash::Sha256);
           const std::lock_guard lock(digestMutex);
           digests.emplace(path, std::move(digest));
-        }, DiscoveryOptions{nullptr, cancelled});
+        }, DiscoveryOptions{cache ? &*cache : nullptr, cancelled});
     checkCancelled();
     workspace.files.reserve(sources.size());
     const auto discoveryWarnings = warnings.str();
@@ -215,5 +224,7 @@ AND p.name = :param AND p.position = :pos
 };
 } // namespace
 
-std::unique_ptr<Backend> makeBackend() { return std::make_unique<LocalBackend>(); }
+std::unique_ptr<Backend> makeBackend(QString cacheDirectory) {
+  return std::make_unique<LocalBackend>(std::move(cacheDirectory));
+}
 } // namespace sq::gui

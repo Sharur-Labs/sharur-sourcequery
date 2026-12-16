@@ -2,6 +2,7 @@
 
 #include "query_workspace.hpp"
 #include "call_graph.hpp"
+#include "refresh_selection.hpp"
 #include "repository_explorer.hpp"
 #include "experiments.hpp"
 
@@ -1038,10 +1039,16 @@ void Window::openWorkspace(const QString &path) {
     try {
       auto workspace = backend_->index(path, cancellation.get());
       QMetaObject::invokeMethod(this, [this, workspace = std::move(workspace)]() mutable {
-        const bool sameRoot = workspace_.root == workspace.root;
-        const auto file = fileBox_->currentText();
-        const auto function = functionBox_->currentText();
-        const auto parameter = parameterBox_->currentText();
+        const bool restoreTrace = workspace_.root == workspace.root && !workspace_.files.empty();
+        RefreshSelection selection;
+        const auto location = repository_->selectedLocation();
+        if (!location.path.isEmpty()) {
+          selection.explorer = location;
+        }
+        selection.traceFile = fileBox_->currentIndex();
+        selection.traceFunction = functionBox_->currentIndex();
+        selection.traceParameter = parameterBox_->currentIndex();
+        const auto restored = restoreRefreshSelection(workspace_, workspace, selection);
         graph_->selectFunction({});
         workspace_ = std::move(workspace);
         graph_->setSnapshot(backend_->snapshot());
@@ -1063,25 +1070,29 @@ void Window::openWorkspace(const QString &path) {
                                          : QStringLiteral("%1 indexed files").arg(files));
         warningButton_->setVisible(!workspace_.warnings.isEmpty());
         populateFiles();
-        if (sameRoot) {
-          const auto restore = [](QComboBox *box, const QString &text) {
-            const int match = box->findText(text);
-            if (match >= 0) {
-              box->setCurrentIndex(match);
-            }
-          };
-          restore(fileBox_, file);
-          restore(functionBox_, function);
-          restore(parameterBox_, parameter);
+        if (restoreTrace) {
+          fileBox_->setCurrentIndex(restored.traceFile);
+          functionBox_->setCurrentIndex(restored.traceFunction);
+          parameterBox_->setCurrentIndex(restored.traceParameter);
         }
+        const bool explorerStale = restored.explorerStale ||
+                                   (restored.explorer && !repository_->selectLocation(*restored.explorer, true));
         finishIndex();
+        QString status;
         if (workspace_.files.empty()) {
-          setStatus(QStringLiteral("No supported source files found"));
+          status = QStringLiteral("No supported source files found");
         } else if (!workspace_.warnings.isEmpty()) {
-          setStatus(QStringLiteral("Index ready with warnings"), true);
+          status = QStringLiteral("Index ready with warnings");
         } else {
-          setStatus(QStringLiteral("Index ready"));
+          status = QStringLiteral("Index ready");
         }
+        if (explorerStale) {
+          status += QStringLiteral(" · Repository selection is stale");
+        }
+        if (restored.traceStale) {
+          status += QStringLiteral(" · Trace selection is stale");
+        }
+        setStatus(status, !workspace_.warnings.isEmpty() || explorerStale || restored.traceStale);
       }, Qt::QueuedConnection);
     } catch (const std::exception &error) {
       const auto message = QString::fromUtf8(error.what());

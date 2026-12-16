@@ -104,6 +104,6 @@ public:
   [[nodiscard]] virtual std::shared_ptr<const QuerySnapshot> snapshot() const { return {}; }
 };
 
-std::unique_ptr<Backend> makeBackend();
+std::unique_ptr<Backend> makeBackend(QString cacheDirectory = {});
 
 } // namespace sq::gui

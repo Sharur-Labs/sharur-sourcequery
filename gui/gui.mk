@@ -42,11 +42,11 @@ gui-test: gui-window-test
 -include $(WINDOW_TEST_OBJ:.o=.d)
 
 # Repository navigation runs against the same backend as the desktop.
-REPOSITORY_TESTS := $(addprefix $(BUILD)/tests/gui/,repository_test graph_test)
+REPOSITORY_TESTS := $(addprefix $(BUILD)/tests/gui/,repository_test graph_test refresh_test)
 REPOSITORY_TEST_OBJS := $(patsubst $(BUILD)/%,$(OBJ)/%.o,$(REPOSITORY_TESTS))
 $(REPOSITORY_TEST_OBJS): CPPFLAGS += -Igui $(NATIVE_CPPFLAGS) $(shell pkg-config --cflags $(QT_MODULES) Qt6Test)
 $(REPOSITORY_TEST_OBJS): CXXFLAGS += -fPIC -UNDEBUG
-$(REPOSITORY_TESTS): $(BUILD)/tests/gui/%: $(OBJ)/tests/gui/%.o $(OBJ)/gui/backend.o $(OBJ)/gui/repository_explorer.o $(OBJ)/gui/call_graph.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
+$(REPOSITORY_TESTS): $(BUILD)/tests/gui/%: $(OBJ)/tests/gui/%.o $(OBJ)/gui/backend.o $(OBJ)/gui/repository_explorer.o $(OBJ)/gui/call_graph.o $(OBJ)/gui/refresh_selection.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	@mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) $(shell pkg-config --libs $(QT_MODULES) Qt6Test) -o $@
 .PHONY: gui-repository-test
