@@ -45,6 +45,8 @@
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <QTreeWidget>
+#include <QThreadPool>
+#include <atomic>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -201,7 +203,8 @@ struct SourceExcerpt {
   int skippedLines = 0;
 };
 
-std::optional<SourceExcerpt> readIndexedSource(const QString &absolute, int line) {
+std::optional<SourceExcerpt> readIndexedSource(const QString &absolute, int line,
+                                                const std::atomic_bool &cancelled) {
   QFile file(absolute);
 #if defined(Q_OS_UNIX)
   // Open from a directory descriptor and resolve each component without following symlinks.
@@ -238,6 +241,9 @@ std::optional<SourceExcerpt> readIndexedSource(const QString &absolute, int line
   bool found = false;
   constexpr qsizetype chunkSize = maxPreviewBytes + 2;
   while (!file.atEnd()) {
+    if (cancelled.load(std::memory_order_relaxed)) {
+      return std::nullopt;
+    }
     const auto chunk = file.read(chunkSize);
     if (chunk.isEmpty() || file.error() != QFileDevice::NoError) {
       return std::nullopt;
@@ -447,7 +453,52 @@ public:
     showMessage(QStringLiteral("Select a call to preview its source."));
   }
 
+  ~SourceView() override {
+    cancelRead();
+    reads_.waitForDone();
+  }
+
+  void cancelRead() {
+    if (pending_) {
+      pending_->store(true, std::memory_order_relaxed);
+      pending_.reset();
+    }
+  }
+
+  void load(const QString &absolute, const Location &location, const File &file, bool background) {
+    showMessage(QStringLiteral("Reading source…"));
+    pending_ = std::make_shared<std::atomic_bool>(false);
+    auto render = [this, token = pending_, location, digest = file.digest,
+                   language = file.language](std::optional<SourceExcerpt> excerpt) {
+      if (token != pending_) {
+        return;
+      }
+      pending_.reset();
+      if (!excerpt) {
+        showMessage(QStringLiteral("The indexed file could not be read."));
+      } else if (!digest.isEmpty() && excerpt->digest != digest) {
+        showMessage(QStringLiteral("Source changed. Reopen the folder to refresh the index."));
+      } else {
+        showFile(std::move(excerpt->bytes), language, excerpt->skippedLines);
+        highlightLine(location.line, location.column);
+      }
+    };
+    if (!background) {
+      render(readIndexedSource(absolute, location.line, *pending_));
+      return;
+    }
+    reads_.setMaxThreadCount(1);
+    reads_.clear();
+    reads_.start([this, absolute, line = location.line, token = pending_, render] {
+      auto result = readIndexedSource(absolute, line, *token);
+      QMetaObject::invokeMethod(this, [render, result = std::move(result)]() mutable {
+        render(std::move(result));
+      }, Qt::QueuedConnection);
+    });
+  }
+
   void showMessage(const QString &message) {
+    cancelRead();
     source_.clear();
     lineOffsets_.clear();
     setUnavailable(message);
@@ -634,6 +685,8 @@ private:
 
   Gutter *gutter_ = nullptr;
   SourceHighlighter *highlighter_ = nullptr;
+  QThreadPool reads_;
+  std::shared_ptr<std::atomic_bool> pending_;
   int skippedLines_ = 0;
   QByteArray source_;
   std::vector<int> lineOffsets_;
@@ -1343,18 +1396,7 @@ void Window::showSource(SourceView &view, QLabel &label, const Location &locatio
     view.showMessage(QStringLiteral("The indexed file is unavailable."));
     return;
   }
-  auto excerpt = readIndexedSource(absolute, location.line);
-  if (!excerpt) {
-    view.showMessage(QStringLiteral("The indexed file could not be read."));
-    return;
-  }
-  if (!indexed->digest.isEmpty() &&
-      excerpt->digest != indexed->digest) {
-    view.showMessage(QStringLiteral("Source changed. Reopen the folder to refresh the index."));
-    return;
-  }
-  view.showFile(std::move(excerpt->bytes), indexed->language, excerpt->skippedLines);
-  view.highlightLine(location.line, location.column);
+  view.load(absolute, location, *indexed, info.size() > maxPreviewBytes);
 }
 
 void Window::copySelection() const {

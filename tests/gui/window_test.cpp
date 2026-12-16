@@ -474,6 +474,8 @@ void verifyUnicodePositions() {
 
   origin = traceFile(QStringLiteral("large.js"));
   chooseNode(tree, origin->child(0));
+  waitFor([&] { return pointsAt(QStringLiteral("note(name)")); },
+          "The asynchronous large-file preview did not finish");
   require(location.text() == QStringLiteral("large.js:4201:24") &&
               pointsAt(QStringLiteral("note(name)")) &&
               source.toPlainText().size() <= 65536 && source.toolTip().contains("420"),
