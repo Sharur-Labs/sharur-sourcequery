@@ -582,6 +582,11 @@ void verifyEditorNavigation() {
 }
 
 void verifyQueryWorkspace(const QString &binary, const QString &root, const QString &images) {
+  QFile callers(QDir(root).filePath(QStringLiteral("catalog/card.py")));
+  require(callers.open(QIODevice::Append), "Could not add an incoming caller");
+  require(callers.write("\ndef schedule(label):\n    browse(label, None)\n") > 0,
+          "Could not write an incoming caller");
+  callers.close();
   ReaderGate gate;
   sq::gui::Window window(std::make_unique<HoldingBackend>(gate));
   window.show();
@@ -661,12 +666,29 @@ void verifyQueryWorkspace(const QString &binary, const QString &root, const QStr
           "LOCATE evidence did not link to the source line");
   request = submit(QStringLiteral("TRACE PARAMETER 'label' IN 'browse' FILE 'catalog/card.py';"));
   finish(request, 1);
-  require(tree.isVisible() && tree.topLevelItem(0)->childCount() == 2 &&
-          tree.topLevelItem(0)->text(0) == QStringLiteral("browse(label)"), "Workspace trace lost branch topology");
-  tree.setCurrentItem(tree.topLevelItem(0)->child(0));
+  auto *origin = tree.topLevelItem(0);
+  require(tree.isVisible() && origin->childCount() == 3 &&
+          origin->text(0) == QStringLiteral("browse(label)"), "Workspace trace lost branch topology");
+  require(sourceLocation.text() == QStringLiteral("catalog/card.py:4:12"),
+          "Tree did not preview the parameter declaration");
+  auto *hop = origin->child(0);
+  tree.setCurrentItem(hop);
   require(sourceLocation.text() == QStringLiteral("catalog/card.py:6:5"), "Tree did not preview the call site");
-  require(tree.topLevelItem(0)->child(0)->child(0)->text(0).contains(QStringLiteral("preview handoff")),
+  const auto provenance = hop->toolTip(0);
+  require(provenance.contains(QStringLiteral("Assignment to title at catalog/card.py:5:5")) &&
+              provenance.contains(QStringLiteral("Argument at catalog/card.py:6:12")) &&
+              provenance.contains(QStringLiteral("Receiving parameter at renderer.py:3:12")),
+          "Workspace trace lost structural provenance coordinates");
+  require(hop->child(0)->text(0).contains(QStringLiteral("preview handoff")),
           "Workspace trace did not display the matched rule");
+  auto *incoming = origin->child(2);
+  require(incoming->text(0) == QStringLiteral("Incoming callers") && incoming->childCount() == 1 &&
+              incoming->child(0)->text(0).contains(QStringLiteral("schedule argument 1")),
+          "Workspace trace lost incoming callers");
+  tree.setCurrentItem(incoming->child(0));
+  require(sourceLocation.text() == QStringLiteral("catalog/card.py:13:12") &&
+              source.toPlainText().contains(QStringLiteral("browse(label, None)")),
+          "Tree did not preview the incoming argument");
   control<QComboBox>(window, "queryTraceFormat").setCurrentIndex(1);
   require(model->rowCount() == 5, "Classic view lost trace evidence");
   control<QPushButton>(window, "copyQueryStatus").click();

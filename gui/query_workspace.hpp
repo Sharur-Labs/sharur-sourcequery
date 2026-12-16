@@ -56,6 +56,7 @@ private:
   void renderRequest(QTreeWidgetItem *item);
   void openSelectedLocation(bool target = false);
   void populateTrace(const Statement &statement);
+  void traceSourceMenu(const QPoint &point);
   [[nodiscard]] Location selectedLocation(const Result &result, bool target) const;
   void copySelectedCells();
   void copyRequestStatus();
