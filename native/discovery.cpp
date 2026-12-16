@@ -21,12 +21,6 @@ constexpr std::array<std::string_view, 10> skipped_directories = {
     ".git",        ".hg",   ".svn", ".venv",        "venv",
     "__pycache__", "build", "dist", "node_modules", "target"};
 
-void check_cancelled(const DiscoveryOptions &options) {
-  if (options.cancelled && options.cancelled()) {
-    throw DiscoveryCancelled();
-  }
-}
-
 void warn(std::ostream &errors, const fs::path &root, const fs::path &path,
           std::string_view reason) {
   detail::diagnostic(errors, "warning",
@@ -58,7 +52,7 @@ std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors
   std::vector<std::string> paths;
   std::vector<fs::path> pending{root};
   while (!pending.empty()) {
-    check_cancelled(options);
+    detail::check_cancelled(options.cancelled);
     auto directory = std::move(pending.back());
     pending.pop_back();
     std::error_code error;
@@ -68,7 +62,7 @@ std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors
     }
     const fs::directory_iterator end;
     for (; !error && entries != end; entries.increment(error)) {
-      check_cancelled(options);
+      detail::check_cancelled(options.cancelled);
       std::error_code status_error;
       const fs::path &path = entries->path();
       const auto status = entries->symlink_status(status_error);
@@ -97,7 +91,7 @@ std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors
 }
 
 const char *read_file(const fs::path &path, std::string_view relative, std::string &source,
-                      std::size_t limit,
+                      std::size_t limit, const std::function<bool()> &cancelled,
                       std::unique_lock<std::mutex> *large_source = nullptr) {
   if (!detail::valid_utf8(relative)) {
     return "path is not UTF-8";
@@ -108,6 +102,7 @@ const char *read_file(const fs::path &path, std::string_view relative, std::stri
   }
   std::array<char, std::size_t{16} * 1024> buffer{};
   while (stream) {
+    detail::check_cancelled(cancelled);
     const auto remaining = limit - source.size();
     const auto capacity = remaining < buffer.size() ? remaining + 1 : buffer.size();
     stream.read(buffer.data(), static_cast<std::streamsize>(capacity));
@@ -119,6 +114,7 @@ const char *read_file(const fs::path &path, std::string_view relative, std::stri
         count > parallel_source_bytes - source.size()) {
       if (large_source != nullptr) {
         large_source->lock();
+        detail::check_cancelled(cancelled);
       }
       // Avoid repeated reallocations for large files, and reject files beyond
       // the limit before growing the buffer. Keep checking actual bytes read.
@@ -133,6 +129,7 @@ const char *read_file(const fs::path &path, std::string_view relative, std::stri
     }
     source.append(buffer.data(), count);
   }
+  detail::check_cancelled(cancelled);
   if (stream.bad() || !stream.eof()) {
     return "cannot read file";
   }
@@ -146,12 +143,14 @@ void load_rules(const fs::path &root, const std::vector<std::string> &paths,
                 std::vector<Rule> &entries, std::ostream &errors,
                 const DiscoveryOptions &options) {
   for (const auto &relative : paths) {
-    check_cancelled(options);
+    detail::check_cancelled(options.cancelled);
     std::string source;
-    if (const auto *reason = read_file(root / relative, relative, source, source.max_size())) {
+    if (const auto *reason =
+            read_file(root / relative, relative, source, source.max_size(), options.cancelled)) {
       warn(errors, root, root / relative, reason);
       continue;
     }
+    detail::check_cancelled(options.cancelled);
     try {
       auto parsed = parse_rules(source, relative);
       entries.insert(entries.end(), std::make_move_iterator(parsed.begin()),
@@ -166,7 +165,7 @@ void load_rules(const fs::path &root, const std::vector<std::string> &paths,
 std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
                                  std::vector<Rule> *rules, const SourceObserver &observe,
                                  const DiscoveryOptions &options) {
-  check_cancelled(options);
+  detail::check_cancelled(options.cancelled);
   const auto root = fs::canonical(path);
   if (!fs::is_directory(root)) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
@@ -187,7 +186,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
   std::mutex large_source_mutex;
   const auto parse = [&] {
     for (;;) {
-      check_cancelled(options);
+      detail::check_cancelled(options.cancelled);
       const auto index = next.fetch_add(1, std::memory_order_relaxed);
       if (index >= paths.size()) {
         return;
@@ -198,12 +197,13 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
       std::string source;
       auto &relative = paths[index];
       warnings[index] = read_file(root / relative, relative, source,
-                                  std::min(max_source_bytes, source.max_size()), &large_source);
-      check_cancelled(options);
+                                  std::min(max_source_bytes, source.max_size()), options.cancelled,
+                                  &large_source);
+      detail::check_cancelled(options.cancelled);
       if (warnings[index] == nullptr) {
         if (observe) {
           observe(relative, source);
-          check_cancelled(options);
+          detail::check_cancelled(options.cancelled);
         }
         auto language = language_for(relative);
         if (options.cache != nullptr) {
@@ -214,7 +214,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
         }
         files[index] = parse_file(std::move(relative), source, std::move(language));
         share_argument_source(files[index], source);
-        check_cancelled(options);
+        detail::check_cancelled(options.cancelled);
         if (options.cache != nullptr) {
           const auto &file = files[index];
           options.cache->store(file, file.argument_source ? std::string_view(*file.argument_source)
@@ -243,7 +243,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
   for (auto &task : tasks) {
     task.get();
   }
-  check_cancelled(options);
+  detail::check_cancelled(options.cancelled);
   for (std::size_t i = 0; i < warnings.size(); ++i) {
     if (warnings[i] != nullptr) {
       warn(errors, root, root / paths[i], warnings[i]);

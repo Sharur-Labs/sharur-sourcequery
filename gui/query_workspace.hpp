@@ -55,7 +55,7 @@ private:
   void launch(QString script, QString title, int jobs);
   void renderRequest(QTreeWidgetItem *item);
   void openSelectedLocation(bool target = false);
-  void populateTrace(const Result &result);
+  void populateTrace(const Statement &statement);
   [[nodiscard]] Location selectedLocation(const Result &result, bool target) const;
   void copySelectedCells();
   void copyRequestStatus();

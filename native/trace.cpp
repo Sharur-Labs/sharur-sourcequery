@@ -83,6 +83,12 @@ constexpr std::string_view trace_origin = R"sql(
     JOIN files AS file ON file.id = definition.file_id
     WHERE parameter.name = :parameter)sql";
 
+constexpr std::string_view exact_trace_origin = R"sql(
+    FROM parameters AS parameter
+    JOIN functions AS definition ON definition.id = parameter.function_id
+    JOIN files AS file ON file.id = definition.file_id
+    WHERE parameter.id = :id)sql";
+
 // Deduplicate the parameters reachable from the chosen file before working
 // backward from matches for TO. The filtered path walk then only visits
 // branches that could reach a match and still keeps distinct routes.
@@ -146,7 +152,9 @@ std::string trace_sql(const Bindings &bindings) {
   const bool scope_file = bindings.count("path") != 0;
   const bool scope_function = bindings.count("function_name") != 0;
   std::string_view origin = trace_origin;
-  if (scope_file) {
+  if (bindings.count("id") != 0) {
+    origin = exact_trace_origin;
+  } else if (scope_file) {
     origin = scoped_trace_origin;
   } else if (scope_function && !filter_callee) {
     // An unfiltered named trace can seek the definition before its parameters.
@@ -675,6 +683,11 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
     sql += " LIMIT :limit";
   }
   return TraceQuery{std::move(sql), std::move(bindings), builtin};
+}
+
+TraceQuery compile_parameter_trace(std::int64_t id) {
+  Bindings bindings{{"id", id}};
+  return {trace_sql(bindings), std::move(bindings), Builtin::trace};
 }
 
 std::optional<TraceQuery> compile_trace(std::string_view input, const Bindings &parameters) {

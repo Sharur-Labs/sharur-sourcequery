@@ -1,4 +1,5 @@
 #include "flow.hpp"
+#include "cancellation.hpp"
 #include "csharp.hpp"
 #include "java.hpp"
 
@@ -327,9 +328,11 @@ Location rust_location(const fs::path &path, const RustRoots &roots) {
 
 class Resolver {
 public:
-  explicit Resolver(const std::vector<SourceFile> &files) : java_(files), csharp_(files) {
+  Resolver(const std::vector<SourceFile> &files, const std::function<bool()> &cancelled)
+      : java_(files, cancelled), csharp_(files, cancelled) {
     RustRoots rust_roots;
     for (const auto &file : files) {
+      detail::check_cancelled(cancelled);
       if (ecmascript(file.language)) {
         files_.emplace(repository_path(file.path), &file);
       } else if (file.language == "rust") {
@@ -340,7 +343,8 @@ public:
       }
     }
     for (const auto &file : files) {
-      index(file, rust_roots);
+      detail::check_cancelled(cancelled);
+      index(file, rust_roots, cancelled);
     }
   }
 
@@ -396,7 +400,8 @@ private:
   using Shared = std::tuple<std::string, std::string, std::string>;
   using Visited = std::set<Symbols>;
 
-  void index(const SourceFile &file, const RustRoots &rust_roots) {
+  void index(const SourceFile &file, const RustRoots &rust_roots,
+             const std::function<bool()> &cancelled) {
     if (file.language == "java" || file.language == "csharp") {
       return;
     }
@@ -425,9 +430,11 @@ private:
       locations_.emplace(&file, location);
     }
     for (const auto &binding : file.imports) {
+      detail::check_cancelled(cancelled);
       add_candidate(imports_[{file.path, binding.local}], &binding);
     }
     for (const auto &function : file.functions) {
+      detail::check_cancelled(cancelled);
       if (!function.eligible) {
         continue;
       }
@@ -837,12 +844,14 @@ private:
 };
 } // namespace
 
-void visit_flows(const Function &function, const FlowVisitor &visit) {
+void visit_flows(const Function &function, const FlowVisitor &visit,
+                 const std::function<bool()> &cancelled) {
   if (function.parameters.empty() || function.calls.empty()) {
     return;
   }
   std::vector<const Argument *> arguments;
   for (const auto &call : function.calls) {
+    detail::check_cancelled(cancelled);
     for (const auto &argument : call.arguments) {
       arguments.push_back(&argument);
     }
@@ -854,6 +863,7 @@ void visit_flows(const Function &function, const FlowVisitor &visit) {
   AssignmentWalk walk(function);
   std::vector<const Assignment *> assignments;
   for (const auto *argument : arguments) {
+    detail::check_cancelled(cancelled);
     walk.advance(argument->offset);
     for (const auto &[position, alias] :
          walk.bindings.origins(argument->identifiers, argument->offset)) {
@@ -956,12 +966,16 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
 
 void visit_links(const std::vector<SourceFile> &files,
                  const std::function<void(const Link &)> &visit,
-                 const CallTargetVisitor &target) {
-  const Resolver resolver(files);
+                 const CallTargetVisitor &target,
+                 const std::function<bool()> &cancelled) {
+  const Resolver resolver(files, cancelled);
   std::unordered_map<const Function *, Signature> signatures;
   for (const auto &file : files) {
+    detail::check_cancelled(cancelled);
     for (const auto &caller : file.functions) {
+      detail::check_cancelled(cancelled);
       for (const auto &call : caller.calls) {
+        detail::check_cancelled(cancelled);
         if (call.arguments.empty() && !target) {
           continue;
         }

@@ -147,4 +147,45 @@ TEST_F(IncrementalDiscovery, CancellationDoesNotPublishDiscoveredRules) {
   ASSERT_EQ(rules.size(), 1U);
   EXPECT_EQ(rules.front().name, "old");
 }
+
+TEST_F(IncrementalDiscovery, CancellationCanInterruptSourceAndRuleReads) {
+  const auto comment = "/*" + std::string(1024 * 1024, 'x') + "*/\n";
+  for (const auto *path : {"large.js", "large.sq"}) {
+    SCOPED_TRACE(path);
+    write(path, comment);
+    int checks = 0;
+    std::vector<sq::Rule> rules;
+    std::ostringstream warnings;
+    bool observed = false;
+    // A single file cannot reach this check count through the outer discovery loops.
+    EXPECT_THROW(sq::discover(root_, warnings, &rules,
+                              [&](auto, auto) { observed = true; },
+                              {nullptr, [&] { return ++checks >= 20; }}),
+                 sq::DiscoveryCancelled);
+    EXPECT_FALSE(observed);
+    EXPECT_TRUE(warnings.str().empty());
+    fs::remove(root_ / path);
+  }
+}
+
+TEST_F(IncrementalDiscovery, CancellationCanInterruptConstructionOfTheQueryIndex) {
+  std::string source = "function publish(";
+  for (int i = 0; i < 400; ++i) {
+    if (i > 0) {
+      source += ',';
+    }
+    source += "p" + std::to_string(i);
+  }
+  write("app.js", source + ") {}\n");
+  std::ostringstream warnings;
+  auto files = sq::discover(root_, warnings);
+  ASSERT_EQ(files.size(), 1U);
+  ASSERT_EQ(files.front().functions.front().parameters.size(), 400U);
+
+  int checks = 0;
+  EXPECT_THROW((sq::QueryEngine(files, [&] { return ++checks >= 100; })), sq::DiscoveryCancelled);
+  sq::QueryEngine completed(std::move(files), [] { return false; });
+  EXPECT_EQ(completed.query("SELECT count(*) FROM parameters").rows,
+            (std::vector<std::vector<sq::Value>>{{std::int64_t{400}}}));
+}
 } // namespace

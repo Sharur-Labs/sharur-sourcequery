@@ -28,7 +28,8 @@ std::vector<Flow> flows(const Function &function);
 // The alias chain is in origin-to-argument order and valid during the callback.
 using FlowVisitor = std::function<void(const Parameter &, const Argument &,
                                        const std::vector<const Assignment *> &)>;
-void visit_flows(const Function &function, const FlowVisitor &visit);
+void visit_flows(const Function &function, const FlowVisitor &visit,
+                 const std::function<bool()> &cancelled = {});
 struct ReferenceSite {
   std::string_view name;
   ByteOffset offset;
@@ -44,6 +45,7 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
 using CallTargetVisitor = std::function<void(const Call &, const Function *)>;
 void visit_links(const std::vector<SourceFile> &files,
                  const std::function<void(const Link &)> &visit,
-                 const CallTargetVisitor &target = {});
+                 const CallTargetVisitor &target = {},
+                 const std::function<bool()> &cancelled = {});
 std::vector<Link> links(const std::vector<SourceFile> &files);
 } // namespace sq

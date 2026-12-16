@@ -1,9 +1,11 @@
 #pragma once
 
 #include "../native/pack.hpp"
+#include "../native/rules.hpp"
 
 #include <QByteArray>
 #include <QString>
+#include <QStringList>
 
 #include <memory>
 #include <vector>
@@ -21,6 +23,7 @@ struct Parameter {
   QString function;
   Location location;
   int position = 0;
+  Location declaration{};
 };
 
 struct Function {
@@ -54,26 +57,29 @@ struct TraceNode {
   Location location;
   Location target;
   int argumentPosition = 0;
+  QStringList ruleLabels;
   std::vector<TraceNode> children;
 };
 
 struct TraceResult {
   TraceNode root;
-  bool truncated = false;
-  bool limited = false;
 };
 
 class QuerySnapshot {
 public:
   virtual ~QuerySnapshot() = default;
   [[nodiscard]] virtual std::unique_ptr<QueryEngine> reader() const = 0;
+  [[nodiscard]] virtual const std::vector<Rule> &rules() const {
+    static const std::vector<Rule> empty;
+    return empty;
+  }
 };
 
 class Backend {
 public:
   virtual ~Backend() = default;
   virtual Workspace index(const QString &directory) = 0;
-  virtual TraceResult trace(const Parameter &parameter, int depth) = 0;
+  virtual TraceResult trace(const Parameter &parameter) = 0;
   [[nodiscard]] virtual std::shared_ptr<const QuerySnapshot> snapshot() const { return {}; }
 };
 

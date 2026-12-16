@@ -1,10 +1,11 @@
-# Optional post-v0.1 native desktop client. The CLI has no Qt dependency.
+# Optional native desktop client. The CLI has no Qt dependency.
 GUI_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(wildcard gui/*.cpp))
 QT_MODULES := Qt6Widgets
 .PHONY: gui
 gui: $(BUILD)/sourcequery-gui
 $(GUI_OBJS): CPPFLAGS += $(NATIVE_CPPFLAGS) $(shell pkg-config --cflags $(QT_MODULES))
 $(GUI_OBJS): CXXFLAGS += -fPIC
+$(GUI_OBJS): | $(GRAMMARS_READY)
 $(BUILD)/sourcequery-gui: $(GUI_OBJS) $(OBJ)/gui/fonts.o $(NATIVE_OBJS) $(GRAMMAR_LIB)
 	$(CXX) $(LDFLAGS) -pthread $^ $(LDLIBS) $(SQLITE_LIBS) $(shell pkg-config --libs $(QT_MODULES)) -o $@
 -include $(GUI_OBJS:.o=.d)
