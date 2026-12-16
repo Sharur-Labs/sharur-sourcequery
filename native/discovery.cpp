@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "parser.hpp"
+#include "source_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,12 @@ constexpr std::size_t parallel_source_bytes = std::size_t{4} * 1024 * 1024;
 constexpr std::array<std::string_view, 10> skipped_directories = {
     ".git",        ".hg",   ".svn", ".venv",        "venv",
     "__pycache__", "build", "dist", "node_modules", "target"};
+
+void check_cancelled(const DiscoveryOptions &options) {
+  if (options.cancelled && options.cancelled()) {
+    throw DiscoveryCancelled();
+  }
+}
 
 void warn(std::ostream &errors, const fs::path &root, const fs::path &path,
           std::string_view reason) {
@@ -46,10 +53,12 @@ bool path_less(std::string_view left, std::string_view right) {
 }
 
 std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors,
-                                      std::vector<std::string> *rule_paths) {
+                                      std::vector<std::string> *rule_paths,
+                                      const DiscoveryOptions &options) {
   std::vector<std::string> paths;
   std::vector<fs::path> pending{root};
   while (!pending.empty()) {
+    check_cancelled(options);
     auto directory = std::move(pending.back());
     pending.pop_back();
     std::error_code error;
@@ -59,6 +68,7 @@ std::vector<std::string> list_sources(const fs::path &root, std::ostream &errors
     }
     const fs::directory_iterator end;
     for (; !error && entries != end; entries.increment(error)) {
+      check_cancelled(options);
       std::error_code status_error;
       const fs::path &path = entries->path();
       const auto status = entries->symlink_status(status_error);
@@ -133,8 +143,10 @@ const char *read_file(const fs::path &path, std::string_view relative, std::stri
 }
 
 void load_rules(const fs::path &root, const std::vector<std::string> &paths,
-                std::vector<Rule> &entries, std::ostream &errors) {
+                std::vector<Rule> &entries, std::ostream &errors,
+                const DiscoveryOptions &options) {
   for (const auto &relative : paths) {
+    check_cancelled(options);
     std::string source;
     if (const auto *reason = read_file(root / relative, relative, source, source.max_size())) {
       warn(errors, root, root / relative, reason);
@@ -152,17 +164,20 @@ void load_rules(const fs::path &root, const std::vector<std::string> &paths,
 } // namespace
 
 std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
-                                 std::vector<Rule> *rules, const SourceObserver &observe) {
+                                 std::vector<Rule> *rules, const SourceObserver &observe,
+                                 const DiscoveryOptions &options) {
+  check_cancelled(options);
   const auto root = fs::canonical(path);
   if (!fs::is_directory(root)) {
     throw std::runtime_error("expected a directory: " + root.generic_string());
   }
 
   std::vector<std::string> rule_paths;
-  auto paths = list_sources(root, errors, rules != nullptr ? &rule_paths : nullptr);
+  auto paths = list_sources(root, errors, rules != nullptr ? &rule_paths : nullptr, options);
+  std::vector<Rule> discovered_rules;
   if (rules != nullptr) {
     std::sort(rule_paths.begin(), rule_paths.end(), path_less);
-    load_rules(root, rule_paths, *rules, errors);
+    load_rules(root, rule_paths, discovered_rules, errors, options);
   }
   // Only the owner of a path writes its output slot. Defer diagnostics until
   // after the workers join so both the index IDs and warnings stay ordered.
@@ -172,6 +187,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
   std::mutex large_source_mutex;
   const auto parse = [&] {
     for (;;) {
+      check_cancelled(options);
       const auto index = next.fetch_add(1, std::memory_order_relaxed);
       if (index >= paths.size()) {
         return;
@@ -183,13 +199,27 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
       auto &relative = paths[index];
       warnings[index] = read_file(root / relative, relative, source,
                                   std::min(max_source_bytes, source.max_size()), &large_source);
+      check_cancelled(options);
       if (warnings[index] == nullptr) {
         if (observe) {
           observe(relative, source);
+          check_cancelled(options);
         }
         auto language = language_for(relative);
+        if (options.cache != nullptr) {
+          if (auto cached = options.cache->load(relative, language, source)) {
+            files[index] = std::move(*cached);
+            continue;
+          }
+        }
         files[index] = parse_file(std::move(relative), source, std::move(language));
         share_argument_source(files[index], source);
+        check_cancelled(options);
+        if (options.cache != nullptr) {
+          const auto &file = files[index];
+          options.cache->store(file, file.argument_source ? std::string_view(*file.argument_source)
+                                                         : std::string_view(source));
+        }
       }
     }
   };
@@ -213,6 +243,7 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
   for (auto &task : tasks) {
     task.get();
   }
+  check_cancelled(options);
   for (std::size_t i = 0; i < warnings.size(); ++i) {
     if (warnings[i] != nullptr) {
       warn(errors, root, root / paths[i], warnings[i]);
@@ -221,6 +252,10 @@ std::vector<SourceFile> discover(const fs::path &path, std::ostream &errors,
   files.erase(std::remove_if(files.begin(), files.end(),
                              [](const auto &file) { return file.path.empty(); }),
               files.end());
+  if (rules != nullptr) {
+    rules->insert(rules->end(), std::make_move_iterator(discovered_rules.begin()),
+                  std::make_move_iterator(discovered_rules.end()));
+  }
   return files;
 }
 } // namespace sq
