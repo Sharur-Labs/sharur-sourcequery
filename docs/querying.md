@@ -250,8 +250,9 @@ value. The last call to `System.out.println` is visible, but the example
 contains no matching implementation to follow.
 
 A call can appear in the call graph without forwarding a parameter.
-For example, `this.reset()` has no explicit arguments. Use `CALLS FROM`
-to see the call and `TRACE` to follow arguments. See the
+If you add `this.reset()` to `greet`, for example, `CALLS FROM 'greet'`
+will show the call. It has no explicit arguments, so the trace of `name`
+will skip it. See the
 [language coverage](#scope-of-the-index) for static resolution limits.
 
 ### Follow calls across files
