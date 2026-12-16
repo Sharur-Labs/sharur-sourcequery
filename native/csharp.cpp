@@ -1,4 +1,5 @@
 #include "csharp.hpp"
+#include "cancellation.hpp"
 #include "extract.hpp"
 #include "uses.hpp"
 
@@ -420,12 +421,15 @@ void extract_csharp(SourceFile &file, TSNode root, std::string_view source) {
   Extractor(source).extract(file, root);
 }
 
-CSharpResolver::CSharpResolver(const std::vector<SourceFile> &files) {
+CSharpResolver::CSharpResolver(const std::vector<SourceFile> &files,
+                               const std::function<bool()> &cancelled) {
   for (const auto &file : files) {
+    detail::check_cancelled(cancelled);
     if (file.language != "csharp") {
       continue;
     }
     for (const auto &function : file.functions) {
+      detail::check_cancelled(cancelled);
       if (!function.scope.empty() && !function.file_local) {
         methods_[{function.scope, function.name}].push_back(&function);
       }
