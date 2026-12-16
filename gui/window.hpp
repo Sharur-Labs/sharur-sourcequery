@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+class QCloseEvent;
 class QComboBox;
 class QLabel;
 class QPushButton;
@@ -34,9 +35,14 @@ public:
 
   void openWorkspace(const QString &path);
 
+protected:
+  void closeEvent(QCloseEvent *event) override;
+
 private:
   void buildUi();
   void chooseFolder();
+  void cancelIndex();
+  void finishIndex();
   void populateFiles();
   void populateFunctions();
   void populateParameters();
@@ -61,10 +67,12 @@ private:
   TraceResult trace_;
   std::vector<const TraceNode *> visibleNodes_;
   bool busy_ = false;
+  std::shared_ptr<IndexCancellation> indexCancellation_;
 
   QLabel *workspaceLabel_ = nullptr;
   QPushButton *openButton_ = nullptr;
   QPushButton *reloadButton_ = nullptr;
+  QPushButton *cancelIndexButton_ = nullptr;
   QTabWidget *workspaceTabs_ = nullptr;
   QueryWorkspace *queryWorkspace_ = nullptr;
   RepositoryExplorer *repository_ = nullptr;

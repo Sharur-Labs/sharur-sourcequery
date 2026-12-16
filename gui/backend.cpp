@@ -77,7 +77,14 @@ class LocalBackend final : public Backend {
   std::uint64_t generation_ = 0;
 
 public:
-  Workspace index(const QString &directory) override {
+  Workspace index(const QString &directory, IndexCancellation *cancellation) override {
+    const auto cancelled = [cancellation] { return cancellation && cancellation->cancelled(); };
+    const auto checkCancelled = [&] {
+      if (cancelled()) {
+        throw DiscoveryCancelled();
+      }
+    };
+    checkCancelled();
     Workspace workspace;
     workspace.root = QDir(directory).canonicalPath();
     if (directory.isEmpty() || workspace.root.isEmpty() || !QDir(workspace.root).exists()) {
@@ -94,12 +101,14 @@ public:
           auto digest = QCryptographicHash::hash(view, QCryptographicHash::Sha256);
           const std::lock_guard lock(digestMutex);
           digests.emplace(path, std::move(digest));
-        });
+        }, DiscoveryOptions{nullptr, cancelled});
+    checkCancelled();
     workspace.files.reserve(sources.size());
     const auto discoveryWarnings = warnings.str();
     workspace.coverage = pack_coverage(sources, static_cast<std::size_t>(
         std::count(discoveryWarnings.begin(), discoveryWarnings.end(), '\n')));
     for (const auto &source : sources) {
+      checkCancelled();
       File file{QString::fromStdString(source.path),
                 QString::fromStdString(source.language),
                 {},
@@ -120,9 +129,15 @@ public:
     }
     workspace.warnings = QString::fromStdString(warnings.str()).trimmed();
     // Only replace a working session after the entire index is available.
+    checkCancelled();
+    // The SQLite build has no cancellation hook. A cancel during it still
+    // prevents the new snapshot from being published.
     auto replacement = std::make_shared<LocalSnapshot>(std::move(sources), std::move(rules));
     {
       const std::lock_guard lock(snapshotMutex_);
+      if (cancellation && !cancellation->tryPublish()) {
+        throw DiscoveryCancelled();
+      }
       active_ = std::move(replacement);
       workspace.generation = ++generation_;
     }

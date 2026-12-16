@@ -651,8 +651,16 @@ Window::Window(std::unique_ptr<Backend> backend, QWidget *parent)
 }
 
 Window::~Window() {
+  if (indexCancellation_) {
+    indexCancellation_->cancel();
+  }
   workerThread_.quit();
   workerThread_.wait();
+}
+
+void Window::closeEvent(QCloseEvent *event) {
+  cancelIndex();
+  QMainWindow::closeEvent(event);
 }
 
 void Window::buildUi() {
@@ -701,6 +709,8 @@ void Window::buildUi() {
   reloadButton_ = button(QStringLiteral("Reload"), QStringLiteral("reloadWorkspace"));
   reloadButton_->setToolTip(QStringLiteral("Refresh the index for the open folder (Ctrl+R)"));
   head->addWidget(reloadButton_);
+  cancelIndexButton_ = button(QStringLiteral("Cancel indexing"), QStringLiteral("cancelIndex"));
+  head->addWidget(cancelIndexButton_);
   main->addWidget(masthead);
 
   workspaceTabs_ = new QTabWidget;
@@ -935,6 +945,7 @@ void Window::buildUi() {
   workspaceTabs_->addTab(repositoryTab, QStringLiteral("Repository"));
   workspaceTabs_->addTab(makeExperiments(workspaceTabs_), QStringLiteral("Experiments"));
   connect(reloadButton_, &QPushButton::clicked, this, reload);
+  connect(cancelIndexButton_, &QPushButton::clicked, this, &Window::cancelIndex);
   auto *reloadShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_R), this);
   connect(reloadShortcut, &QShortcut::activated, this, reload);
   auto *queryShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_K), this);
@@ -1020,11 +1031,12 @@ void Window::openWorkspace(const QString &path) {
   if (busy_ || path.isEmpty()) {
     return;
   }
+  indexCancellation_ = std::make_shared<IndexCancellation>();
   setBusy(true);
   setStatus(QStringLiteral("Indexing %1…").arg(QDir::toNativeSeparators(path)));
-  QMetaObject::invokeMethod(worker_, [this, path] {
+  QMetaObject::invokeMethod(worker_, [this, path, cancellation = indexCancellation_] {
     try {
-      auto workspace = backend_->index(path);
+      auto workspace = backend_->index(path, cancellation.get());
       QMetaObject::invokeMethod(this, [this, workspace = std::move(workspace)]() mutable {
         const bool sameRoot = workspace_.root == workspace.root;
         const auto file = fileBox_->currentText();
@@ -1062,7 +1074,7 @@ void Window::openWorkspace(const QString &path) {
           restore(functionBox_, function);
           restore(parameterBox_, parameter);
         }
-        setBusy(false);
+        finishIndex();
         if (workspace_.files.empty()) {
           setStatus(QStringLiteral("No supported source files found"));
         } else if (!workspace_.warnings.isEmpty()) {
@@ -1074,7 +1086,12 @@ void Window::openWorkspace(const QString &path) {
     } catch (const std::exception &error) {
       const auto message = QString::fromUtf8(error.what());
       QMetaObject::invokeMethod(this, [this, message] {
-        setBusy(false);
+        const bool cancelled = indexCancellation_->cancelled();
+        finishIndex();
+        if (cancelled) {
+          setStatus(QStringLiteral("Indexing cancelled"));
+          return;
+        }
         setStatus(message, true);
         if (workspace_.root.isEmpty()) {
           showTreeMessage(QStringLiteral("Could not open folder"), message, true);
@@ -1082,6 +1099,18 @@ void Window::openWorkspace(const QString &path) {
       }, Qt::QueuedConnection);
     }
   }, Qt::QueuedConnection);
+}
+
+void Window::cancelIndex() {
+  if (indexCancellation_ && indexCancellation_->cancel()) {
+    updateActions();
+    setStatus(QStringLiteral("Cancelling indexing…"));
+  }
+}
+
+void Window::finishIndex() {
+  indexCancellation_.reset();
+  setBusy(false);
 }
 
 void Window::populateFiles() {
@@ -1346,6 +1375,8 @@ void Window::updateActions() {
   const bool canExpand = !visibleNodes_.empty() && !trace_.root.children.empty();
   openButton_->setEnabled(!busy_);
   reloadButton_->setEnabled(!busy_ && !workspace_.root.isEmpty());
+  cancelIndexButton_->setVisible(bool(indexCancellation_));
+  cancelIndexButton_->setEnabled(indexCancellation_ && !indexCancellation_->cancelled());
   treeMessageButton_->setEnabled(!busy_);
   openShortcut_->setEnabled(!busy_);
   fileBox_->setEnabled(!busy_ && fileBox_->count() > 0);
