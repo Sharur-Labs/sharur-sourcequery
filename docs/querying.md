@@ -261,8 +261,10 @@ build/sourcequery examples/forwarding -q "GRAPH CALLS FROM :id HOPS 2 LIMIT 1 JS
 - `--status-json` emits query status records instead of graph rows. A page
   with more results has truncated status and counts as incomplete under
   `--strict`. Leave strict mode off when intentionally paging.
-- The first graph request materializes shared snapshot data. Limiting a page
-  bounds output. It does not constrain index construction or TRACE depth.
+- A single standalone CLI `-q 'GRAPH ...'` reads the parsed snapshot directly.
+  Query packs and interactive sessions share the indexed snapshot. Both paths
+  parse the full checkout. Page limits only bound output and leave TRACE depth
+  unchanged.
 
 ## Follow a named parameter into call arguments
 
