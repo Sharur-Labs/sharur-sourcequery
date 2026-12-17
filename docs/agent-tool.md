@@ -324,6 +324,9 @@ handoffs and cannot establish runtime execution. It has no `LIMIT` or
 
 ## Follow data lineage from source to sink
 
+For a worked example with two sinks and a negative control, see
+[Taint and source-to-sink analysis](#taint-and-source-to-sink-analysis).
+
 Suppose the question is whether the agenda title supplies the card label.
 The source is the `title` parameter of `buildCard` at `agenda.js:4:27`.
 The sink is the receiving `label` parameter of `makeCard` at `board.js:1:26`.
@@ -381,6 +384,147 @@ sequence, start with `BUILTIN = 'LIFECYCLE'` and use `KIND` for events,
 for example `KIND = 'assignment' THEN KIND = 'argument'`. Hops begin at
 zero for this command. Inspect the table for destination evidence and use
 the separate status call for structured labels.
+
+## Taint and source-to-sink analysis
+
+**Question** — Which image in `Gallery` receives `cover`?
+
+- **Source** — The parameter `cover` at `gallery.tsx:1:18`.
+- **Taint** — Track the chosen value through aliases and argument handoffs.
+- **Sinks** — The two JSX `src` bindings. Check each argument separately.
+
+Save the following code as `gallery.tsx` in an empty directory. Set the
+[reference adapter](#reference-adapter) root to that directory. Keep the
+spacing shown here. Lines and UTF-8 byte columns start at one.
+
+```tsx
+function Gallery(cover, badge) {
+  const preview = cover;
+  return <div>
+    <img src={preview} />
+    <img src={badge} />
+  </div>
+}
+```
+
+Send the JSON requests below individually against the same snapshot.
+The output blocks show the v0.4 adapter's `text` value, with selected
+columns for the two lifecycle queries.
+
+### 1. Check coverage
+
+```json
+{"op":"coverage"}
+```
+
+The fixture returned this `coverage` object.
+
+```json
+{"type":"coverage","indexed_files":1,"parse_error_files":0,"discovery_warnings":0,"complete":true}
+```
+
+If `coverage.complete` is false, report incomplete coverage. If a request
+fails, times out or returns truncated output, treat that check as inconclusive.
+
+### 2. List candidate sinks
+
+```json
+{"op":"calls_from","file":"gallery.tsx","caller":"Gallery"}
+```
+
+```text
+path         line  column  caller   callee
+-----------  ----  ------  -------  ------
+gallery.tsx  4     10      Gallery  src
+gallery.tsx  5     10      Gallery  src
+```
+
+### 3. Trace the source to the matching argument
+
+```json
+{"op":"trace_tree","file":"gallery.tsx","caller":"Gallery","parameter":"cover","callee":"src"}
+```
+
+```text
+gallery.tsx:1:1 Gallery(cover)
+   parameter cover at gallery.tsx:1:18
+└─ src ← argument 1: preview [sink]
+   at gallery.tsx:4:10  via preview
+   assigned preview at gallery.tsx:2:9
+   argument at gallery.tsx:4:15
+```
+
+Use the **argument** at `4:15` as the lifecycle destination. The site
+at `4:10` marks the attribute name `src`. The adapter uses `name` for
+the source symbol and `symbol` for the destination symbol.
+
+### 4. Confirm the first image receives the value
+
+```json
+{"op":"lifecycle","file":"gallery.tsx","line":1,"column":18,"name":"cover","target":"gallery.tsx","endline":4,"endcolumn":15,"symbol":"preview"}
+```
+
+```text
+id  parent  kind        symbol   line  column  status            destination
+0   NULL    parameter   cover    1     18      continues         reached
+1   0       assignment  preview  2     9       continues         reached
+2   1       return               3     3       no_linked_caller  reached
+3   1       argument    preview  4     15      destination       reached
+```
+
+Find the row with `status = destination`. Follow its `parent` IDs from
+event 3 to 1 to 0. In source order the path is `cover → preview → src`.
+Event 2 is a sibling of event 3 and does not belong to this path.
+
+### 5. Run the negative control
+
+Keep the source fixed. Change only `endline` and `symbol` to select the
+second image's `badge` argument.
+
+```json
+{"op":"lifecycle","file":"gallery.tsx","line":1,"column":18,"name":"cover","target":"gallery.tsx","endline":5,"endcolumn":15,"symbol":"badge"}
+```
+
+```text
+id  parent  kind        symbol   line  column  status            destination
+0   NULL    parameter   cover    1     18      continues         not observed
+1   0       assignment  preview  2     9       continues         not observed
+2   1       return               3     3       no_linked_caller  not observed
+3   1       argument    preview  4     15      sink              not observed
+```
+
+Both queries returned four rows. Event 3 still points to `preview` at
+`4:15`. Its `sink` status identifies a different endpoint from the requested
+`badge` at `5:15`.
+
+### 6. Report the evidence
+
+Use `destination` for the outcome of the walk and `status` for each event.
+The reference adapter uses a depth of 32.
+
+| `destination` | Agent action |
+| --- | --- |
+| `reached` | Cite the destination row and its parent chain. |
+| `not observed` | Report that no modeled path reached this target within scope. |
+| `limited` | Report an inconclusive result and the traversal limit. |
+| `open` | No target was supplied. Select a destination before reporting reachability. |
+
+An agent can summarize the two walks in this format.
+
+```json
+{
+  "file": "gallery.tsx",
+  "source": "cover@1:18",
+  "depth": 32,
+  "checks": [
+    {"target": "preview@4:15", "destination": "reached", "path_ids": [0, 1, 3]},
+    {"target": "badge@5:15", "destination": "not observed", "negative_control": true}
+  ]
+}
+```
+
+This example tracks possible value flow through the indexed syntax.
+It cannot establish runtime values, trustworthiness or sanitization.
 
 ## Inspect language syntax in v0.4
 
