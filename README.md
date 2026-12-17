@@ -35,7 +35,7 @@ calls. Select a file location in the result to jump to the source.
 TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
 ```
 
-The v0.2 CLI shows where each parameter is declared, where a local alias
+The CLI shows where each parameter is declared, where a local alias
 is assigned and which argument reaches the next function.
 
 ```text
