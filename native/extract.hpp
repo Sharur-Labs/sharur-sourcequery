@@ -87,8 +87,12 @@ inline std::string_view kind(TSNode node) {
   return ts_node_is_null(node) ? std::string_view{} : ts_node_type(node);
 }
 
+inline bool among_kinds(std::string_view type, std::initializer_list<std::string_view> types) {
+  return std::find(types.begin(), types.end(), type) != types.end();
+}
+
 inline bool among(TSNode node, std::initializer_list<std::string_view> types) {
-  return std::find(types.begin(), types.end(), kind(node)) != types.end();
+  return among_kinds(kind(node), types);
 }
 
 inline TSNode child(TSNode node, std::string_view name) {
@@ -188,41 +192,48 @@ inline std::uint32_t exhaustive_if_arms(TSNode node) {
 }
 
 inline std::optional<BranchArm> branch_arm(TSNode parent, TSNode node, TSNode grandparent) {
-  if (among(parent,
-            {"if_statement", "if_expression", "conditional_expression", "ternary_expression"})) {
+  const auto parent_kind = kind(parent);
+  const auto node_kind = kind(node);
+  const bool conditional =
+      among_kinds(parent_kind, {"conditional_expression", "ternary_expression"});
+  if (conditional || among_kinds(parent_kind, {"if_statement", "if_expression"})) {
     if (ts_node_eq(node, child(parent, "consequence"))) {
       return arm(parent, node, "if", exhaustive_if_arms(parent));
     }
-    if (kind(node) == "elif_clause") {
+    if (node_kind == "elif_clause") {
       return arm(parent, node, "elif", exhaustive_if_arms(parent));
     }
-    if (kind(node) == "else_clause" || ts_node_eq(node, child(parent, "alternative"))) {
+    if (node_kind == "else_clause" || ts_node_eq(node, child(parent, "alternative"))) {
       return arm(parent, node, "else", exhaustive_if_arms(parent));
     }
   }
-  if (const auto choices = conditional_values(parent)) {
-    if (ts_node_eq(node, choices->first)) {
-      return arm(parent, node, "if", 2);
-    }
-    if (ts_node_eq(node, choices->second)) {
-      return arm(parent, node, "else", 2);
+  if (conditional) {
+    if (const auto choices = conditional_values(parent)) {
+      if (ts_node_eq(node, choices->first)) {
+        return arm(parent, node, "if", 2);
+      }
+      if (ts_node_eq(node, choices->second)) {
+        return arm(parent, node, "else", 2);
+      }
     }
   }
-  if (among(parent, {"for_statement", "for_in_statement", "for_range_loop", "for_expression",
-                     "while_statement", "while_expression", "do_statement"}) &&
+  if (among_kinds(parent_kind, {"for_statement", "for_in_statement", "for_range_loop",
+                                "for_expression", "while_statement", "while_expression",
+                                "do_statement"}) &&
       ts_node_eq(node, child(parent, "body"))) {
-    return arm(parent, node, kind(parent) == "do_statement" ? "do" : "loop");
+    return arm(parent, node, parent_kind == "do_statement" ? "do" : "loop");
   }
-  if (among(node, {"match_arm", "case_clause", "case_statement", "switch_case", "switch_default",
-                   "expression_case", "type_case", "default_case", "communication_case"})) {
+  if (among_kinds(node_kind, {"match_arm", "case_clause", "case_statement", "switch_case",
+                              "switch_default", "expression_case", "type_case", "default_case",
+                              "communication_case"})) {
     const auto control =
-        among(parent, {"block", "compound_statement", "match_block", "switch_body"})
+        among_kinds(parent_kind, {"block", "compound_statement", "match_block", "switch_body"})
             ? grandparent
             : parent;
     if (among(control,
               {"match_expression", "match_statement", "switch_statement",
                "expression_switch_statement", "type_switch_statement", "select_statement"})) {
-      const auto label = among(node, {"switch_default", "default_case"}) ||
+      const auto label = among_kinds(node_kind, {"switch_default", "default_case"}) ||
                                  kind(ts_node_child(node, 0)) == "default"
                              ? "default"
                              : "case";

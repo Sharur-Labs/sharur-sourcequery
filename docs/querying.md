@@ -445,9 +445,17 @@ dispatch. TRACE also requires the argument to bind to a tracked parameter.
   the receiver for `obj.run(x)` or `ptr->run(x)`. The resolver considers
   implicit calls inside a class, `this->run(x)` and qualified static
   methods, including definitions in a separate source file. It uses
-  declarations to block known overloads and virtual dispatch. It does
-  not expand macros, run the preprocessor, implement full inheritance or
-  infer types for arbitrary expressions such as `auto` receivers.
+  declarations to block known overloads and virtual dispatch.
+- For `auto engine = snapshot(); engine.query(text);`, the resolver can
+  follow a uniquely resolved zero-argument factory with an explicit return
+  type. It looks up the return type at its declaration, including a trailing
+  return type. A call with arguments, a deduced factory return type, or a
+  competing declaration can prevent inference.
+- Named member fields can supply a receiver type, as in `panel.writer.save(x)`
+  and `this->writer_->save(x)`. Each step needs a visible declaration and
+  matching value or pointer access. Shadowed fields, arrays, smart pointers,
+  indirect calls and incomplete inheritance information can stop lookup.
+  The resolver does not expand macros or implement full C++ type deduction.
 - Python can follow `self.paint(x)` inside a simple module-level class.
   The implicit receiver supplies the first parameter. Known subclasses,
   decorators, rebinding and other signs of dynamic dispatch can prevent

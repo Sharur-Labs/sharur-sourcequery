@@ -89,6 +89,34 @@ CppResolver::CppResolver(const std::vector<SourceFile> &files,
       local.owners.try_emplace(owner);
       add_scope(local.scopes, owner);
     }
+    for (const auto &entry : file.cpp_return_blocked_factories) {
+      detail::check_cancelled(cancelled);
+      const std::string_view name = entry;
+      const auto separator = name.rfind("::");
+      if (separator == std::string_view::npos) {
+        continue;
+      }
+      const auto scope = name.substr(0, separator);
+      const auto imported = name.substr(separator + 2);
+      if (imported.empty()) {
+        local.imports_names.insert(scope);
+      } else {
+        auto &owners = local.owners.count(scope) ? local.owners : shared_.owners;
+        const auto owner = owners.find(scope);
+        if (owner != owners.end() && (file_classes.count(scope) || local.owners.count(scope))) {
+          owner->second.using_members.insert(imported);
+        }
+      }
+    }
+    for (const auto &field : file.cpp_fields) {
+      detail::check_cancelled(cancelled);
+      auto &owners = (field.file_local ? local : shared_).owners;
+      auto &fields = owners[field.owner].fields;
+      const auto inserted = fields.try_emplace(field.name, Field{&field, &file});
+      if (!inserted.second) {
+        inserted.first->second.declaration = nullptr;
+      }
+    }
     const auto add_method = [&](std::string_view entry) -> Method * {
       detail::check_cancelled(cancelled);
       const auto separator = entry.rfind("::");
@@ -112,6 +140,9 @@ CppResolver::CppResolver(const std::vector<SourceFile> &files,
       add_method(declared);
     }
     for (const auto &blocked : file.cpp_blocked_members) {
+      if (blocked.size() >= 2 && blocked.compare(blocked.size() - 2, 2, "::") == 0) {
+        aliases_.insert(std::string_view(blocked).substr(0, blocked.size() - 2));
+      }
       if (auto *method = add_method(blocked)) {
         method->blocked = true;
       }
@@ -153,9 +184,14 @@ CppResolver::CppResolver(const std::vector<SourceFile> &files,
 
   // Only after all headers have contributed their declarations can we tell
   // whether a method overrides a virtual base without spelling "override".
+  struct Base {
+    Owner *owner;
+    std::string_view name;
+  };
   struct Bases {
-    std::vector<Owner *> direct;
+    std::vector<Base> direct;
     bool final_class = false;
+    bool unknown = false;
   };
   std::map<Owner *, Bases> bases;
   for (const auto &file : files) {
@@ -171,27 +207,40 @@ CppResolver::CppResolver(const std::vector<SourceFile> &files,
       if (derived == owners.end()) {
         continue;
       }
-      const auto name = qualify(file, parent_scope(edge.owner), edge.base);
       auto &parents = bases[&derived->second];
       parents.final_class = edge.final_class;
-      for (auto *scope : {&local, &shared_.owners}) {
-        const auto base = scope->find(name);
-        if (base != scope->end()) {
-          parents.direct.push_back(&base->second);
+      if (edge.base.empty()) {
+        parents.unknown = true;
+        continue;
+      }
+      const auto scope = parent_scope(edge.owner);
+      const auto name = qualify(file, scope, edge.base);
+      parents.unknown = parents.unknown || typed_owner(file, scope, edge.base) != name ||
+                        (edge.base.compare(0, 2, "::") != 0 &&
+                         (local_owner(file, scope) != nullptr || shared_owner(scope) != nullptr));
+      const auto previous = parents.direct.size();
+      for (auto *owners : {&local, &shared_.owners}) {
+        const auto base = owners->find(name);
+        if (base != owners->end()) {
+          parents.direct.push_back({&base->second, base->first});
+          parents.unknown = parents.unknown || base->second.blocked;
         }
       }
+      parents.unknown = parents.unknown || parents.direct.size() != previous + 1;
     }
   }
   for (const auto &[derived, parents] : bases) {
+    bool unknown = parents.unknown;
     auto pending = parents.direct;
     std::set<Owner *> visited{derived};
     while (!pending.empty()) {
       detail::check_cancelled(cancelled);
-      auto *base = pending.back();
+      const auto [base, name] = pending.back();
       pending.pop_back();
       if (!visited.insert(base).second) {
         continue;
       }
+      derived->ancestor_scopes.push_back(name);
       for (const auto &[name, inherited] : base->methods) {
         // An inherited declaration hides an unrelated free function.
         // Do not guess which base implementation would be selected.
@@ -201,9 +250,12 @@ CppResolver::CppResolver(const std::vector<SourceFile> &files,
         }
       }
       if (const auto *more = lookup(bases, base)) {
+        unknown = unknown || more->unknown;
         pending.insert(pending.end(), more->direct.begin(), more->direct.end());
       }
     }
+    derived->unknown_bases = unknown;
+    derived->final_class = parents.final_class;
   }
 }
 
@@ -223,6 +275,20 @@ bool CppResolver::is_member(const SourceFile &source, const Function &function) 
           shared_owner(function.scope) != nullptr);
 }
 
+bool CppResolver::imports_names(const SourceFile &source, std::string_view scope) const {
+  const auto *symbols = lookup(local_, &source);
+  if (symbols == nullptr || symbols->imports_names.empty()) {
+    return false;
+  }
+  while (symbols->imports_names.count(scope) == 0) {
+    if (scope.empty()) {
+      return false;
+    }
+    scope = parent_scope(scope);
+  }
+  return true;
+}
+
 std::string CppResolver::qualify(const SourceFile &source, std::string_view scope,
                                  std::string_view name) const {
   if (name.substr(0, 2) == "::") {
@@ -240,6 +306,57 @@ std::string CppResolver::qualify(const SourceFile &source, std::string_view scop
     scope = parent_scope(scope);
   }
   return join(scope, name);
+}
+
+std::string CppResolver::typed_owner(const SourceFile &source, std::string_view scope,
+                                    std::string_view type) const {
+  const auto name = qualified_name(type);
+  if (name.empty()) {
+    return {};
+  }
+  const auto *local = lookup(local_, &source);
+  const std::string_view parts = name;
+  const bool global = parts.substr(0, 2) == "::";
+  const auto relative = global ? parts.substr(2) : parts;
+  const auto head = relative.substr(0, relative.find("::"));
+  const auto inherited_type = [&](const Owner *owner) {
+    return owner != nullptr &&
+           (owner->unknown_bases ||
+            std::any_of(owner->ancestor_scopes.begin(), owner->ancestor_scopes.end(),
+                        [&](std::string_view base) {
+                          const auto prefix = join(base, head);
+                          return aliases_.count(prefix) != 0 ||
+                                 shared_.scopes.count(prefix) != 0 ||
+                                 (local != nullptr && local->scopes.count(prefix) != 0);
+                        }));
+  };
+  if (global) {
+    scope = {};
+  }
+  if (!global && imports_names(source, scope)) {
+    return {};
+  }
+  while (!scope.empty()) {
+    const auto prefix = join(scope, head);
+    if (aliases_.count(prefix) != 0) {
+      return {};
+    }
+    if (shared_.scopes.count(prefix) != 0 ||
+        (local != nullptr && local->scopes.count(prefix) != 0)) {
+      break;
+    }
+    if (inherited_type(local_owner(source, scope)) || inherited_type(shared_owner(scope))) {
+      return {}; // A base can supply a type that hides the outer declaration.
+    }
+    scope = parent_scope(scope);
+  }
+  auto owner = join(scope, relative);
+  for (std::string_view path = owner; !path.empty(); path = parent_scope(path)) {
+    if (aliases_.count(path) != 0) {
+      return {};
+    }
+  }
+  return owner;
 }
 
 std::optional<CallResolution> CppResolver::select(const SourceFile &source,
@@ -281,10 +398,80 @@ std::optional<CallResolution> CppResolver::select(const SourceFile &source,
   return CallResolution{target, "resolved"};
 }
 
+CallResolution CppResolver::resolve_typed(const SourceFile &call_source,
+                                          const SourceFile &type_source,
+                                          std::string_view scope, std::string_view type,
+                                          std::string_view member) const {
+  const auto owner = typed_owner(type_source, scope, type);
+  if (owner.empty() || !identifier(member)) {
+    return unsupported;
+  }
+  const auto *local = local_owner(type_source, owner);
+  const auto *shared = shared_owner(owner);
+  const auto unproven = [member](const Owner *info) {
+    return info != nullptr && ((info->unknown_bases && !info->final_class) ||
+                               info->using_members.count(member) != 0);
+  };
+  if ((local != nullptr && &type_source != &call_source) || unproven(local) || unproven(shared)) {
+    return unsupported;
+  }
+  return select(type_source, owner, member, false, false).value_or(CallResolution{});
+}
+
+CallResolution CppResolver::resolve_field(const SourceFile &source, const Function &caller,
+                                          const CppFieldReceiver &receiver,
+                                          std::string_view member, bool in_member,
+                                          bool static_caller) const {
+  if (receiver.fields.empty() || !identifier(member)) {
+    return unsupported;
+  }
+  const SourceFile *declaration_source = &source;
+  std::string owner;
+  if (receiver.type == "this") {
+    if (!in_member || static_caller || !receiver.fields.front().pointer) {
+      return unsupported;
+    }
+    owner = caller.scope;
+  } else {
+    owner = typed_owner(source, caller.scope, receiver.type);
+  }
+  for (std::size_t index = 0; index < receiver.fields.size(); ++index) {
+    const auto *local = local_owner(*declaration_source, owner);
+    const auto *shared = shared_owner(owner);
+    if (local != nullptr && shared != nullptr) {
+      return ambiguous;
+    }
+    const auto *info = local == nullptr ? shared : local;
+    if (info == nullptr || info->blocked ||
+        (local != nullptr && declaration_source != &source)) {
+      return unsupported;
+    }
+    const auto *field = lookup(info->fields, receiver.fields[index].name);
+    if (field == nullptr) {
+      return unsupported;
+    }
+    if (field->declaration == nullptr) {
+      return ambiguous;
+    }
+    declaration_source = field->source;
+    const auto &declared = *field->declaration;
+    const bool pointer = index + 1 == receiver.fields.size() ? receiver.pointer
+                                                            : receiver.fields[index + 1].pointer;
+    if (declared.pointer != pointer) {
+      return unsupported;
+    }
+    if (index + 1 == receiver.fields.size()) {
+      return resolve_typed(source, *declaration_source, declared.owner, declared.type, member);
+    }
+    owner = typed_owner(*declaration_source, declared.owner, declared.type);
+  }
+  return unsupported;
+}
+
 std::optional<CallResolution> CppResolver::resolve(const SourceFile &source,
                                                   const Function &caller,
                                                   const Call &call) const {
-  if (call.receiver == 0 && !call.supported) {
+  if (call.receiver == 0 && call.cpp_field_receiver == 0 && !call.supported) {
     return unsupported;
   }
   const std::string_view canonical =
@@ -293,14 +480,23 @@ std::optional<CallResolution> CppResolver::resolve(const SourceFile &source,
           : std::string_view{};
   const bool in_member = (caller.member || caller.eligible) && is_member(source, caller);
   bool static_caller = caller.static_member;
+  bool possible_static_caller = caller.static_member;
   if (in_member && !static_caller) {
     const auto *owner = local_owner(source, caller.scope);
     if (owner == nullptr) {
       owner = shared_owner(caller.scope);
     }
     const auto *method = owner == nullptr ? nullptr : lookup(owner->methods, caller.name);
+    possible_static_caller = method != nullptr && method->static_member;
     static_caller = method != nullptr && !method->ambiguous && !method->blocked &&
                     method->static_member;
+  }
+  if (call.cpp_field_receiver != 0) {
+    if (call.cpp_field_receiver > source.cpp_field_receivers.size()) {
+      return unsupported;
+    }
+    return resolve_field(source, caller, source.cpp_field_receivers[call.cpp_field_receiver - 1],
+                         canonical, in_member, possible_static_caller);
   }
   if (call.receiver != 0) {
     if (call.receiver > source.receiver_types.size()) {

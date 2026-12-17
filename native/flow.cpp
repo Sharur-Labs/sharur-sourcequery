@@ -336,6 +336,13 @@ public:
       detail::check_cancelled(cancelled);
       if (ecmascript(file.language)) {
         files_.emplace(repository_path(file.path), &file);
+      } else if (file.language == "cpp") {
+        for (const auto &name : file.cpp_return_blocked_factories) {
+          detail::check_cancelled(cancelled);
+          if (!name.empty() && name.back() != ':') {
+            cpp_prototypes_.insert(name);
+          }
+        }
       } else if (file.language == "rust") {
         const fs::path path(repository_path(file.path));
         if (rust_crate_root(path)) {
@@ -380,6 +387,15 @@ public:
 
   [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
+    if (source.language == "cpp" && call.cpp_receiver_initializer) {
+      return resolve_factory_receiver(source, caller, call);
+    }
+    return resolve_direct(source, caller, call);
+  }
+
+private:
+  [[nodiscard]] CallResolution resolve_direct(const SourceFile &source, const Function &caller,
+                                               const Call &call) const {
     if (source.language == "cpp") {
       const bool template_id = call.cpp_name != 0 && call.callee.find('<') != std::string::npos;
       if (auto method = cpp_.resolve(source, caller, call)) {
@@ -464,7 +480,58 @@ public:
     return unsupported;
   }
 
-private:
+  // An auto binding stores the initializer's exact byte range. Look it up
+  // among the enclosing function's source-ordered calls, even in argument-only
+  // queries that skip the zero-argument factory when visiting links.
+  [[nodiscard]] CallResolution resolve_factory_receiver(const SourceFile &source,
+                                                        const Function &caller,
+                                                        const Call &call) const {
+    const auto site = *call.cpp_receiver_initializer;
+    if (site.end_offset > call.offset || call.cpp_name == 0 ||
+        call.cpp_name > source.cpp_call_names.size()) {
+      return unsupported;
+    }
+    auto factory = std::lower_bound(caller.calls.begin(), caller.calls.end(), site.offset,
+                                    [](const Call &item, ByteOffset start) {
+                                      return item.offset < start;
+                                    });
+    for (; factory != caller.calls.end() && factory->offset == site.offset; ++factory) {
+      if (factory->end_offset == site.end_offset) {
+        break;
+      }
+    }
+    // Limit this proof to direct, zero-argument factories. No recursive
+    // deduction or argument-dependent lookup is needed for these calls.
+    if (factory == caller.calls.end() || factory->offset != site.offset ||
+        factory->cpp_receiver_initializer || !factory->arguments.empty() ||
+        (factory->callee.compare(0, 2, "::") != 0 && cpp_.imports_names(source, caller.scope))) {
+      return unsupported;
+    }
+    auto [entry, added] = cpp_initializers_.try_emplace(&*factory);
+    if (added) {
+      entry->second = resolve_direct(source, caller, *factory);
+    }
+    const auto &target = entry->second;
+    if (!target.function) {
+      return unsupported;
+    }
+    const auto owner = cpp_factories_.find(target.function);
+    const auto &result = target.function->cpp_return_type;
+    if (owner == cpp_factories_.end() || result.pointer != call.cpp_receiver_pointer) {
+      return unsupported;
+    }
+    // Resolve a relative return type where the factory declared it. The
+    // caller can have an entirely different class with the same spelling.
+    const auto &file = *owner->second;
+    if (&source == &file && !cpp_.is_member(file, *target.function) &&
+        std::tie(target.function->line, target.function->column) >
+            std::tie(factory->line, factory->column)) {
+      return unsupported;
+    }
+    return cpp_.resolve_typed(source, file, result.scope, file.receiver_types[result.owner - 1],
+                              source.cpp_call_names[call.cpp_name - 1]);
+  }
+
   using Symbols = std::pair<std::string_view, std::string>;
   using Member = std::tuple<std::string_view, std::string_view, std::string_view>;
   using Shared = std::tuple<std::string, std::string, std::string>;
@@ -509,7 +576,17 @@ private:
         add_candidate(script_members_[{file.path, function.scope, function.name}], &function);
         continue;
       }
-      if (!function.eligible || (file.language == "cpp" && cpp_.is_member(file, function))) {
+      const bool cpp_method = file.language == "cpp" && cpp_.is_member(file, function);
+      const auto type = function.cpp_return_type.owner;
+      if (file.language == "cpp" && type != 0 && type <= file.receiver_types.size() &&
+          !function.cpp_template) {
+        const auto name = function.scope.empty() ? function.name
+                                                 : function.scope + "::" + function.name;
+        if (cpp_method || !cpp_prototypes_.count(name)) {
+          cpp_factories_.emplace(&function, &file);
+        }
+      }
+      if (!function.eligible || cpp_method) {
         continue;
       }
       if (file.language == "ruby") {
@@ -847,6 +924,9 @@ private:
   }
 
   CppResolver cpp_;
+  std::set<std::string_view> cpp_prototypes_;
+  std::unordered_map<const Function *, const SourceFile *> cpp_factories_;
+  mutable std::unordered_map<const Call *, CallResolution> cpp_initializers_;
   JavaResolver java_;
   CSharpResolver csharp_;
   std::map<std::string, const SourceFile *> files_;

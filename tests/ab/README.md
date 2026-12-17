@@ -75,3 +75,18 @@ across paged graph results. Review gains, losses and changed targets
 separately. The control project checks expected edges and deliberately
 unresolved calls. A corpus gain alone is no measure of precision. Omit
 `--expect-baseline` for a different snapshot or baseline CLI.
+
+### Compare factory and field receivers
+
+To evaluate receiver inference against the first static resolver, use the
+same frozen `ccc20f9` project with a baseline CLI built from `4986487`.
+
+```sh
+python3 tests/ab/static_resolution.py /path/to/4986487 /path/to/candidate "$snapshot" \
+  --expect-baseline 4481 18889 --controls cpp-receivers --sample 200
+```
+
+This mode checks calls on factory results and field paths, including
+pointer access, local shadowing, ambiguous overloads and virtual methods.
+Review the newly linked locations against the source even when all
+controlled cases pass.
