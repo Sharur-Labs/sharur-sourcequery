@@ -45,7 +45,7 @@ must match the same row.
 
 | Condition | Meaning |
 | --- | --- |
-| `BUILTIN = 'TRACE'` | Selects a command. The other values are `'LIFECYCLE'`, `'LOCATE'`, `'CALLS TO'`, `'CALLS FROM'` and `'DEFINITIONS'`. |
+| `BUILTIN = 'TRACE'` | Selects a command. The other values are `'LIFECYCLE'`, `'LOCATE'`, `'CALLS TO'`, `'CALLS FROM'`, `'ARITHMETIC'` and `'DEFINITIONS'`. |
 | `HOP = 2` | Counts handoffs in TRACE from 1 and events in LIFECYCLE from 0. Also accepts `>=` or `<=` with a non-negative integer. |
 | `FANOUT >= 2` | Counts the outgoing argument edges from the same parent in the selected TRACE tree, including the current handoff. The `TO` filter can reduce this count. Also accepts `=` or `<=` with a non-negative integer. |
 | `STATUS = 'terminal'` | Matches the status reported on a TRACE or LIFECYCLE row. |
@@ -55,6 +55,8 @@ must match the same row.
 | `DEFINITION = 'greet'` | Matches an exact function name on a DEFINITIONS row. |
 | `PATH = 'agenda.js'` | Matches the exact repository-relative source path of the current row for any supported command. |
 | `KIND = 'assignment'` | Matches the `kind` column on a LIFECYCLE row, for example `'parameter'`, `'argument'`, `'assignment'` or `'return'`. |
+| `ARITHMETIC = 'operator'` | Matches a Rust binary operator on an ARITHMETIC row. Method families are `'checked'`, `'saturating'` and `'wrapping'`. |
+| `OPERATION = '+'` | Matches the exact binary operator (`+`, `-`, `*`) or method name such as `'checked_add'` on an ARITHMETIC row. |
 | `INPUT = 'title'` | Matches a named formal parameter on TRACE, parameter-use LOCATE and LIFECYCLE parameter rows. Available in rules with a single condition group. |
 
 A field that is absent from a result row cannot meet a condition. Rules only
@@ -87,6 +89,11 @@ RULE 'agenda-card-inputs'
 
 The short forms `CALL TO` and `CALL FROM` trigger the same rules as
 `CALLS TO` and `CALLS FROM`.
+
+Use `ARITHMETIC [FILE value] [LIMIT n]` to list Rust arithmetic sites
+and apply [operation labels](agent-tool.md#label-rust-operations).
+Method families match the spelling of a dot call, independent of type.
+Python exposes matches in `Index.query("ARITHMETIC").labels`.
 
 ## Label a sequence of connected rows
 

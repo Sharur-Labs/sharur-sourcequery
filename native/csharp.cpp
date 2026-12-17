@@ -237,6 +237,22 @@ private:
     return names;
   }
 
+  // Keep the spelling of direct enum arguments, including any namespace.
+  // Do not borrow an enum from a nested invocation or from string contents.
+  [[nodiscard]] std::string_view string_comparison(TSNode value) const {
+    while (kind(value) == "parenthesized_expression") {
+      value = expression_child(value);
+    }
+    if (kind(value) != "member_access_expression" || kind(child(value, "name")) != "identifier") {
+      return {};
+    }
+    auto type = child(value, "expression");
+    if (among(type, {"member_access_expression", "qualified_name", "alias_qualified_name"})) {
+      type = child(type, "name");
+    }
+    return name(type) == "StringComparison" ? text(value) : std::string_view{};
+  }
+
   void collect_call(Function &function, TSNode node, const Nodes &ancestors,
                     const Values &values) const {
     const bool constructor = kind(node) == "object_creation_expression";
@@ -271,6 +287,12 @@ private:
       }
       const auto keyword = child(arg, "name");
       const auto value = expression_child(arg, keyword);
+      if (const auto comparison = string_comparison(value); !comparison.empty()) {
+        if (!call.string_comparison.empty()) {
+          call.string_comparison += ", ";
+        }
+        call.string_comparison += comparison;
+      }
       const bool is_out = has_token(arg, "out");
       auto &argument = call.arguments.emplace_back(
           Argument{std::string(text(arg)), ++position, line(arg), column(arg), start(arg),

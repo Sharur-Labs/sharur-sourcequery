@@ -84,6 +84,38 @@ WHERE calls.callee = 'render'
   fs::path directory_, root_, cache_directory_;
 };
 
+TEST_F(IncrementalDiscovery, SyntaxTablesAndModuleCallsSurviveCacheReads) {
+  write("view.tsx", "function v(k) {const o = new Map(); return <a href={location.href} {...o[k]}/>;}");
+  write("service.py", "import importlib\nm = importlib.import_module('core')\n"
+                      "@observe\ndef f(x=Depends(load)):\n    return getattr(m,x)\n");
+  write("a.rs", "static V: u32 = unsafe { transmute(1) }; fn add(x: i32) -> i32 { x + 1 }");
+  write("a.go", "package a\nimport p \"path\"\nfunc f(s string){go func(){p.Clean(s)}(); p.Clean(s[:])}");
+  write("a.cpp", "#ifdef ENABLE\nint *f(int *p) { int *q = p + 1; use(q); return q; }\n#endif\n");
+  write("App.cs", "[Service] class App { void F(string s){s.Equals(s, StringComparison.Ordinal);} }");
+  write("control.rb", "class C\n before_action :show, only: [:home]\nend\nobj.send(:go, **opts)\n");
+  sq::SourceCache cache(cache_directory_, fs::canonical(root_));
+  std::ostringstream diagnostics;
+  sq::QueryEngine cold(sq::discover(root_, diagnostics, nullptr, {}, {&cache, {}}));
+  sq::QueryEngine warm(sq::discover(root_, diagnostics, nullptr, {}, {&cache, {}}));
+  EXPECT_TRUE(diagnostics.str().empty()) << diagnostics.str();
+  for (const auto *table : {"functions", "calls", "arguments", "parameters", "assignments",
+                            "python_defaults", "python_decorators", "annotations", "bracket_sites",
+                            "property_reads", "jsx_bindings", "go_slices", "go_spawns",
+                            "controller_macros", "rust_arithmetic", "rust_blocks", "expressions"}) {
+    SCOPED_TRACE(table);
+    const auto sql = "SELECT * FROM " + std::string(table) + " ORDER BY id";
+    const auto rows = cold.query(sql).rows;
+    EXPECT_FALSE(rows.empty());
+    EXPECT_EQ(rows, warm.query(sql).rows);
+  }
+  const auto sites = warm.query(
+      "SELECT callee FROM calls JOIN functions ON function_id=functions.id "
+      "WHERE (name='<module>' AND dispatch_kind<>'') OR "
+      "(name='<initializer>' AND calls.in_unsafe AND boundary_sink) ORDER BY callee");
+  EXPECT_EQ(sites.rows, (std::vector<std::vector<sq::Value>>{
+                            {"importlib.import_module"}, {"obj.send"}, {"transmute"}}));
+}
+
 TEST_F(IncrementalDiscovery, RefreshMatchesACleanIndexAfterEditsAddsRenamesAndRemovals) {
   const auto source = write_caller("render");
   write("render.js", "export function render(message) { return message; }\n");

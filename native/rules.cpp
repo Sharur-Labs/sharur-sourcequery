@@ -119,13 +119,14 @@ private:
   }
 
   Builtin read_builtin() {
-    constexpr std::array<std::pair<std::string_view, Builtin>, 6> builtins{{
+    constexpr std::array<std::pair<std::string_view, Builtin>, 7> builtins{{
         {"TRACE", Builtin::trace},
         {"LIFECYCLE", Builtin::lifecycle},
         {"LOCATE", Builtin::locate},
         {"CALLS TO", Builtin::calls_to},
         {"CALLS FROM", Builtin::calls_from},
         {"DEFINITIONS", Builtin::definitions},
+        {"ARITHMETIC", Builtin::arithmetic},
     }};
     const auto token = lexer_.next();
     if (token.kind == Kind::text) {
@@ -136,8 +137,8 @@ private:
         }
       }
     }
-    fail(token.offset, "expected 'TRACE', 'LIFECYCLE', 'LOCATE', 'CALLS TO', 'CALLS FROM' or "
-                       "'DEFINITIONS'");
+    fail(token.offset, "expected 'TRACE', 'LIFECYCLE', 'LOCATE', 'CALLS TO', 'CALLS FROM', "
+                       "'DEFINITIONS' or 'ARITHMETIC'");
   }
 
   bool read_boolean() {
@@ -160,6 +161,9 @@ private:
 
   void check_fields(const RuleStep &step, std::optional<Builtin> builtin,
                     std::size_t offset) const {
+    if ((step.arithmetic || step.operation) && builtin && *builtin != Builtin::arithmetic) {
+      fail(offset, "ARITHMETIC and OPERATION require the ARITHMETIC builtin");
+    }
     if (step.kind && builtin && *builtin != Builtin::lifecycle) {
       fail(offset, "KIND requires the LIFECYCLE builtin");
     }
@@ -192,13 +196,15 @@ private:
       step.crosses_module = read_boolean();
       return;
     }
-    constexpr std::array<std::pair<std::string_view, std::optional<std::string> RuleStep::*>, 7>
+    constexpr std::array<std::pair<std::string_view, std::optional<std::string> RuleStep::*>, 9>
         text_fields{{{"STATUS", &RuleStep::status},
                      {"DEFINITION", &RuleStep::definition},
                      {"FUNCTION", &RuleStep::function},
                      {"CALLEE", &RuleStep::callee},
                      {"KIND", &RuleStep::kind},
                      {"INPUT", &RuleStep::input},
+                     {"ARITHMETIC", &RuleStep::arithmetic},
+                     {"OPERATION", &RuleStep::operation},
                      {"PATH", &RuleStep::path}}};
     for (const auto &[name, member] : text_fields) {
       if (keyword(field, name)) {
@@ -212,7 +218,7 @@ private:
       }
     }
     fail(field.offset, "expected BUILTIN, HOP, FANOUT, STATUS, CROSSES_MODULE, DEFINITION, "
-                       "FUNCTION, CALLEE, KIND, INPUT or PATH");
+                       "FUNCTION, CALLEE, KIND, INPUT, ARITHMETIC, OPERATION or PATH");
   }
 
   void require_equal() {
@@ -260,6 +266,10 @@ bool rule_matches(const RuleStep &step, const RuleFacts &facts) {
          (!step.kind || (facts.builtin == Builtin::lifecycle && *step.kind == facts.kind)) &&
          (!step.input || (accepts_input(facts.builtin) && !facts.input.empty() &&
                           (*step.input == "*" || *step.input == facts.input))) &&
+         (!step.arithmetic || (facts.builtin == Builtin::arithmetic &&
+                               *step.arithmetic == facts.arithmetic)) &&
+         (!step.operation || (facts.builtin == Builtin::arithmetic &&
+                              *step.operation == facts.operation)) &&
          (!step.path || *step.path == facts.path);
 }
 

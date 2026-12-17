@@ -136,7 +136,7 @@ origin AS (
     SELECT parameter.id, file.path, definition.name AS function_name,
            definition.line, definition.column, parameter.name AS parameter_name,
            parameter.position, parameter.line AS parameter_line,
-           parameter.column AS parameter_column)sql";
+           parameter.column AS parameter_column, parameter.preprocessor)sql";
   sql += origin;
   if (scope_function) {
     sql += " AND definition.name = :function_name";
@@ -262,11 +262,12 @@ SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_func
            ELSE 'resolved'
        END AS status,
        walk.breadcrumbs,
+       step_call.preprocessor, origin.preprocessor AS origin_preprocessor,
+       target.preprocessor AS target_preprocessor,
+       coalesce(use.preprocessor, aliases.preprocessor) AS assignment_preprocessor,
        origin.id, origin.line, origin.column, step_call.column, walk.argument_path, walk.parent_chain,
        origin.parameter_line, origin.parameter_column, argument.line, argument.column, target.column,
-       CASE WHEN use.rowid IS NOT NULL THEN use.positions WHEN edge.via <> '' THEN (
-           SELECT positions FROM _trace_alias_sites WHERE flow_id = edge.rowid
-       ) END
+       coalesce(use.positions, aliases.positions)
 FROM walk
 CROSS JOIN arguments AS argument ON argument.id = walk.argument_id
 CROSS JOIN calls AS step_call ON step_call.id = argument.call_id
@@ -278,6 +279,7 @@ CROSS JOIN files AS step_file ON step_file.id = step_definition.file_id
 LEFT JOIN _flow_edges AS edge INDEXED BY flows_by_parameter
     ON walk.result_use IS NULL AND edge.parameter_id = walk.parameter_id
        AND edge.argument_id = walk.argument_id
+LEFT JOIN _trace_alias_sites AS aliases ON edge.via <> '' AND aliases.flow_id = edge.rowid
 LEFT JOIN _result_uses AS use ON use.rowid = walk.result_use
 CROSS JOIN argument_links AS link ON link.argument_id = walk.argument_id
 LEFT JOIN parameters AS target ON target.id = link.target_parameter_id
@@ -645,10 +647,13 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
     return compile_overview(lexer, parameters);
   }
 
+  const bool arithmetic = keyword(first, "ARITHMETIC");
   const bool definitions = keyword(first, "DEFINITIONS");
   std::string_view command = "DEFINITIONS";
   bool calls_from = false;
-  if (!definitions) {
+  if (arithmetic) {
+    command = "ARITHMETIC";
+  } else if (!definitions) {
     if (!keyword(first, "CALLS") && !keyword(first, "CALL")) {
       return std::nullopt;
     }
@@ -660,7 +665,10 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
     command = calls_from ? "CALLS FROM" : "CALLS TO";
   }
 
-  Bindings bindings{{"name", read_text(lexer.next(), parameters, command)}};
+  Bindings bindings;
+  if (!arithmetic) {
+    bindings.emplace("name", read_text(lexer.next(), parameters, command));
+  }
   auto token = lexer.next();
   if (keyword(token, "FILE")) {
     bindings.emplace("path", read_navigation_path(lexer.next(), parameters, command));
@@ -673,7 +681,24 @@ std::optional<TraceQuery> compile_navigation(std::string_view input, const Bindi
     token = lexer.next();
   }
   if (!at_statement_end(lexer, token)) {
-    throw QueryError("Expected " + std::string(command) + " value [FILE value] [LIMIT n].");
+    throw QueryError("Expected " + std::string(command) + (arithmetic ? "" : " value") +
+                     " [FILE value] [LIMIT n].");
+  }
+  if (arithmetic) {
+    std::string sql = R"sql(
+SELECT file.path, site.line, site.column, definition.name AS function_name,
+       site.kind, site.operation, site.expression
+FROM rust_arithmetic AS site
+JOIN files AS file ON file.id = site.file_id
+LEFT JOIN functions AS definition ON definition.id = site.function_id)sql";
+    if (bindings.count("path")) {
+      sql += " WHERE file.path = :path";
+    }
+    sql += " ORDER BY file.path, site.line, site.column";
+    if (bindings.count("limit")) {
+      sql += " LIMIT :limit";
+    }
+    return TraceQuery{std::move(sql), std::move(bindings), Builtin::arithmetic};
   }
 
   const auto &lookup = definitions ? definitions_lookup

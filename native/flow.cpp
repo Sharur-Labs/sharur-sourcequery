@@ -403,6 +403,11 @@ public:
 
   [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
+    // JSX attributes consume their expression without dispatching a function.
+    // Rust boundary labels describe real calls, which keep normal resolution.
+    if (call.boundary_sink && (source.language == "javascript" || source.language == "tsx")) {
+      return {nullptr, "sink"};
+    }
     if (source.language == "cpp" && call.cpp_receiver_initializer) {
       return resolve_factory_receiver(source, caller, call);
     }

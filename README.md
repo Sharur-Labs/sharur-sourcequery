@@ -6,7 +6,14 @@ arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
 C++, Rust, Go, [Java](docs/languages/java.md), [C#](docs/languages/csharp.md)
 and [Ruby, including Rails application code](docs/languages/rails.md).
 
-## v0.3 development
+## v0.4 development
+
+The [agent guide](docs/agent-tool.md#inspect-language-syntax-in-v04) lists the
+new language tables, direct property anchors for LIFECYCLE, and Rust
+arithmetic predicates for `*.sq` rules. The CLI, query packs, WebAssembly
+build and [Python bindings](docs/python.md) share the same native index.
+
+## v0.3 workspace
 
 The optional [Qt desktop workspace](gui/README.md) adds a repository tree,
 a [zoomable code map](gui/README.md#code-map) and source previews.

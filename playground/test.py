@@ -48,6 +48,17 @@ def exercise(browser):
     ready()
     expect(output).to_contain_text("via message")
 
+    # Check the bundled engine after editing a file in the offline filesystem.
+    source.fill("function view(key) { const o = new Map(); return o[key] || location.href; }")
+    query.fill("SELECT p.name, b.factory FROM property_reads p "
+               "JOIN bracket_sites b ON p.function_id = b.function_id")
+    run.click()
+    ready()
+    expect(output).to_contain_text("location.href")
+    expect(output).to_contain_text("new Map()")
+    page.locator("#reset").click()
+    ready()
+
     query.fill("OV")
     query.press("Tab")
     expect(query).to_have_value("OVERVIEW")

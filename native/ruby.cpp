@@ -288,7 +288,30 @@ void extract_call(Function &function, TSNode node, std::string_view source,
       record.keyword_offset = ts_node_start_byte(key) - record.offset;
       record.keyword_length = ts_node_end_byte(key) - ts_node_start_byte(key);
     }
+    // Keep the written key even for pairs whose binding is ambiguous, such
+    // as hash rockets. Expansion syntax matters separately from binding.
+    if (kind(argument) == "pair") {
+      record.keyword_key = text(source, child(argument, "key"));
+    } else if (kind(argument) == "splat_argument") {
+      record.splat = "*";
+    } else if (kind(argument) == "hash_splat_argument") {
+      record.splat = "**";
+    } else if (kind(argument) == "forward_argument") {
+      record.splat = "...";
+    }
     call.arguments.push_back(std::move(record));
+  }
+  // Tag the written dispatch site without resolving a computed target or
+  // changing the callee used by ordinary navigation.
+  const auto method_name = text(source, name);
+  if (method_name == "send" || method_name == "public_send" || method_name == "method_missing") {
+    call.dispatch_kind = "dynamic";
+    if (!call.arguments.empty()) {
+      call.dispatch_target = call.arguments.front().text;
+    }
+  } else if (method_name == "constantize" || method_name == "permit!") {
+    call.dispatch_kind = method_name == "constantize" ? "dynamic" : "mass_assignment";
+    call.dispatch_target = text(source, receiver);
   }
   function.calls.push_back(std::move(call));
 }
@@ -416,7 +439,22 @@ void extract_body(Function &function, TSNode node, std::string_view source) {
 } // namespace
 
 void extract_ruby(SourceFile &file, TSNode root, std::string_view source) {
+  // Top-level dispatch has no method owner. Keep these sites separate from
+  // ordinary class macros and from any calls within a method body.
+  Function module{};
+  module.name = "<module>";
+  module.eligible = false;
+  module.line = module.column = 1;
+  module.end_line = static_cast<int>(ts_node_end_point(root).row) + 1;
   syntax::walk(root, [&](TSNode node, const std::vector<TSNode> &ancestors) {
+    if (kind(node) == "call" &&
+        std::none_of(ancestors.begin(), ancestors.end(), method)) {
+      const auto name = text(source, child(node, "method"));
+      if (name == "send" || name == "public_send" || name == "method_missing" ||
+          name == "constantize" || name == "permit!") {
+        extract_call(module, node, source, ancestors);
+      }
+    }
     if (!method(node) || !present(child(node, "name"))) {
       return true;
     }
@@ -438,5 +476,8 @@ void extract_ruby(SourceFile &file, TSNode root, std::string_view source) {
     file.functions.push_back(std::move(function));
     return true;
   });
+  if (!module.calls.empty()) {
+    file.functions.insert(file.functions.begin(), std::move(module));
+  }
 }
 } // namespace sq

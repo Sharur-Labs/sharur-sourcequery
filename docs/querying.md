@@ -395,14 +395,18 @@ queries use tables in either mode.
 | `cycle` | The destination parameter already appears on this path |
 | `ambiguous` | More than one target matched |
 | `unresolved` | No target could be located |
+| `sink` | A JSX attribute or spread consumes this expression |
 | `unsupported` | The resolver could not model this call |
 | `unmapped` | The target was located, but a parameter binding was uncertain |
 
 ### Scope of the index
 
 Sourcequery indexes named function and method definitions and the explicit
-calls they contain. Top-level calls are outside the index. Calls in nested
-anonymous functions have no call rows for the enclosing function.
+calls they contain. Selected top-level reads, JSX bindings, dynamic dispatch
+and Rust initializer calls have synthetic owners. Nested JavaScript callbacks
+with these references and Rust closures get separate function rows. See the
+[language table guide](agent-tool.md#choose-a-table) for the new syntax rows
+and the distinction between JSX sinks and tagged Rust calls.
 Destructured formal parameters can leave gaps in the indexed parameter
 positions. Parsed files with syntax errors may contain an incomplete index.
 Check `files.has_errors` to identify them.

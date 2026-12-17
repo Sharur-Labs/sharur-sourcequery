@@ -1,4 +1,21 @@
-"""Named navigation operations over a local Sourcequery index."""
+"""Named navigation operations over a local Sourcequery index.
+
+Use IndexTools.syntax for language-specific rows and Index.query for joins.
+For example, inspect Ruby keyword arguments in the Rails sample from the
+Sourcequery repository root.
+
+    from sourcequery import Index, IndexTools
+
+    with Index("examples/rails") as index:
+        tools = IndexTools(index)
+        result = tools.syntax("arguments", limit=20)
+        for row in result["rows"]:
+            if row["keyword_key"]:
+                print(row["path"], row["keyword_key"], row["text"])
+
+Check warnings and truncation on each result. Syntax flags describe the
+written code and cannot establish runtime types or execution.
+"""
 
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -54,6 +71,8 @@ class IndexTools:
     """Run named operations on an open Index owned by the caller."""
 
     operations = (
+        "syntax",
+        "arithmetic",
         "definitions",
         "overview",
         "overview_summary",
@@ -90,6 +109,7 @@ class IndexTools:
             "row_count": len(result.rows),
             "truncated": result.truncated,
             "trace": result.trace,
+            "labels": [asdict(label) for label in result.labels],
             "trace_rows": [asdict(row) for row in result.trace_rows],
             "warnings": list(self._index.warnings),
         }
@@ -97,6 +117,78 @@ class IndexTools:
     def _lookup(self, command, name, path, limit):
         clauses = [f"{command} :name"]
         bindings = {"name": _text(name, "name")}
+        _text_filter(clauses, bindings, "FILE", "path", path)
+        if limit is not None:
+            clauses.append(f"LIMIT {_integer(limit, 'limit', 0)}")
+        return self._execute(clauses, bindings)
+
+    def syntax(
+        self, table: str, *, path: str | None = None, limit: int | None = None
+    ) -> dict:
+        """Read one syntax table in file and source order.
+
+        Use a root-relative path to select one file. Each row includes path
+        and the original table columns. See Index.schema() for column types.
+        IDs can be used for joins within this index.
+
+        * For JS/TS, property_reads includes message listeners. bracket_sites
+          records non_literal keys and direct factory expressions.
+          jsx_bindings includes spread attributes and omits plain text.
+        * For Python, python_decorators and python_defaults link to function_id.
+          The latter includes mutable_literal and depends_callable. Inspect
+          calls.dispatch_kind for dynamic_literal and dynamic_expr targets.
+        * C/C++ functions, parameters, calls and assignments include
+          preprocessor text. Check functions.return_kind for view, pointer
+          and reference returns, and expressions.kind for pointer arithmetic
+          and casts between signed and unsigned integers.
+        * Rust functions, rust_blocks and calls record in_unsafe. Inspect
+          calls.boundary_sink for boundary names or rust_arithmetic for
+          operator and method sites.
+        * Go calls.import_path distinguishes path from path/filepath.
+          go_slices includes is_full and nullable bounds. go_spawns lists
+          captured local identifiers in captures, separated by commas.
+        * For Java and C#, annotations includes class and method rows grouped by
+          enclosing_type. Check calls.qualified_name, calls.string_comparison
+          and arguments.text for receiver and enum spellings.
+        * Ruby controller_macros records callback filters as JSON arrays.
+          Inspect calls.dispatch_kind for dynamic and mass_assignment,
+          and arguments.keyword_key and arguments.splat for argument syntax.
+        """
+        table = _text(table, "table")
+        if table not in (
+            "functions", "parameters", "calls", "arguments", "assignments",
+            "property_reads", "bracket_sites", "jsx_bindings", "python_decorators",
+            "python_defaults", "expressions", "rust_arithmetic", "rust_blocks",
+            "go_slices", "go_spawns", "annotations", "controller_macros",
+        ):
+            raise ValueError(f"Unknown syntax table {table!r}.")
+        clauses = [f"SELECT f.path, t.* FROM {table} AS t"]
+        if table == "arguments":
+            clauses.append("JOIN calls AS c ON c.id = t.call_id")
+        if table in ("parameters", "calls", "assignments", "arguments"):
+            owner = "c" if table == "arguments" else "t"
+            clauses.append(f"JOIN functions AS fn ON fn.id = {owner}.function_id")
+            clauses.append("JOIN files AS f ON f.id = fn.file_id")
+        else:
+            clauses.append("JOIN files AS f ON f.id = t.file_id")
+        bindings = {}
+        _text_filter(clauses, bindings, "WHERE f.path =", "path", path)
+        clauses.append("ORDER BY f.path, t.line, t.column, t.id")
+        if limit is not None:
+            clauses.append(f"LIMIT {_integer(limit, 'limit', 0)}")
+        return self._execute(clauses, bindings)
+
+    def arithmetic(self, *, path: str | None = None, limit: int | None = None) -> dict:
+        """List Rust arithmetic sites, optionally limited to one file.
+
+        Each row includes path, line, column, function_name, kind, operation
+        and an expression preview. Binary +, - and * have kind "operator".
+        Dot methods use "checked", "saturating" or "wrapping" and keep the
+        full method name in operation. For example, call
+        tools.arithmetic(path="src/math.rs", limit=10) to inspect ten sites.
+        """
+        clauses = ["ARITHMETIC"]
+        bindings = {}
         _text_filter(clauses, bindings, "FILE", "path", path)
         if limit is not None:
             clauses.append(f"LIMIT {_integer(limit, 'limit', 0)}")
@@ -164,7 +256,11 @@ class IndexTools:
         path: str | None = None,
         callee: str | None = None,
     ) -> dict:
-        """Follow a parameter through resolved call arguments."""
+        """Follow a parameter through resolved call arguments.
+
+        Guarded C/C++ traces can include preprocessor, origin_preprocessor,
+        target_preprocessor and assignment_preprocessor columns.
+        """
         clauses = ["TRACE PARAMETER :parameter"]
         bindings = {"parameter": _text(parameter, "parameter")}
         _text_filter(clauses, bindings, "IN", "function", function)
@@ -179,7 +275,13 @@ class IndexTools:
         destination: Mapping[str, object] | None = None,
         depth: int | None = None,
     ) -> dict:
-        """Follow a value from a source anchor, optionally to a destination anchor."""
+        """Follow a value from a source anchor, optionally to a destination.
+
+        A JS/TS property_reads row with kind "read" supplies path, line and
+        column through syntax(). Pass its name as the anchor's symbol to
+        distinguish the read from an argument at the same coordinates.
+        C/C++ events include enclosing directives in branches.
+        """
         bindings = {}
         clauses = ["LIFECYCLE FROM", _anchor(source, "source", bindings)]
         if destination is not None:

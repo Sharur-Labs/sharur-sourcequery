@@ -50,7 +50,10 @@ CREATE TABLE functions (
     name TEXT NOT NULL,
     line INTEGER NOT NULL,
     column INTEGER NOT NULL,
-    end_line INTEGER NOT NULL
+    end_line INTEGER NOT NULL,
+    preprocessor TEXT NOT NULL,
+    in_unsafe INTEGER NOT NULL,
+    return_kind TEXT NOT NULL
 );
 
 CREATE TABLE parameters (
@@ -60,6 +63,7 @@ CREATE TABLE parameters (
     position INTEGER NOT NULL,
     line INTEGER NOT NULL,
     column INTEGER NOT NULL,
+    preprocessor TEXT NOT NULL,
     UNIQUE (function_id, position)
 );
 
@@ -68,7 +72,15 @@ CREATE TABLE calls (
     function_id INTEGER NOT NULL REFERENCES functions(id),
     callee TEXT NOT NULL,
     line INTEGER NOT NULL,
-    column INTEGER NOT NULL
+    column INTEGER NOT NULL,
+    preprocessor TEXT NOT NULL,
+    in_unsafe INTEGER NOT NULL,
+    boundary_sink INTEGER NOT NULL,
+    import_path TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    string_comparison TEXT NOT NULL,
+    dispatch_kind TEXT NOT NULL,
+    dispatch_target TEXT NOT NULL
 );
 
 CREATE TABLE arguments (
@@ -79,7 +91,151 @@ CREATE TABLE arguments (
     line INTEGER NOT NULL,
     column INTEGER NOT NULL,
     offset INTEGER NOT NULL,
+    keyword_key TEXT NOT NULL,
+    splat TEXT NOT NULL,
     UNIQUE (call_id, position)
+);
+
+CREATE TABLE assignments (
+    id INTEGER PRIMARY KEY,
+    function_id INTEGER NOT NULL REFERENCES functions(id),
+    name TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    preprocessor TEXT NOT NULL
+);
+
+CREATE TABLE python_defaults (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    parameter TEXT,
+    expression TEXT,
+    mutable_literal INTEGER NOT NULL,
+    depends_callable TEXT
+);
+
+CREATE TABLE python_decorators (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    expression TEXT
+);
+
+CREATE TABLE annotations (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    enclosing_type TEXT,
+    level TEXT,
+    method_name TEXT,
+    name TEXT,
+    arguments TEXT
+);
+
+CREATE TABLE bracket_sites (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    object TEXT,
+    key TEXT,
+    non_literal INTEGER NOT NULL,
+    factory TEXT
+);
+
+CREATE TABLE property_reads (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    name TEXT,
+    kind TEXT
+);
+
+CREATE TABLE jsx_bindings (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    name TEXT,
+    expression TEXT,
+    is_spread INTEGER NOT NULL
+);
+
+CREATE TABLE go_slices (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    operand TEXT,
+    low TEXT,
+    high TEXT,
+    max TEXT,
+    is_full INTEGER NOT NULL
+);
+
+CREATE TABLE go_spawns (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    captures TEXT
+);
+
+CREATE TABLE controller_macros (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    enclosing_class TEXT,
+    macro TEXT,
+    callback TEXT,
+    only_actions TEXT,
+    except_actions TEXT
+);
+
+CREATE TABLE rust_arithmetic (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    kind TEXT,
+    operation TEXT,
+    expression TEXT
+);
+
+CREATE TABLE rust_blocks (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    in_unsafe INTEGER NOT NULL
+);
+
+CREATE TABLE expressions (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id),
+    function_id INTEGER REFERENCES functions(id),
+    line INTEGER NOT NULL,
+    column INTEGER NOT NULL,
+    kind TEXT,
+    expression TEXT
 );
 
 CREATE TABLE argument_links (
@@ -133,6 +289,10 @@ CREATE INDEX files_by_language ON files(language, path);
 CREATE INDEX functions_by_file ON functions(file_id, line, column);
 CREATE INDEX functions_by_file_end ON functions(file_id, end_line);
 CREATE INDEX functions_by_name ON functions(name, file_id);
+CREATE INDEX annotations_by_type ON annotations(enclosing_type, level);
+CREATE INDEX macros_by_class ON controller_macros(enclosing_class);
+CREATE INDEX arithmetic_by_file ON rust_arithmetic(file_id, line, column);
+CREATE INDEX assignments_by_function ON assignments(function_id, line, column);
 CREATE INDEX parameters_by_name ON parameters(name);
 CREATE INDEX calls_by_function ON calls(function_id, line);
 CREATE INDEX calls_by_callee ON calls(callee, function_id);
@@ -269,7 +429,9 @@ std::int64_t insert(sqlite3_stmt *statement, const Values &...values) {
   return sqlite3_last_insert_rowid(db);
 }
 
-std::string alias_path(const std::vector<const Assignment *> &assignments, Blob &sites) {
+std::string alias_path(const std::vector<const Assignment *> &assignments, Blob &sites,
+                       std::string &guards) {
+  guards.clear();
   std::string path;
   sites.clear();
   for (const auto *assignment : assignments) {
@@ -277,6 +439,13 @@ std::string alias_path(const std::vector<const Assignment *> &assignments, Blob 
       path += " -> ";
     }
     path += assignment->name;
+    if (!assignment->preprocessor.empty()) {
+      if (!guards.empty()) {
+        guards += "; ";
+      }
+      guards += assignment->name + " at " + std::to_string(assignment->line) + ":" +
+                std::to_string(assignment->column) + " " + assignment->preprocessor;
+    }
     std::array<char, 2 * detail::max_varint_bytes> position{};
     auto *end = detail::encode_varint(position.data(), static_cast<std::uint32_t>(assignment->line));
     end = detail::encode_varint(end, static_cast<std::uint32_t>(assignment->column));
@@ -316,22 +485,26 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
   std::map<std::string, Counts> totals;
   const auto add_file =
       prepare(db, "INSERT INTO files(path, language, has_errors) VALUES (?, ?, ?)");
-  const auto add_function = prepare(
-      db, "INSERT INTO functions(file_id, name, line, column, end_line) VALUES (?, ?, ?, ?, ?)");
-  const auto add_parameter = prepare(
-      db,
-      "INSERT INTO parameters(function_id, name, position, line, column) VALUES (?, ?, ?, ?, ?)");
-  const auto add_call =
-      prepare(db, "INSERT INTO calls(function_id, callee, line, column) VALUES (?, ?, ?, ?)");
-  const auto add_argument = prepare(db, "INSERT INTO arguments(call_id, text, position, line, "
-                                        "column, offset) VALUES (?, ?, ?, ?, ?, ?)");
+  const auto add_function = prepare(db, "INSERT INTO functions VALUES(NULL,?,?,?,?,?,?,?,?)");
+  const auto add_parameter = prepare(db, "INSERT INTO parameters VALUES(NULL,?,?,?,?,?,?)");
+  const auto add_call = prepare(db, "INSERT INTO calls VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?)");
+  const auto add_argument = prepare(db, "INSERT INTO arguments VALUES(NULL,?,?,?,?,?,?,?,?)");
+  const auto add_assignment = prepare(db, "INSERT INTO assignments VALUES(NULL,?,?,?,?,?,?)");
+  // Prepare a statement on first use. Only these fixed identifiers can be
+  // interpolated into SQL, including when rows came from a disk cache.
+  constexpr std::string_view tables[] = {
+      "python_defaults", "python_decorators", "annotations", "bracket_sites",
+      "property_reads", "jsx_bindings", "go_slices", "go_spawns",
+      "controller_macros", "rust_arithmetic", "rust_blocks", "expressions"};
+  std::map<std::string, Statement> facts;
+  std::int64_t function_count = 0;
   const auto add_flow =
       prepare(db, "INSERT INTO _flow_edges(parameter_id, argument_id, via) VALUES (?, ?, ?)");
   const auto add_return_parameter = prepare(db, "INSERT OR IGNORE INTO _return_parameters VALUES (?)");
   const auto add_return_call = prepare(db, "INSERT OR IGNORE INTO _return_calls VALUES (?)");
   const auto add_forwarder = prepare(db, "INSERT INTO _forwarders VALUES (?)");
-  const auto add_consumer = prepare(db, "INSERT INTO _result_uses VALUES (?, ?, ?, ?)");
-  const auto add_alias_sites = prepare(db, "INSERT INTO _trace_alias_sites VALUES (?, ?)");
+  const auto add_consumer = prepare(db, "INSERT INTO _result_uses VALUES (?, ?, ?, ?, ?)");
+  const auto add_alias_sites = prepare(db, "INSERT INTO _trace_alias_sites VALUES (?, ?, ?)");
   const auto add_use = prepare(db, "INSERT INTO parameter_uses(parameter_id, argument_id, line, "
                                    "column, via) VALUES (?, ?, ?, ?, ?)");
   const auto add_link = prepare(
@@ -347,6 +520,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
   std::int64_t parameter_count = 0;
   std::int64_t argument_count = 0;
   Blob alias_sites;
+  std::string alias_guards;
 
   for (auto &file : files) {
     detail::check_cancelled(cancelled);
@@ -355,12 +529,22 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
     count.partial += file.has_errors ? 1 : 0;
     count.definitions += static_cast<std::int64_t>(file.functions.size());
     const auto file_id = insert(add_file.get(), file.path, file.language, file.has_errors);
+    const auto previous_functions = function_count;
     for (auto &function : file.functions) {
       detail::check_cancelled(cancelled);
       std::unordered_map<const Argument *, std::int64_t> argument_ids;
       count.calls += static_cast<std::int64_t>(function.calls.size());
       const auto function_id = insert(add_function.get(), file_id, function.name, function.line,
-                                      function.column, function.end_line);
+                                      function.column, function.end_line, function.preprocessor,
+                                      function.in_unsafe, function.return_kind);
+      if (function_id != ++function_count) {
+        throw QueryError("Unexpected function index order.");
+      }
+      for (const auto &assignment : function.assignments) {
+        detail::check_cancelled(cancelled);
+        insert(add_assignment.get(), function_id, assignment.name, assignment.line, assignment.column,
+               std::int64_t(assignment.offset), assignment.preprocessor);
+      }
       if (call_graph == CallGraphIndex::enabled) {
         function_ids.emplace(&function, function_id);
       }
@@ -368,7 +552,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
       for (const auto &parameter : function.parameters) {
         detail::check_cancelled(cancelled);
         const auto id = insert(add_parameter.get(), function_id, parameter.name, parameter.position,
-                               parameter.line, parameter.column);
+                               parameter.line, parameter.column, parameter.preprocessor);
         if (id != ++parameter_count) {
           throw QueryError("Unexpected parameter index order.");
         }
@@ -382,7 +566,11 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
       for (auto &call : function.calls) {
         detail::check_cancelled(cancelled);
         const auto call_id =
-            insert(add_call.get(), function_id, call.callee, call.line, call.column);
+            insert(add_call.get(), function_id, call.callee, call.line, call.column,
+                   call.preprocessor, call.in_unsafe, call.boundary_sink, call.import_path,
+                   (file.language == "java" || file.language == "csharp")
+                       ? std::string_view(call.callee) : std::string_view{},
+                   call.string_comparison, call.dispatch_kind, call.dispatch_target);
         if (call_id != ++call_count) {
           throw QueryError("Unexpected call index order.");
         }
@@ -397,7 +585,8 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
                                 : std::string_view(argument.text);
           const auto id =
               insert(add_argument.get(), call_id, text, argument.position, argument.line,
-                     argument.column, static_cast<std::int64_t>(argument.offset));
+                     argument.column, static_cast<std::int64_t>(argument.offset),
+                     argument.keyword_key, argument.splat);
           if (id != ++argument_count) {
             throw QueryError("Unexpected argument index order.");
           }
@@ -409,10 +598,10 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
                                 const std::vector<const Assignment *> &assignments) {
         detail::check_cancelled(cancelled);
         const auto parameter_id = first_parameter_id + (&parameter - parameters);
-        const auto via = alias_path(assignments, alias_sites);
+        const auto via = alias_path(assignments, alias_sites, alias_guards);
         const auto flow_id = insert(add_flow.get(), parameter_id, argument_ids.at(&argument), via);
         if (!alias_sites.empty()) {
-          insert(add_alias_sites.get(), flow_id, alias_sites);
+          insert(add_alias_sites.get(), flow_id, alias_sites, alias_guards);
         }
       }, cancelled, [&](const Parameter *parameter, const Call *producer,
                         const Argument *consumer, const std::vector<const Assignment *> &aliases) {
@@ -425,8 +614,8 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
           insert(add_return_call.get(), call_id);
           return;
         }
-        const auto via = alias_path(aliases, alias_sites);
-        insert(add_consumer.get(), call_id, argument_ids.at(consumer), via, alias_sites);
+        const auto via = alias_path(aliases, alias_sites, alias_guards);
+        insert(add_consumer.get(), call_id, argument_ids.at(consumer), via, alias_sites, alias_guards);
       });
       // Materialize one path at a time. A long series of assignments can
       // have many shared prefixes and quadratic total path text.
@@ -468,6 +657,43 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
       function.parameter_uses = {};
       std::vector<ParameterAlias>().swap(function.parameter_use_aliases);
     }
+    for (const auto &row : file.facts) {
+      detail::check_cancelled(cancelled);
+      auto entry = facts.find(row.table);
+      if (entry == facts.end()) {
+        if (std::find(std::begin(tables), std::end(tables), row.table) == std::end(tables)) {
+          throw QueryError("Unknown syntax table.");
+        }
+        std::string sql = "INSERT INTO " + row.table + " VALUES(NULL,?,?,?,?";
+        for (std::size_t i = 0; i < row.fields.size(); ++i) {
+          sql += ",?";
+        }
+        entry = facts.emplace(row.table, prepare(db, sql + ")")).first;
+      }
+      if (row.owner > file.functions.size() ||
+          sqlite3_bind_parameter_count(entry->second.get()) != int(row.fields.size()) + 4) {
+        throw QueryError("Invalid syntax record.");
+      }
+      auto *stmt = entry->second.get();
+      bind_value(stmt, 1, file_id);
+      if (row.owner) {
+        bind_value(stmt, 2, previous_functions + row.owner);
+      } else {
+        bind_value(stmt, 2, std::monostate{});
+      }
+      bind_value(stmt, 3, row.line);
+      bind_value(stmt, 4, row.column);
+      int column = 5;
+      for (const auto &value : row.fields) {
+        if (value) {
+          bind_value(stmt, column++, *value);
+        } else {
+          bind_value(stmt, column++, std::monostate{});
+        }
+      }
+      insert(stmt);
+    }
+    std::vector<SyntaxFact>().swap(file.facts);
     file.argument_source.reset();
   }
 
@@ -739,6 +965,23 @@ Result run_query(sqlite3 *db, std::string_view sql, const Bindings &parameters,
     result.rows.push_back(std::move(row));
     if (trace) {
       result.trace_rows.push_back(read_trace_row(statement, column_count));
+    }
+  }
+  // Keep the original TRACE row shape when there are no conditional sites.
+  if (trace) {
+    constexpr std::size_t guard_columns = 4;
+    const auto first_guard = result.columns.size() - guard_columns;
+    const auto guarded = [first_guard](const auto &row) {
+      return std::any_of(row.begin() + first_guard, row.end(), [](const Value &value) {
+        const auto *text = std::get_if<std::string>(&value);
+        return text && !text->empty();
+      });
+    };
+    if (std::none_of(result.rows.begin(), result.rows.end(), guarded)) {
+      result.columns.resize(first_guard);
+      for (auto &row : result.rows) {
+        row.resize(first_guard);
+      }
     }
   }
   return result;
@@ -1089,13 +1332,14 @@ CREATE TABLE _return_calls (id INTEGER PRIMARY KEY);
 CREATE TABLE _forwarders (id INTEGER PRIMARY KEY);
 CREATE TABLE _result_uses (
     producer INTEGER NOT NULL, consumer INTEGER NOT NULL, via TEXT NOT NULL, positions BLOB,
+    preprocessor TEXT NOT NULL,
     UNIQUE(producer, consumer)
 );
 CREATE INDEX result_uses_by_consumer ON _result_uses(consumer);
 )sql");
     // The flow edge rowid identifies a sparse entry only when it has aliases.
     execute(db_, "CREATE TABLE _trace_alias_sites (flow_id INTEGER PRIMARY KEY, "
-                 "positions BLOB NOT NULL);");
+                 "positions BLOB NOT NULL, preprocessor TEXT NOT NULL);");
     if (call_graph == CallGraphIndex::enabled) {
       execute(db_, call_graph_schema);
     }

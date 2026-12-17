@@ -22,7 +22,7 @@ using Names = std::vector<std::string>;
 using ByteOffset = std::uint32_t;
 
 enum class Builtin : std::uint8_t {
-  none, trace, lifecycle, locate, calls_to, calls_from, definitions
+  none, trace, lifecycle, locate, calls_to, calls_from, definitions, arithmetic
 };
 
 struct CallSite {
@@ -57,6 +57,7 @@ struct Parameter {
   std::string name;
   int position = 0, line = 0, column = 0;
   BindingKind kind = BindingKind::positional;
+  std::string preprocessor = {};
 };
 struct Argument {
   std::string text;
@@ -70,6 +71,8 @@ struct Argument {
   // Nonzero when this record keeps only the prefix needed by lifecycle previews
   // and named-argument binding. The source snapshot or SQL holds the full text.
   ByteOffset original_text_length = 0;
+  std::string keyword_key = {};
+  std::string splat = {};
 };
 
 [[nodiscard]] inline std::string_view argument_keyword(const Argument &argument) {
@@ -89,6 +92,13 @@ struct Call {
   std::optional<CallSite> cpp_receiver_initializer = std::nullopt;
   std::uint32_t cpp_field_receiver = 0; // one-based in SourceFile::cpp_field_receivers
   bool cpp_receiver_pointer = false;
+  std::string preprocessor = {};
+  bool in_unsafe = false;
+  bool boundary_sink = false;
+  std::string import_path = {};
+  std::string string_comparison = {};
+  std::string dispatch_kind = {};
+  std::string dispatch_target = {};
 };
 struct Assignment {
   std::string name;
@@ -98,6 +108,7 @@ struct Assignment {
   int line = 0, column = 0;
   std::optional<CallSite> result_call = std::nullopt;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
+  std::string preprocessor = {};
 };
 struct ReturnValue {
   int line, column;
@@ -106,6 +117,7 @@ struct ReturnValue {
   std::optional<CallSite> result_call;
   BranchPath branches;
   ByteOffset end_offset = 0;
+  std::string preprocessor = {};
 };
 // Each alias step refers to an assignment in its own function. A one-based
 // parent index shares the prefix across uses without copying path strings.
@@ -192,6 +204,12 @@ struct Function {
   bool cpp_template = false; // function template definition
   bool member = false; // method with lexical class evidence
   CppReturnType cpp_return_type = {}; // NOLINT(readability-redundant-member-init)
+  std::string preprocessor = {};
+  bool in_unsafe = false;
+  std::string return_kind = {};
+  // Only used while linking syntax rows. The cache stores the resulting owner IDs.
+  ByteOffset syntax_end = 0;
+  std::uint32_t syntax_parent = 0;
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding
@@ -212,6 +230,12 @@ struct CppFieldReceiver {
   std::string type;
   std::vector<CppFieldStep> fields;
   bool pointer = false;
+};
+struct SyntaxFact {
+  std::string table;
+  std::uint32_t owner; // one-based index in functions, zero for file scope
+  int line, column;
+  std::vector<std::optional<std::string>> fields;
 };
 struct SourceFile {
   std::string path, language;
@@ -241,5 +265,6 @@ struct SourceFile {
   std::vector<CppField> cpp_fields = {};
   std::vector<CppFieldReceiver> cpp_field_receivers = {};
   // NOLINTEND(readability-redundant-member-init)
+  std::vector<SyntaxFact> facts = {};
 };
 } // namespace sq

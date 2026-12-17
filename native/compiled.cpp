@@ -291,8 +291,30 @@ public:
     }
     syntax::walk(root, [&](TSNode node, const Nodes &ancestors) {
       const auto kind = type(node);
-      if (is_definition(kind)) {
+      // Rust foreign functions have signatures but no implementation here.
+      // Keep the declaration for navigation without making it a local target.
+      const bool foreign = file_->language == "rust" && kind == "function_signature_item" &&
+                           ancestors.size() >= 2 &&
+                           type(ancestors[ancestors.size() - 2]) == "foreign_mod_item";
+      if (is_definition(kind) || foreign || kind == "closure_expression") {
         definition(node, ancestors);
+      } else if (file_->language == "rust" && is_one_of(kind, {"const_item", "static_item"}) &&
+                 text(node).find("unsafe") != std::string_view::npos &&
+                 std::none_of(ancestors.begin(), ancestors.end(), [](TSNode parent) {
+                   return is_definition(type(parent)) || is_anonymous_function(type(parent));
+                 })) {
+        // A module initializer can contain an unsafe block outside any fn.
+        Function init{};
+        init.name = "<initializer>";
+        init.line = line(node);
+        init.column = column(node);
+        init.end_line = static_cast<int>(ts_node_end_point(node).row) + 1;
+        init.syntax_end = end(node);
+        init.eligible = false;
+        gather_body(node, init, {}, {}, false, false);
+        if (!init.calls.empty()) {
+          file_->functions.push_back(std::move(init));
+        }
       }
       return kind != "macro_invocation";
     });
@@ -819,6 +841,9 @@ private:
       return c_bindings(field(node, "declarator"));
     }
     if (file_->language == "rust") {
+      if (type(node) == "identifier") {
+        return {node};
+      }
       const auto binding = rust_binding(field(node, "pattern"));
       return ts_node_is_null(binding) ? Nodes{} : Nodes{binding};
     }
@@ -854,7 +879,8 @@ private:
 
   auto roots(TSNode node) const -> Nodes {
     Nodes result;
-    const auto body = field(node, "body");
+    const auto body = field(node, is_one_of(type(node), {"const_item", "static_item"})
+                                      ? "value" : "body");
     for (const auto child : named_children(node)) {
       if (ts_node_eq(child, body) ||
           (c_family() && is_one_of(type(child), {"field_initializer_list", "try_statement"}))) {
@@ -880,10 +906,12 @@ private:
         }
       }
     }
-    if (ts_node_is_null(name) || ts_node_is_missing(name) || ts_node_is_null(formals)) {
+    const bool closure = type(node) == "closure_expression";
+    if ((!closure && (ts_node_is_null(name) || ts_node_is_missing(name))) ||
+        ts_node_is_null(formals)) {
       return;
     }
-    auto name_text = text(name);
+    auto name_text = closure ? std::string_view("<closure>") : text(name);
     if (type(name) == "operator_cast") {
       name_text = source_.substr(start(name), start(formals) - start(name));
       const auto last = name_text.find_last_not_of(" \t\r\n");
@@ -904,7 +932,8 @@ private:
                       {},
                       {}};
     auto scope = function_scope(ancestors, function);
-    if (type(node) == "method_declaration") {
+    function.syntax_end = end(node);
+    if (closure || type(node) == "method_declaration" || type(node) == "function_signature_item") {
       function.eligible = false;
     }
     if (!ts_node_is_null(qualified)) {
@@ -1016,11 +1045,6 @@ private:
     result.end_offset = end(node);
     result.branches = lifecycle_syntax::branches(node, ancestors);
     result.supported = !target.empty();
-    if (type(callee) == "selector_expression" && !target.empty()) {
-      result.supported =
-          std::any_of(file_->imports.begin(), file_->imports.end(),
-                      [&](const Import &item) { return item.local == target.front(); });
-    }
     int position = 1;
     for (const auto argument : named_children(list)) {
       if (!ts_node_is_missing(argument)) {
@@ -1917,6 +1941,24 @@ private:
       }
       if (function.calls[index].supported && c_value_shadows(target, scope)) {
         function.calls[index].supported = false;
+      }
+      // A selector can denote a package only after ruling out local bindings.
+      // Keep the source spelling in callee, and the unique import path separately.
+      auto &site = function.calls[index];
+      if (file_->language == "go" && site.supported && target.size() == 2) {
+        bool imported = false;
+        for (const auto &item : file_->imports) {
+          if (item.local != target.front()) {
+            continue;
+          }
+          if (imported) {
+            site.import_path.clear(); // Let the resolver report the ambiguous import.
+            break;
+          }
+          site.import_path = item.module;
+          imported = true;
+        }
+        site.supported = imported;
       }
     }
   }

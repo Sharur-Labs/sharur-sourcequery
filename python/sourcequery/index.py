@@ -26,6 +26,18 @@ class TraceRow:
 
 
 @dataclass(frozen=True, slots=True)
+class RuleLabel:
+    """One .sq match with a one-based result row and source coordinates."""
+
+    row: int
+    rule: str
+    message: str
+    path: str
+    line: int
+    column: int
+
+
+@dataclass(frozen=True, slots=True)
 class Result:
     """Column names and typed values in result order."""
 
@@ -34,6 +46,7 @@ class Result:
     truncated: bool
     trace: bool
     trace_rows: tuple[TraceRow, ...]
+    labels: tuple[RuleLabel, ...] = ()
 
 
 class Index:
@@ -69,18 +82,21 @@ class Index:
     def query(
         self, statement: str, parameters: Mapping[str, SQLiteValue] | None = None
     ) -> Result:
-        """Run one read-only SQL statement or TRACE command with named parameters."""
+        """Run SQL or a navigation command. Built-ins include matching .sq labels."""
         handle = self._require_open()
         if parameters is not None and not isinstance(parameters, Mapping):
             raise TypeError("Parameters must be a mapping.")
         bindings = {} if parameters is None else dict(parameters)
         try:
-            columns, rows, truncated, trace, trace_rows = self._native.query(
+            columns, rows, truncated, trace, trace_rows, labels = self._native.query(
                 handle, statement, bindings
             )
         except (OverflowError, ValueError) as error:
             raise QueryError(str(error)) from error
-        return Result(columns, rows, truncated, trace, tuple(TraceRow(*row) for row in trace_rows))
+        return Result(
+            columns, rows, truncated, trace, tuple(TraceRow(*row) for row in trace_rows),
+            tuple(RuleLabel(*label) for label in labels),
+        )
 
     def schema(self) -> str:
         """Return the SQL schema for this index."""

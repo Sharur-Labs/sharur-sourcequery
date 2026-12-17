@@ -59,6 +59,9 @@ CALLS TO value [FILE value] [LIMIT n]
 CALLS FROM value [FILE value] [LIMIT n]
 Find exact function names or call expressions. CALL TO and CALL FROM are aliases.
 
+ARITHMETIC [FILE value] [LIMIT n]
+List Rust binary +, -, * operators and checked_, saturating_ or wrapping_ method calls.
+
 OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]
 OVERVIEW SUMMARY
 List files, function names and parameter names, or show totals by language.
@@ -1215,7 +1218,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.3\n";
+    output << "sourcequery 0.4\n";
     return 0;
   }
   try {

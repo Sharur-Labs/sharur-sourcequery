@@ -3,6 +3,7 @@
 
 #include "native/cli.hpp"
 #include "native/sql.hpp"
+#include "native/tree.hpp"
 
 #include <filesystem>
 #include <memory>
@@ -18,6 +19,7 @@ constexpr char capsule_name[] = "sourcequery.Index";
 struct State {
   std::mutex mutex;
   std::unique_ptr<sq::QueryEngine> engine;
+  std::vector<sq::Rule> rules;
 };
 
 struct Release {
@@ -81,7 +83,7 @@ PyObject *open_index(PyObject *, PyObject *path_argument) {
     auto state = std::make_unique<State>();
     {
       const AllowThreads unlocked;
-      state->engine = std::make_unique<sq::QueryEngine>(sq::discover(path, warnings));
+      state->engine = std::make_unique<sq::QueryEngine>(sq::discover(path, warnings, &state->rules));
     }
     if (PyErr_CheckSignals() < 0) {
       return nullptr;
@@ -205,7 +207,7 @@ PyObject *write_value(const sq::Value &value) {
   }, value);
 }
 
-PyObject *write_result(const sq::Result &result) {
+PyObject *write_result(const sq::Result &result, const std::vector<sq::RuleLabel> &labels) {
   const PyRef columns(tuple_of(result.columns, [](const std::string &name) { return text(name); }));
   if (!columns) {
     return nullptr;
@@ -225,8 +227,18 @@ PyObject *write_result(const sq::Result &result) {
   if (!trace_rows) {
     return nullptr;
   }
-  return PyTuple_Pack(5, columns.get(), rows.get(), result.truncated ? Py_True : Py_False,
-                      result.trace ? Py_True : Py_False, trace_rows.get());
+  const PyRef matches(tuple_of(labels, [](const sq::RuleLabel &label) {
+    return Py_BuildValue("(ns#s#s#LL)", static_cast<Py_ssize_t>(label.row + 1),
+                         label.name.data(), static_cast<Py_ssize_t>(label.name.size()),
+                         label.message.data(), static_cast<Py_ssize_t>(label.message.size()),
+                         label.path.data(), static_cast<Py_ssize_t>(label.path.size()),
+                         static_cast<long long>(label.line), static_cast<long long>(label.column));
+  }));
+  if (!matches) {
+    return nullptr;
+  }
+  return PyTuple_Pack(6, columns.get(), rows.get(), result.truncated ? Py_True : Py_False,
+                      result.trace ? Py_True : Py_False, trace_rows.get(), matches.get());
 }
 
 PyObject *query(PyObject *, PyObject *arguments) {
@@ -248,6 +260,9 @@ PyObject *query(PyObject *, PyObject *arguments) {
       return nullptr;
     }
     sq::Result result;
+    // Label views borrow the immutable rules and this query's result, both of
+    // which stay alive until the Python objects have been created.
+    std::vector<sq::RuleLabel> labels;
     {
       const AllowThreads unlocked;
       const std::lock_guard lock(state->mutex);
@@ -255,8 +270,10 @@ PyObject *query(PyObject *, PyObject *arguments) {
         throw sq::QueryError("Index is closed.");
       }
       result = state->engine->query(*sql, bindings);
+      sq::visit_rule_labels(result, state->rules,
+                            [&](const sq::RuleLabel &label) { labels.push_back(label); });
     }
-    return PyErr_CheckSignals() == 0 ? write_result(result) : nullptr;
+    return PyErr_CheckSignals() == 0 ? write_result(result, labels) : nullptr;
   });
 }
 

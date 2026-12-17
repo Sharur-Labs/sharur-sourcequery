@@ -1,5 +1,5 @@
 #include "parser.hpp"
-#include "extract.hpp"
+#include "syntax.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -125,6 +125,24 @@ SourceFile parse_file(std::string path, std::string_view source, std::string lan
   const TSNode root = ts_tree_root_node(tree.get());
   SourceFile file{std::move(path), std::move(language), {}, ts_node_has_error(root), {}, {}};
   grammar.extract(file, root, source);
+  link_scopes(file);
+  if (file.language == "python") {
+    python_defs(file, root, source);
+  } else if (file.language == "go") {
+    go_slices(file, root, source);
+  } else if (file.language == "javascript" || file.language == "tsx" || file.language == "typescript") {
+    brackets(file, root, source);
+  } else if (file.language == "java" || file.language == "csharp") {
+    annotations(file, root, source);
+  } else if (file.language == "ruby") {
+    ruby_macros(file, root, source);
+  } else if (file.language == "rust") {
+    rust_unsafe(file, root, source);
+    rust_ops(file, root, source);
+  } else if (file.language == "c" || file.language == "cpp") {
+    cpp_tags(file, root, source);
+    cpp_guards(file, root, source);
+  }
   tree.reset();
   // The records are complete and may stay alive through the entire index build
   // and until the first lifecycle query. Release extraction's spare capacity

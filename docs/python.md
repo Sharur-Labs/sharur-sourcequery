@@ -66,6 +66,9 @@ UTF-8 text and `bytes`.
 
 The returned `Result` has `columns` and `rows` tuples in query order.
 `truncated` indicates that execution reached a native result limit.
+For built-ins, `labels` contains matching repository `.sq` rules as
+`RuleLabel` records with one-based row numbers, rule names, messages and
+source coordinates. The named tools expose those records as dictionaries.
 For TRACE, `trace` is true and `trace_rows` holds a `TraceRow` for each
 row, with origin ID, origin line and column, call column, argument ID path
 and parent chain. Results remain available after closing the index.
@@ -110,6 +113,8 @@ with Index("examples/forwarding") as index:
 
 | Operation | Required arguments | Optional keyword arguments |
 | --- | --- | --- |
+| `syntax` | `table` | `path`, `limit` |
+| `arithmetic` | | `path`, `limit` |
 | `definitions` | `name` | `path`, `limit` |
 | `overview` | | `language`, `path`, `limit`, `offset` |
 | `overview_summary` | | |
@@ -119,6 +124,11 @@ with Index("examples/forwarding") as index:
 | `locate_line` | `path`, `line` | |
 | `trace` | `parameter` | `function`, `path`, `callee` |
 | `lifecycle` | `source` | `destination`, `depth` |
+
+See the [language table guide](agent-tool.md#choose-a-table) for
+`tools.syntax("property_reads")` and other accepted tables.
+`tools.arithmetic(path="math.rs")` includes both the Rust arithmetic sites
+and any matching rule labels.
 
 Text filters take exact, nonempty strings without null bytes. Use paths
 relative to the index root, with forward slashes. `calls_to` and the `callee`

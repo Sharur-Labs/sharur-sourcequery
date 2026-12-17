@@ -31,6 +31,8 @@ in addition to `op`. Use exact spellings.
 | `trace_tree` | `file`, `caller`, `parameter` | Display text with argument, alias and parameter locations |
 | `definitions` | `name` | Text lookup by function name across files |
 | `calls_from` | `file`, `caller` | Text lookup of calls inside a named function |
+| `reads` | `file` | Up to ten JS/TS property references and message listeners |
+| `arithmetic`, `arithmetic_labels` | `file` | Up to ten Rust arithmetic sites or their status and rule labels |
 | `locate` | `parameter` | Count and labels for uses of a formal parameter |
 | `lifecycle`, `lifecycle_labels` | `file`, `line`, `column`, `name`, `target`, `endline`, `endcolumn`, `symbol` | Event table or status and labels between two source locations |
 
@@ -72,6 +74,11 @@ queries = {
     "trace_tree": ("text", trace),
     "definitions": ("text", "DEFINITIONS :name LIMIT 10"),
     "calls_from": ("text", "CALLS FROM :caller FILE :file LIMIT 10"),
+    "reads": ("text", "SELECT p.line, p.column, p.name, p.kind FROM property_reads AS p "
+                      "JOIN files AS f ON f.id = p.file_id WHERE f.path = :file "
+                      "ORDER BY p.line, p.column LIMIT 10"),
+    "arithmetic": ("text", "ARITHMETIC FILE :file LIMIT 10"),
+    "arithmetic_labels": ("status", "ARITHMETIC FILE :file LIMIT 10"),
     "locate": ("status", "LOCATE :parameter"),
     "lifecycle": ("text", life),
     "lifecycle_labels": ("status", life),
@@ -87,7 +94,8 @@ tool = {
         "Inspect the current checkout. Use coverage, files, functions(file), "
         "calls or callers(id,hops), definitions(name), calls_from(file,caller), "
         "trace for labels or trace_tree for details (file,caller,parameter, "
-        "optional callee), locate(parameter), lifecycle for events or "
+        "optional callee), reads(file), arithmetic or arithmetic_labels(file), "
+        "locate(parameter), lifecycle for events or "
         "lifecycle_labels for labels (file,line,column,name to target,endline,"
         "endcolumn,symbol). Graph pages accept limit and offset."
     ),
@@ -203,8 +211,7 @@ summary marked partial. Never feed cut-off bytes to a JSON parser.
 ## Navigate with graph pages
 
 1. Run `{"op":"coverage"}` first. Check `coverage.complete` and diagnostics.
-   Probe graph support with `{"op":"files","limit":1}`. Some development
-   builds report `sourcequery 0.2` while supporting the v0.3 graph commands.
+   Probe graph support with `{"op":"files","limit":1}`.
 2. Use `definitions` for a known symbol or `files` for discovery. Pass a
    returned path to `functions`. Distinguish same-named definitions by path,
    line and column. Coordinates are one-based and columns count UTF-8 bytes.
@@ -374,6 +381,105 @@ sequence, start with `BUILTIN = 'LIFECYCLE'` and use `KIND` for events,
 for example `KIND = 'assignment' THEN KIND = 'argument'`. Hops begin at
 zero for this command. Inspect the table for destination evidence and use
 the separate status call for structured labels.
+
+## Inspect language syntax in v0.4
+
+Use `reads` to find anchors in JS, TS or TSX. For example, suppose the
+entire first line of `view.tsx` is the following function.
+
+```tsx
+function link() { return <a href={location.href}>Next</a> }
+```
+
+`{"op":"reads","file":"view.tsx"}` reports `location.href` at line 1,
+column 35. Supply that spelling as the symbol to distinguish the property
+read from the argument at the same location. For an open walk, run the
+CLI directly with the fixture directory as the current directory.
+
+```sh
+sq . -q "LIFECYCLE FROM 'view.tsx' LINE 1 COLUMN 35 SYMBOL 'location.href'"
+```
+
+The first event is a `call_result`. The next is the attribute argument.
+A synthetic call represents the binding with status `sink`.
+Plain JSX text such as `Next` produces no handoff.
+
+### Choose a table
+
+Use the same read-only SQL in the CLI, a CI query pack, the playground
+or Python's `Index.query`. To expose another query through the adapter,
+add a fixed statement to `queries` and bind the path as in `reads`.
+The language-specific tables have `file_id`, a nullable `function_id`,
+`line` and `column`. Join to `files.id` for a path and use a left join to
+`functions.id` to retain class and file scope. Flags are integers 0 or 1.
+These records describe syntax. Names can be shadowed, types can be
+ambiguous and a recorded branch may never execute.
+
+Some sites have no named function. The index uses synthetic owners such
+as `<module>` for top-level references and dispatch, `<anonymous>` for
+JavaScript callbacks, and `<closure>` or `<initializer>` for Rust. These
+rows count toward definition totals and cannot resolve as call targets.
+
+| Language | Table and columns | Interpretation |
+| --- | --- | --- |
+| JS, TS, TSX | `property_reads.name`, `kind` | `read` covers spellings such as `location.search`, `document.referrer`, `window.name` and `req.query.page`. A literal message registration such as `addEventListener('message', fn)` has kind `message_listener`. |
+| JS, TS, TSX | `bracket_sites.object`, `key`, `non_literal`, `factory` | For `obj[key]`, inspect the key and the direct call or initializer, such as `Object.create(null)` or `new Map()`. A NULL factory means no direct match. Aliases and branch feasibility are outside this lookup. |
+| JSX, TSX | `jsx_bindings.name`, `expression`, `is_spread` | Sink names are `dangerouslySetInnerHTML`, `href`, `src`, `action` and `...` for `{...expr}`. Use the same spellings in `CALLS TO`. |
+| Python | `python_decorators.expression`, `python_defaults.parameter`, `expression`, `mutable_literal`, `depends_callable` | Join each to its function. Decorators include `@`. Defaults preserve expressions, flag mutable forms such as `[]`, `{}` and `set()`, and record the callable in `Depends(fn)`. |
+| Python | `calls.dispatch_kind`, `dispatch_target` | `getattr(obj, attr)` and `importlib.import_module(mod)` store the written target and distinguish `dynamic_literal` strings from `dynamic_expr` targets. |
+| C, C++ | `preprocessor` on `functions`, `parameters`, `calls`, `assignments` | Read nested directive text in source order. Guarded TRACE results add `preprocessor`, `origin_preprocessor`, `target_preprocessor` and `assignment_preprocessor`. LIFECYCLE includes directives in `branches`. |
+| C, C++ | `functions.return_kind`, `expressions.kind`, `expression` | Explicit returns include `string_view`, `span`, `pointer` and `reference`. Expression tags are `pointer_arithmetic`, `signed_to_unsigned` and `unsigned_to_signed` where direct type evidence is available. |
+| Rust | `in_unsafe` on `functions`, `rust_blocks`, `calls`, plus `calls.boundary_sink` | Lexical context includes unsafe blocks, unsafe functions and `extern "C"`. Boundary names include `transmute`, `assume_init`, `ptr::add`, `offset` and `from_raw_parts`. A matching spelling does not establish the receiver type. |
+| Rust | `rust_arithmetic.kind`, `operation`, `expression` | Operator token or method name with a bounded expression preview. Use the built-in below for rule labels. |
+| Go | `calls.import_path` | Compare `path` and `path/filepath` for calls to `Clean`, including aliases. An empty path leaves the import unresolved. |
+| Go | `go_slices.operand`, `low`, `high`, `max`, `is_full`, and `go_spawns.captures` | Omitted bounds are NULL. Full slices have three indices. Inline `go func() { … }()` sites list captured locals in first-use order, separated by commas. |
+| Java, C# | `annotations.enclosing_type`, `level`, `method_name`, `name`, `arguments` | Compare `class` and `method` rows within a type. Arguments include parentheses when written. A bodyless method may lack a function ID. |
+| Java, C# | `calls.qualified_name`, `string_comparison` | Preserve receiver spellings such as `req.getRequestURI` and `text.ToLowerInvariant`. Inspect C# `StringComparison` values and join `arguments.call_id` to `calls.id` for raw argument text. |
+| Ruby, Rails | `controller_macros.enclosing_class`, `macro`, `callback`, `only_actions`, `except_actions` | One row per callback for `before_action`, `skip_before_action` and `around_action`. Literal action filters are JSON arrays. Omitted or dynamic filters are NULL. |
+| Ruby, Rails | `calls.dispatch_kind`, `dispatch_target`, `arguments.keyword_key`, `splat` | `send`, `public_send`, `method_missing` and `constantize` are `dynamic`. `permit!` is `mass_assignment`. Inspect keyword keys and expansion markers `*`, `**`, `...` by argument position. |
+
+### Label Rust operations
+
+For a file `math.rs` containing `fn f(x: i32) -> i32 { (x + 1).saturating_mul(2) }`,
+place this rule in `math.sq` under the same root.
+
+```sql
+RULE 'addition'
+  WHEN ARITHMETIC = 'operator' AND OPERATION = '+'
+  EMIT 'Binary addition';
+```
+
+Run `{"op":"arithmetic_labels","file":"math.rs"}` or the following CI check.
+
+```sh
+sq . --strict --status-json -q 'ARITHMETIC FILE :file LIMIT 10' --param file=math.rs
+```
+
+Expect two sites and one label, on the plus sign. `ARITHMETIC` matches
+`operator` for binary `+`, `-`, `*` or a method family named `checked`,
+`saturating` or `wrapping`. `OPERATION` matches the exact token or method
+name, such as `saturating_mul`. Use `arithmetic` for the displayed rows.
+
+### Query the same sites from Python
+
+With the two example files under the current directory, use a single
+index for both lookups. Check `warnings` and `truncated` before drawing
+conclusions. The Python methods return rows as dictionaries.
+
+```python
+from sourcequery import Index, IndexTools
+
+with Index(".") as index:
+    tools = IndexTools(index)
+    reads = tools.syntax("property_reads", path="view.tsx", limit=10)
+    for row in reads["rows"]:
+        if row["kind"] == "read":
+            anchor = {k: row[k] for k in ("path", "line", "column")}
+            events = tools.lifecycle({**anchor, "symbol": row["name"]})
+            print(events["rows"])
+    arithmetic = tools.arithmetic(path="math.rs", limit=10)
+    print(arithmetic["rows"], arithmetic["labels"])
+```
 
 ## Handle failures before drawing conclusions
 

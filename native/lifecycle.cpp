@@ -102,8 +102,7 @@ std::string snippet(std::string_view text) {
   return std::string(text.substr(0, end)) + "…";
 }
 
-std::string branch_text(const BranchPath &path) {
-  std::string result;
+std::string branch_text(const BranchPath &path, std::string result) {
   for (const auto &arm : path) {
     if (!result.empty()) {
       result += " > ";
@@ -612,7 +611,8 @@ private:
     Bindings bindings(*graph_, id);
     for (const auto &parameter : function.parameters) {
       const auto point = graph_->add_point(id, Kind::parameter, parameter.line, parameter.column,
-                                           parameter.name, {}, {}, parameter.position);
+                                           parameter.name, {}, parameter.preprocessor,
+                                           parameter.position);
       parameters_.emplace(&parameter, point);
       bindings.seed(parameter.name, point);
     }
@@ -622,12 +622,12 @@ private:
     for (const auto &assignment : function.assignments) {
       const auto point = graph_->add_point(id, Kind::assignment, assignment.line, assignment.column,
                                            assignment.name, references(assignment.identifiers),
-                                           branch_text(assignment.branches));
+                                           branch_text(assignment.branches, assignment.preprocessor));
       events.push_back({assignment.offset, point, &assignment.identifiers, &assignment.branches,
                         &assignment, assignment.result_call});
     }
     for (const auto &call : function.calls) {
-      const auto branch = branch_text(call.branches);
+      const auto branch = branch_text(call.branches, call.preprocessor);
       const auto result = graph_->add_point(id, Kind::call_result, call.line, call.column,
                                             call.callee, snippet(call.callee), branch);
       events.push_back({call.offset, result, nullptr, &call.branches});
@@ -656,7 +656,7 @@ private:
     for (const auto &returned : function.returns) {
       const auto point = graph_->add_point(
           id, Kind::returned, returned.line, returned.column, sole_identifier(returned.identifiers),
-          references(returned.identifiers), branch_text(returned.branches));
+          references(returned.identifiers), branch_text(returned.branches, returned.preprocessor));
       events.push_back({returned.offset, point, &returned.identifiers, &returned.branches, nullptr,
                         returned.result_call});
     }
