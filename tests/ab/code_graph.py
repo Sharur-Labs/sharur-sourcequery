@@ -11,7 +11,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-from desktop_parity import ROOT, compare, require, run
+from desktop_parity import ROOT, check_agenda, compare, require, run
 
 
 ENTRY = "app/entry.js"
@@ -88,8 +88,7 @@ def check_legacy(baseline, candidate, project):
                                       "--strict", "--format", layout])
     compare(baseline, candidate, [project, *statements(*queries), "--jobs", "4",
                                   "--strict", "--status-json"])
-    pack = ROOT / "examples/agenda/tour.sql"
-    compare(baseline, candidate, [pack.parent, "--pack", pack, "--strict", "--status-json"])
+    check_agenda(baseline, candidate)
     compare(baseline, candidate, [project, *statements("SELECT * FROM missing_table", "SELECT 42"),
                                   "--jobs", "2", "--strict", "--status-json"], exit_code=1)
     print("PASS  legacy navigation, TRACE, SQL, rule labels, and strict diagnostics")

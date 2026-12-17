@@ -136,7 +136,10 @@ class Wrapper {
   EXPECT_EQ(engine.query("CALLS FROM 'Caller'").rows.size(), 8U);
   EXPECT_EQ(engine.query("TRACE PARAMETER 'value' IN 'Caller' TO 'Ignore'").rows.size(), 2U);
   EXPECT_EQ(engine.query("TRACE PARAMETER 'value' IN 'Caller' TO 'new Wrapper'").rows.size(), 1U);
-  EXPECT_TRUE(engine.query("TRACE PARAMETER 'value' IN 'Caller' TO 'Show'").rows.empty());
+  const auto shown = engine.query("TRACE PARAMETER 'value' IN 'Caller' TO 'Show'");
+  ASSERT_EQ(shown.rows.size(), 1U);
+  EXPECT_EQ(shown.rows.front()[11], sq::Value{"kept"});
+  EXPECT_EQ(shown.trace_rows.front().parent_chain, "Keep");
   EXPECT_TRUE(engine.query("TRACE PARAMETER 'value' IN 'Caller' TO 'Consume'").rows.empty());
   EXPECT_EQ(engine.query("LOCATE 'value'").rows.size(), 4U);
 

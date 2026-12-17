@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -295,6 +296,9 @@ public:
       }
       return kind != "macro_invocation";
     });
+    if (c_family()) {
+      local_macros(root);
+    }
   }
 
 private:
@@ -527,6 +531,162 @@ private:
       if (c_static(node) && cpp_static_methods_.insert(full).second) {
         file_->cpp_static_members.push_back(full);
       }
+    }
+  }
+
+  // Parse only the replacement text, never run a project's preprocessor.
+  // Rebasing the tree keeps all argument and return spans in the original file.
+  void macro_body(TSParser *parser, TSNode macro, TSNode expansion) {
+    const auto name = field(macro, "name");
+    const auto params = field(macro, "parameters");
+    const auto value = field(macro, "value");
+    const auto replacement = text(value);
+    if (replacement.empty() || replacement.find_first_of("#\\\n\r") != std::string_view::npos ||
+        text(params).find("...") != std::string_view::npos || ts_node_has_error(macro)) {
+      return;
+    }
+    const bool generated = !ts_node_is_null(expansion);
+    const std::string prefix = generated ? "" : "void f(){";
+    auto point = ts_node_start_point(value);
+    if (point.column < prefix.size()) {
+      return;
+    }
+    const auto input = prefix + std::string(replacement) + (generated ? "" : ";}");
+    const std::unique_ptr<TSTree, decltype(&ts_tree_delete)> tree(
+        ts_parser_parse_string(parser, nullptr, input.data(), static_cast<uint32_t>(input.size())),
+        ts_tree_delete);
+    if (!tree) {
+      return;
+    }
+    point.column -= prefix.size();
+    const auto root = ts_tree_root_node_with_offset(tree.get(), start(value) - prefix.size(), point);
+    const auto node = first_named(root);
+    if (ts_node_has_error(root) || named_children(root).size() != 1 ||
+        type(node) != "function_definition") {
+      return;
+    }
+    if (generated) {
+      // A sole macro parameter substitutes the function name exactly once.
+      const auto formals = named_children(params);
+      const auto declarator = field(node, "declarator");
+      const auto identifier = field(declarator, "declarator");
+      if (formals.size() != 1 || type(identifier) != "identifier" ||
+          text(identifier) != text(formals.front())) {
+        return;
+      }
+      bool repeated = false;
+      syntax::walk(node, [&](TSNode part, const Nodes &) {
+        if (!ts_node_eq(part, identifier) && text(part) == text(identifier)) {
+          repeated = true;
+        }
+        return !repeated;
+      });
+      if (!repeated) {
+        const auto size = file_->functions.size();
+        definition(node, {});
+        if (file_->functions.size() != size) {
+          auto &function = file_->functions.back();
+          function.name = std::string(text(expansion));
+          function.file_local = true;
+        }
+      }
+      return;
+    }
+    const auto body = field(node, "body");
+    const auto statement = first_named(body);
+    auto expression = first_named(statement);
+    while (type(expression) == "parenthesized_expression") {
+      expression = first_named(expression);
+    }
+    if (named_children(body).size() != 1 || type(statement) != "expression_statement" ||
+        type(expression) != "call_expression") {
+      return;
+    }
+    const auto callee = field(expression, "function");
+    const auto target = path(callee);
+    if (target.empty() || text(callee) == text(name)) {
+      return;
+    }
+    Function function{};
+    function.name = std::string(text(name));
+    function.file_local = true;
+    function.line = function.end_line = line(name);
+    function.column = column(name);
+    parameters(params, function);
+    for (const auto &param : function.parameters) {
+      if (param.name == target.front()) {
+        return; // The invocation chooses the callee.
+      }
+    }
+    Names scope;
+    gather_body(node, function, scope, params, false, false);
+    function.returns.push_back({line(expression), column(expression), start(expression), {},
+                                result_call(expression), {}, end(expression)});
+    file_->functions.push_back(std::move(function));
+  }
+
+  void local_macros(TSNode root) {
+    if (source_.find('#') == std::string_view::npos) {
+      return;
+    }
+    std::unordered_map<std::string_view, TSNode> macros, expansions;
+    std::unordered_set<std::string_view> blocked;
+    syntax::walk(root, [&](TSNode node, const Nodes &ancestors) {
+      const auto kind = type(node);
+      if (kind == "preproc_function_def" || kind == "preproc_def") {
+        const auto name = text(field(node, "name"));
+        if (ancestors.size() != 1 || kind != "preproc_function_def" ||
+            !macros.emplace(name, node).second) {
+          blocked.insert(name);
+        }
+      } else if (kind == "preproc_call" && text(field(node, "directive")) == "#undef") {
+        const auto name = text(field(node, "argument"));
+        blocked.insert(name.substr(0, name.find_first_of(" \t/")));
+      } else if (kind == "expression_statement" && ancestors.size() == 1) {
+        const auto invocation = first_named(node);
+        const auto name = text(field(invocation, "function"));
+        if (type(invocation) == "call_expression" && macros.count(name)) {
+          const auto args = named_children(field(invocation, "arguments"));
+          if (args.size() != 1 || type(args.front()) != "identifier" ||
+              !expansions.emplace(name, args.front()).second) {
+            blocked.insert(name);
+          }
+        }
+      }
+      return kind == "translation_unit" || kind.substr(0, 8) == "preproc_" ||
+             kind == "namespace_definition" || kind == "declaration_list";
+    });
+    if (macros.empty()) {
+      return;
+    }
+    std::unordered_set<std::string_view> used;
+    for (const auto &function : file_->functions) {
+      for (const auto &site : function.calls) {
+        const auto found = macros.find(site.callee);
+        if (found != macros.end()) {
+          used.insert(found->first);
+          if (site.offset < end(found->second) ||
+              site.arguments.size() != named_children(field(found->second, "parameters")).size()) {
+            blocked.insert(found->first);
+          }
+        }
+      }
+    }
+    const std::unique_ptr<TSParser, decltype(&ts_parser_delete)> parser(ts_parser_new(),
+                                                                     ts_parser_delete);
+    if (!parser || !ts_parser_set_language(parser.get(), ts_node_language(root))) {
+      return;
+    }
+    const auto original = file_->functions.size();
+    for (const auto &[name, macro] : macros) {
+      const auto generated = expansions.find(name);
+      if (!blocked.count(name) && (used.count(name) || generated != expansions.end())) {
+        macro_body(parser.get(), macro, generated == expansions.end() ? TSNode{} : generated->second);
+      }
+    }
+    if (original != file_->functions.size()) {
+      std::stable_sort(file_->functions.begin(), file_->functions.end(),
+                       [](const Function &a, const Function &b) { return a.line < b.line; });
     }
   }
 

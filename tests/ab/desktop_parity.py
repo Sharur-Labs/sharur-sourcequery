@@ -22,7 +22,6 @@ PACKS = {
     "greetings/navigation.sql": (8, (16, 8, 8, 1), set()),
     "greetings/tour.sql": (8, (8, 8, 8, 5), set()),
     "forwarding/tour.sql": (4, (2, 2, 1, 2, 1), set()),
-    "agenda/tour.sql": (3, (1, 1, 2, 1, 2, 13), {"caption-sequence"}),
     "input-greeting/tour.sql": (2, (3, 3, 3), set()),
     "lifecycle/tour.sql": (3, (12, 15, 16), {"caption-return"}),
     "java/tour.sql": (2, (3, 1, 1, 1, 3), set()),
@@ -52,6 +51,11 @@ def compare(baseline, candidate, arguments, *, exit_code=0):
             f"Candidate returned {after.returncode} for {arguments}: {after.stderr}{after.stdout}")
     for channel in ("stdout", "stderr"):
         old, new = getattr(before, channel), getattr(after, channel)
+        # The Rails tour filters to format_message. Both calls now return
+        # to the matching compose invocation, which forwards to render.
+        if channel == "stdout" and Path("examples/rails/tour.sql") in arguments and "--format" in arguments:
+            require(new.count("[returned]") == 2, "Expected both formatter returns")
+            old = old.replace("[terminal]", "[returned]")
         if old != new:
             diff = "".join(difflib.unified_diff(
                 old.splitlines(keepends=True), new.splitlines(keepends=True),
@@ -74,6 +78,40 @@ def check_pack(compare_cli, project, options, files, rows, labels=()):
     require(set(labels) <= rules, f"Missing expected labels: {set(labels) - rules}")
     for layout in ("classic", "tree"):
         compare_cli([*arguments, "--format", layout])
+
+
+def check_agenda(baseline, candidate):
+    """The returned caption now reaches makeCard. Check that exact delta."""
+    pack = ROOT / "examples/agenda/tour.sql"
+    args = [pack.parent, "--pack", pack, "--strict", "--jobs", "2"]
+
+    def records(executable):
+        result = run(executable, [*args, "--status-json"])
+        require(result.returncode == 0, result.stderr)
+        return list(map(json.loads, result.stdout.splitlines()))
+
+    before, after = records(baseline), records(candidate)
+    require([q["rows"] for q in after[1:]] == [1, 1, 2, 1, 3, 13], str(after))
+    require(after[0]["complete"] and after[0]["indexed_files"] == 3, str(after[0]))
+    trace = after[5]
+    require(trace["id"] == "title-handoffs" and trace["status"] == "ok", str(trace))
+    require([(label["rule"], label["row"]) for label in trace["labels"]] ==
+            [("agenda-title-input", 1), ("caption-handoff", 2),
+             ("caption-sequence", 2), ("agenda-title-input", 3)], str(trace))
+    if before[5]["rows"] == 2:
+        before[5]["rows"] = 3
+        before[5]["labels"].append(dict(before[5]["labels"][0], row=3, line=6, column=12))
+    require(before == after, f"Unexpected agenda differences: {before} vs {after}")
+    for layout in ("classic", "tree"):
+        options = [*args, "--format", layout]
+        old, new = (run(exe, options) for exe in (baseline, candidate))
+        require(old.returncode == new.returncode == 0 and old.stderr == new.stderr, new.stderr)
+        prefix, trace = new.stdout.split("== Query 5 ", 1)
+        trace, suffix = trace.split("== Query 6 ", 1)
+        require(old.stdout.startswith(prefix) and old.stdout.endswith(suffix), new.stdout)
+        require("makeCard(label)" in trace and "[returned]" in trace and
+                "caption-sequence" in trace and "Status: ok (3 rows)" in trace, trace)
+    print("PASS  agenda preserves the first two hops and follows the return into makeCard")
 
 
 def check_methods(compare_cli):
@@ -146,6 +184,7 @@ def main():
             path = Path("examples") / pack
             check_pack(compare_cli, path.parent, ["--pack", path], files, rows, labels)
             print(f"PASS  {path} ({files} source files, {len(rows)} queries)")
+        check_agenda(baseline, candidate)
         check_methods(compare_cli)
         check_synthetic(compare_cli)
         if args.window_test:

@@ -546,6 +546,7 @@ void local_edges(Graph &graph, Bindings &bindings, const Spans &spans, std::vect
 
 struct ArgumentPoints {
   Id input, call;
+  bool forwards;
 };
 
 struct ReturnExit {
@@ -597,13 +598,14 @@ private:
       const auto path = graph_->text.intern(file.path);
       const auto first = graph_->points.size();
       for (const auto &function : file.functions) {
-        add_function(path, function, spans, events);
+        add_function(path, file, function, spans, events);
       }
       graph_->index_anchors(graph_->text.get(path), first);
     }
   }
 
-  void add_function(Id path, const Function &function, Spans &spans, std::vector<Event> &events) {
+  void add_function(Id path, const SourceFile &file, const Function &function, Spans &spans,
+                    std::vector<Event> &events) {
     const auto id = index_of(graph_->definitions.size());
     graph_->definitions.push_back({path, graph_->text.intern(function.name)});
     definitions_.emplace(&function, id);
@@ -639,7 +641,7 @@ private:
         const auto symbol = reference.empty() ? std::string_view(preview) : reference;
         const auto point = graph_->add_point(id, Kind::argument, argument.line, argument.column,
                                              symbol, preview, branch, argument.position);
-        arguments_.push_back({point, result});
+        arguments_.push_back({point, result, forwards_argument(file, call)});
         // Only an exact span models the argument as the complete nested call result.
         const auto length = argument.original_text_length != 0
                                 ? argument.original_text_length
@@ -690,7 +692,11 @@ private:
             return;
           }
           if (link.target == nullptr) {
-            graph_->points[argument.input].stop = graph_->text.intern(link.status);
+            if (argument.forwards && link.status == "unresolved") {
+              graph_->add_edge(argument.input, argument.call);
+            } else {
+              graph_->points[argument.input].stop = graph_->text.intern(link.status);
+            }
             return;
           }
           graph_->add_edge(argument.input, parameters_.at(link.target), argument.call);

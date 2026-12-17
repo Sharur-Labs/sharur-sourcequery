@@ -332,8 +332,8 @@ will skip it. See the
 
 `TRACE` follows statically resolved calls and their argument-to-parameter
 bindings for as many hops as the graph permits. The origin's local calls
-count as hop 1. Each branch ends when forwarding stops, resolution fails,
-or the branch reaches a parameter already on its path. Separate branches
+count as hop 1. An argument that reaches a return can continue at the
+matching call site. An active parameter reached recursively ends that branch. Separate branches
 can reach the same parameter. The default output shows a tree rooted at
 each origin parameter, with arguments, receiving parameters when resolved,
 call locations, local aliases and hop statuses.
@@ -388,6 +388,9 @@ queries use tables in either mode.
 | Status | Meaning |
 | --- | --- |
 | `resolved` | The destination parameter has tracked forwarding and the trace can continue |
+| `forwarded` | A recognized C++ library operation preserves its argument in the result |
+| `returned` | The indexed function returns a value derived from this parameter to a tracked use |
+| `possible` | The path crossed an unresolved call whose result was consumed. Its input may have been discarded |
 | `terminal` | The destination parameter has no tracked forwarding |
 | `cycle` | The destination parameter already appears on this path |
 | `ambiguous` | More than one target matched |
@@ -409,10 +412,33 @@ source order within each function. This includes direct arguments and alias
 chains such as `label = name` followed by `display(label)`. Branches and
 loops can lead to extra or missing matches because the tracer works from
 source order. Recognized Rust `match` arm pattern bindings shadow outer
-names in that arm's guard and body. The tracer does not infer parameter
-references through return values, runtime dispatch, destructuring, member or subscript mutation,
-or the results of calls. Calls nested inside an argument get their own call
-rows. Macro expansion is outside the trace.
+names in that arm's guard and body.
+
+### Follow a call result
+
+For `publish(convert(std::move(x)))`, TRACE visits `std::move` first, then
+`convert`. If `convert` returns its argument or a tracked expression derived
+from it, the next hop is `publish`. If it returns a constant, the branch ends.
+The result may also pass through a local assignment or another return.
+Nested calls must occupy the tracked expression span. Each invocation
+resumes at its own caller, including repeated calls such as `f(f(x))`.
+
+The single-argument C++ operations `std::move`, `std::forward`, `std::as_const`,
+`std::move_if_noexcept` and `std::forward_like` preserve the input when
+their library bodies are absent. GRAPH still reports an absent definition
+as unresolved. For other unresolved calls TRACE marks downstream hops
+`possible`, including in filtered output. LIFECYCLE stops at an unknown
+implementation. Ambiguous targets and unsupported dispatch remain stops.
+
+For C and C++, the extractor recognizes file-local single-line macros
+that wrap a call, and a single top-level invocation that substitutes the
+name of a complete function definition. Locations point into the macro
+body. Conditional definitions, redefinitions, variadic macros, token
+pasting, stringification and general preprocessing are outside this model.
+No build scripts or project code run during extraction.
+
+Runtime dispatch, destructuring, and member or subscript mutation can
+still hide paths.
 
 For example, in C++ `send(buffer.data(), buffer.size())`, both uses of
 `buffer` are method receivers. If these are the only reads of a parameter,
@@ -457,7 +483,7 @@ dispatch. TRACE also requires the argument to bind to a tracked parameter.
   and `this->writer_->save(x)`. Each step needs a visible declaration and
   matching value or pointer access. Shadowed fields, arrays, smart pointers,
   indirect calls and incomplete inheritance information can stop lookup.
-  The resolver does not expand macros or implement full C++ type deduction.
+  Full C++ type deduction is outside the resolver.
 - Python can follow `self.paint(x)` inside a simple module-level class.
   The implicit receiver supplies the first parameter. Known subclasses,
   decorators, rebinding and other signs of dynamic dispatch can prevent

@@ -130,12 +130,12 @@ without a JVM, the .NET SDK or a running Rails application.
 
 The [agenda tour](examples/agenda/README.md) follows a title through three
 JavaScript files. This [rule](examples/agenda/rules/navigation.sq) labels the
-formatter when a call crosses files and the next handoff ends that branch.
+formatter when a call crosses files and the next handoff calls `formatCaption`.
 
 ```sql
 RULE 'caption-sequence'
   WHEN BUILTIN = 'TRACE' AND PATH = 'agenda.js' AND CROSSES_MODULE = TRUE
-  THEN PATH = 'caption.js' AND STATUS = 'terminal'
+  THEN PATH = 'caption.js' AND CALLEE = 'formatCaption'
   EMIT 'The title crosses into the caption module and reaches the formatter';
 ```
 

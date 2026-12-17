@@ -29,8 +29,14 @@ std::vector<Flow> flows(const Function &function);
 // The alias chain is in origin-to-argument order and valid during the callback.
 using FlowVisitor = std::function<void(const Parameter &, const Argument &,
                                        const std::vector<const Assignment *> &)>;
+// Exactly one producer is set. A null consumer denotes a return from this
+// function. These edges are separate from the direct argument flows.
+using ResultVisitor = std::function<void(const Parameter *, const Call *, const Argument *,
+                                         const std::vector<const Assignment *> &)>;
 void visit_flows(const Function &function, const FlowVisitor &visit,
-                 const std::function<bool()> &cancelled = {});
+                 const std::function<bool()> &cancelled = {}, const ResultVisitor &results = {});
+// A single argument supplies the result even without an indexed library body.
+bool forwards_argument(const SourceFile &file, const Call &call);
 struct ReferenceSite {
   std::string_view name;
   ByteOffset offset;
