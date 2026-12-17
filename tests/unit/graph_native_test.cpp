@@ -35,6 +35,37 @@ std::int64_t id_for(const Rows &functions, std::string_view name) {
   return 0;
 }
 
+TEST(NativeGraph, StandalonePagesMatchIndexedSnapshot) {
+  const std::vector files{
+      sq::parse_file("app.cpp", R"(struct Worker { void run(int v) {} };
+Worker create() { return {}; }
+void go(int v) { auto w = create(); w.run(v); missing(); }
+)", "cpp"),
+      sq::parse_file("other.js", "function again() { again(); again(); }", "javascript"),
+      sq::parse_file("empty.py", "# no functions", "python")};
+  sq::QueryEngine engine(files);
+  const auto go = id_for(engine.query("GRAPH FUNCTIONS").rows, "go");
+  ASSERT_GT(go, 0);
+  const sq::Bindings bindings{{"id", go}, {"path", std::string("app.cpp")}};
+  for (const auto *sql : {"GRAPH FILES", "GRAPH FUNCTIONS FILE :path LIMIT 2 JSON",
+                          "GRAPH CALLS JSON", "GRAPH CALLS LIMIT 1 OFFSET 3 JSON",
+                          "GRAPH CALLS FROM :id", "GRAPH CALLS TO :id",
+                          "GRAPH CALLS AROUND :id HOPS 2"}) {
+    SCOPED_TRACE(sql);
+    const auto expected = engine.query(sql, bindings);
+    const auto actual = sq::query_snapshot_graph(files, sql, bindings);
+    EXPECT_EQ(actual.columns, expected.columns);
+    EXPECT_EQ(actual.rows, expected.rows);
+    EXPECT_EQ(actual.truncated, expected.truncated);
+    EXPECT_EQ(actual.graph_offset, expected.graph_offset);
+    EXPECT_EQ(actual.graph_json, expected.graph_json);
+    EXPECT_EQ(actual.full_text, expected.full_text);
+  }
+  EXPECT_THROW((void)sq::query_snapshot_graph(files, "GRAPH CALLS FROM 999", {}),
+               sq::QueryError);
+  EXPECT_TRUE(sq::query_snapshot_graph({}, "GRAPH CALLS", {}).rows.empty());
+}
+
 TEST(NativeGraph, FilesAndFunctionsShareStableFileIds) {
   auto engine = snapshot();
   const auto result = engine.query("/* graph */ GrApH; -- default views files");

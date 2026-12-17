@@ -50,6 +50,9 @@ sq::SourceFile model(std::string_view source) {
   file.cpp_declared_members = {"ns::Owner::run", "Local::create"};
   file.cpp_static_members = {"Local::create"};
   file.cpp_blocked_members = {"ns::Owner::run"};
+  file.cpp_return_blocked_factories = {"ns::overloaded"};
+  file.cpp_fields.push_back({"Panel", "brush", "::Brush", true, true});
+  file.cpp_field_receivers.push_back({"this", {{"panel", true}, {"brush", false}}, true});
   file.imports.push_back({"write", "disk", "save"});
   auto &function = file.functions.emplace_back();
   function.name = "store";
@@ -60,6 +63,7 @@ sq::SourceFile model(std::string_view source) {
   function.file_local = true;
   function.static_member = true;
   function.cpp_template = true;
+  function.cpp_return_type = {1, "ns", true};
   function.member = true;
   function.scope = "Service";
   function.exports = {"default", "store"};
@@ -69,6 +73,9 @@ sq::SourceFile model(std::string_view source) {
   call = {"write", 4, 5, {}, false, 10, 80, branches};
   call.receiver = 1;
   call.cpp_name = 1;
+  call.cpp_receiver_initializer = sq::CallSite{1, 4};
+  call.cpp_receiver_pointer = true;
+  call.cpp_field_receiver = 1;
   call.arguments.push_back({"data=", 1, 4, 12, 0, {"data", "value"}, sq::BindingKind::keyword,
                             0, 4, static_cast<sq::ByteOffset>(source.size())});
   function.assignments.push_back({"saved", {"data"}, 10, 82, 4, 5, sq::CallSite{10, 80},
@@ -102,6 +109,23 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_EQ(cached->cpp_declared_members, file.cpp_declared_members);
   EXPECT_EQ(cached->cpp_static_members, file.cpp_static_members);
   EXPECT_EQ(cached->cpp_blocked_members, file.cpp_blocked_members);
+  EXPECT_EQ(cached->cpp_return_blocked_factories, file.cpp_return_blocked_factories);
+  ASSERT_EQ(cached->cpp_fields.size(), 1U);
+  const auto &field = cached->cpp_fields.front();
+  EXPECT_EQ(field.owner, "Panel");
+  EXPECT_EQ(field.name, "brush");
+  EXPECT_EQ(field.type, "::Brush");
+  EXPECT_TRUE(field.pointer);
+  EXPECT_TRUE(field.file_local);
+  ASSERT_EQ(cached->cpp_field_receivers.size(), 1U);
+  const auto &receiver = cached->cpp_field_receivers.front();
+  EXPECT_EQ(receiver.type, "this");
+  EXPECT_TRUE(receiver.pointer);
+  ASSERT_EQ(receiver.fields.size(), 2U);
+  EXPECT_EQ(receiver.fields.front().name, "panel");
+  EXPECT_TRUE(receiver.fields.front().pointer);
+  EXPECT_EQ(receiver.fields.back().name, "brush");
+  EXPECT_FALSE(receiver.fields.back().pointer);
   EXPECT_TRUE(cached->has_errors);
   ASSERT_EQ(cached->imports.size(), 1U);
   EXPECT_EQ(cached->imports.front().local, "write");
@@ -120,10 +144,18 @@ TEST_F(SourceCacheTest, RestoresParsedFactsAndCroppedArgumentSourceAfterReopenin
   EXPECT_TRUE(function.file_local);
   EXPECT_TRUE(function.static_member);
   EXPECT_TRUE(function.cpp_template);
+  EXPECT_EQ(function.cpp_return_type.owner, 1U);
+  EXPECT_EQ(function.cpp_return_type.scope, "ns");
+  EXPECT_TRUE(function.cpp_return_type.pointer);
   EXPECT_TRUE(function.member);
   ASSERT_FALSE(function.calls.empty());
   EXPECT_EQ(function.calls.front().receiver, 1U);
   EXPECT_EQ(function.calls.front().cpp_name, 1U);
+  EXPECT_EQ(function.calls.front().cpp_field_receiver, 1U);
+  EXPECT_TRUE(function.calls.front().cpp_receiver_pointer);
+  ASSERT_TRUE(function.calls.front().cpp_receiver_initializer);
+  EXPECT_EQ(function.calls.front().cpp_receiver_initializer->offset, 1U);
+  EXPECT_EQ(function.calls.front().cpp_receiver_initializer->end_offset, 4U);
   EXPECT_EQ(function.scope, "Service");
   EXPECT_EQ(function.exports, (sq::Names{"default", "store"}));
   ASSERT_EQ(function.parameters.size(), 1U);
@@ -224,10 +256,17 @@ TEST_F(SourceCacheTest, RequiresMatchingProjectPathLanguageAndExactBytes) {
 TEST_F(SourceCacheTest, RejectsDanglingCallNameIndices) {
   const std::string source = "data=" + std::string(250, 'x');
   sq::SourceCache cache(cache_path, root);
-  for (const bool receiver : {true, false}) {
+  for (int test = 0; test < 5; ++test) {
     auto file = model(source);
-    auto &call = file.functions.front().calls.front();
-    (receiver ? call.receiver : call.cpp_name) = 2;
+    auto &fn = file.functions.front();
+    auto &call = fn.calls.front();
+    switch (test) {
+    case 0: call.receiver = 2; break;
+    case 1: call.cpp_name = 2; break;
+    case 2: call.cpp_field_receiver = 2; break;
+    case 3: fn.cpp_return_type.owner = 2; break;
+    case 4: call.cpp_receiver_initializer = sq::CallSite{5, 12}; break;
+    }
     cache.store(file, source);
     EXPECT_FALSE(cache.load(file.path, file.language, source));
   }

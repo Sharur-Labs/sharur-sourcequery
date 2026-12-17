@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "completion.hpp"
+#include "graph_query.hpp"
 #include "line_editor.hpp"
 #include "pack.hpp"
 #include "query_lexer.hpp"
@@ -1236,7 +1237,16 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
       return query_pack(root, options, queries, output, errors);
     }
     std::vector<Rule> rules;
-    auto engine = std::make_unique<QueryEngine>(discover(root, errors, &rules));
+    auto files = discover(root, errors, &rules);
+    if (standalone) {
+      const auto &query = options.queries.front().value;
+      if (query_syntax::keyword(query_syntax::Lexer(query).next(), "GRAPH")) {
+        print_result(output, errors, query_snapshot_graph(files, query, options.bindings),
+                     options.format, rules);
+        return 0;
+      }
+    }
+    auto engine = std::make_unique<QueryEngine>(std::move(files));
     if (standalone) {
       print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
                    options.format, rules, engine.get());

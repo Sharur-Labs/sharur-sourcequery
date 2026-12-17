@@ -3,6 +3,8 @@
 
 Example:
     python3 tests/ab/static_resolution.py /tmp/sq-before build/sourcequery /tmp/source-snapshot
+
+Use --controls cpp-receivers when the baseline already supports typed C++ receivers.
 """
 
 import argparse
@@ -105,6 +107,69 @@ class Worker {
 """,
 }
 
+CPP_RECEIVER_FIXTURE = {
+    "receiver.hpp": """#pragma once
+namespace api {
+struct Worker {
+  void finish() {} // target worker_finish
+};
+struct Other {
+  void finish() {} // target other_finish
+};
+struct VirtualWorker {
+  virtual void finish() {}
+};
+struct Holder {
+  Worker value;
+  Worker *pointer;
+  Worker buffer[1];
+  VirtualWorker *virtual_worker;
+  void visit(Other &other) {
+    value.finish(); // gain worker_finish
+    this->pointer->finish(); // gain worker_finish
+    {
+      auto &value = other;
+      value.finish(); // no-target
+    }
+    value.finish(); // gain worker_finish
+    this->buffer[0].finish(); // no-target
+    this->virtual_worker->finish(); // no-target
+  }
+};
+struct Container { Holder holder; };
+}
+""",
+    "receiver.cpp": """#include "receiver.hpp"
+namespace api {
+Worker snapshot(int = 0) { return {}; } // target snapshot
+Worker *snapshot_pointer() { return nullptr; }
+Worker unavailable();
+Worker overloaded() { return {}; }
+Other overloaded(int) { return {}; }
+void factories() {
+  auto value = snapshot(); // keep snapshot
+  value.finish(); // gain worker_finish
+  auto pointer = snapshot_pointer();
+  pointer->finish(); // gain worker_finish
+  auto external = unavailable();
+  external.finish(); // no-target
+  auto ambiguous = overloaded();
+  ambiguous.finish(); // no-target
+}
+void indirect(Other (*snapshot)()) {
+  auto value = snapshot(); // no-target
+  value.finish(); // no-target
+}
+void fields(Holder &object, Holder *pointer, Container &container, Other &other) {
+  object.value.finish(); // gain worker_finish
+  pointer->pointer->finish(); // gain worker_finish
+  container.holder.value.finish(); // gain worker_finish
+  other.finish(); // keep other_finish
+}
+}
+""",
+}
+
 
 @dataclass(frozen=True)
 class Definition:
@@ -193,13 +258,12 @@ def snapshot(executable, project, page_size):
         require(row["status"] in {"unresolved", "unsupported", "ambiguous", "resolved"} and
                 ((target is not None) == (row["status"] == "resolved")), f"Invalid resolution status {row}")
         resolutions.append(Resolution(row["status"], target))
-    languages = {row["path"]: row["language"] for row in files}
-    return sites, resolutions, languages
+    return files, list(definitions.values()), sites, resolutions
 
 
 def compare_sites(baseline, candidate, project, page_size):
-    before_sites, before, before_languages = snapshot(baseline, project, page_size)
-    after_sites, after, after_languages = snapshot(candidate, project, page_size)
+    before_files, before_definitions, before_sites, before = snapshot(baseline, project, page_size)
+    after_files, after_definitions, after_sites, after = snapshot(candidate, project, page_size)
     if before_sites != after_sites:
         missing = Counter(before_sites) - Counter(after_sites)
         added = Counter(after_sites) - Counter(before_sites)
@@ -208,19 +272,21 @@ def compare_sites(baseline, candidate, project, page_size):
                              f"Missing examples {[str(site) for site in list(missing)[:5]]}\n"
                              f"Added examples {[str(site) for site in list(added)[:5]]}")
         raise ValueError("Call-site order changed across pages")
-    require(before_languages == after_languages, "Indexed files or languages changed")
-    return before_sites, before, after, before_languages
+    require(before_files == after_files, "Indexed file rows changed")
+    require(before_definitions == after_definitions, "Indexed function definitions changed")
+    languages = {row["path"]: row["language"] for row in before_files}
+    return before_sites, before, after, languages
 
 
-def check_controls(baseline, candidate):
+def check_controls(baseline, candidate, fixture):
     with tempfile.TemporaryDirectory(prefix="sourcequery-static-resolution-") as directory:
         project = Path(directory)
-        write_sources(project, FIXTURE)
+        write_sources(project, fixture)
         sites, before, after, _ = compare_sites(baseline, candidate, project, page_size=3)
 
     locations = {}
     expectations = {}
-    for path, source in FIXTURE.items():
+    for path, source in fixture.items():
         delimiter = "# " if path.endswith(".py") else "// "
         for line, text in enumerate(source.splitlines(), 1):
             marker = text.partition(delimiter)[2].split()
@@ -297,6 +363,8 @@ def main():
     parser.add_argument("--page-size", type=int, default=1000)
     parser.add_argument("--sample", type=int, default=12, help="Sample size per kind of target change")
     parser.add_argument("--expect-baseline", type=int, nargs=2, metavar=("RESOLVED", "SITES"))
+    parser.add_argument("--controls", choices=("static", "cpp-receivers"), default="static",
+                        help="Select the controlled fixture for the two builds")
     args = parser.parse_args()
     if not 1 <= args.page_size <= 1000 or args.sample < 0:
         parser.error("--page-size must be in [1, 1000] and --sample must be nonnegative")
@@ -311,7 +379,11 @@ def main():
             require(observed == args.expect_baseline,
                     f"Baseline resolved/sites {observed}, expected {args.expect_baseline}")
         show_changes(project, sites, before, after, languages, args.sample)
-        check_controls(baseline, candidate)
+        if args.controls == "cpp-receivers":
+            require(all(old.target is None or old.target == new.target for old, new in zip(before, after)),
+                    "C++ receiver inference lost or changed a baseline target")
+        fixture = CPP_RECEIVER_FIXTURE if args.controls == "cpp-receivers" else FIXTURE
+        check_controls(baseline, candidate, fixture)
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Static resolution A/B failed. {error}", file=sys.stderr)
         return 1

@@ -1,10 +1,12 @@
 #include "graph_query.hpp"
+#include "flow.hpp"
 #include "graph.hpp"
 #include "query_lexer.hpp"
 
 #include <charconv>
 #include <limits>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 
 namespace sq {
@@ -334,21 +336,91 @@ std::vector<std::size_t> graph_distances(const CodeGraph &graph, std::uint32_t f
   return distances;
 }
 
-Result query_graph(const QueryEngine &engine, std::string_view sql, const Bindings &parameters) {
-  const auto request = parse(sql, parameters);
-  const auto graph = engine.code_graph();
+namespace {
+Result graph_page(const CodeGraph &graph, const GraphQuery &request) {
   Page page(request);
   switch (request.view) {
   case View::files:
-    files(*graph, page);
+    files(graph, page);
     break;
   case View::functions:
-    functions(*graph, request, page);
+    functions(graph, request, page);
     break;
   case View::calls:
-    calls(*graph, request, page);
+    calls(graph, request, page);
     break;
   }
   return std::move(page.result);
+}
+} // namespace
+
+Result query_graph(const QueryEngine &engine, std::string_view sql, const Bindings &parameters) {
+  const auto request = parse(sql, parameters);
+  return graph_page(*engine.code_graph(), request);
+}
+
+Result query_snapshot_graph(const std::vector<SourceFile> &snapshot, std::string_view sql,
+                            const Bindings &parameters) {
+  const auto request = parse(sql, parameters);
+  CodeGraph graph;
+  std::unordered_map<const Function *, std::uint32_t> ids;
+  constexpr auto max_id = std::numeric_limits<std::uint32_t>::max();
+  if (snapshot.size() > max_id) {
+    throw QueryError("Code graph capacity exceeded.");
+  }
+  std::size_t function_count = 0, call_count = 0;
+  for (const auto &source : snapshot) {
+    if (source.functions.size() > max_id - function_count) {
+      throw QueryError("Code graph capacity exceeded.");
+    }
+    function_count += source.functions.size();
+    if (request.view == View::calls) {
+      for (const auto &fn : source.functions) {
+        call_count += fn.calls.size();
+      }
+    }
+  }
+  if (request.view != View::files) {
+    graph.functions.reserve(function_count);
+  }
+  if (request.view == View::calls) {
+    ids.reserve(function_count);
+    graph.calls.reserve(call_count);
+  }
+  graph.files.reserve(snapshot.size());
+  for (const auto &source : snapshot) {
+    const auto file_id = static_cast<std::uint32_t>(graph.files.size() + 1);
+    auto &file = graph.files.emplace_back(GraphFile{source.path, source.language, source.has_errors});
+    file.functions = source.functions.size();
+    for (const auto &fn : source.functions) {
+      file.calls += fn.calls.size();
+      if (request.view == View::files) {
+        continue;
+      }
+      graph.functions.push_back({file_id, fn.name, fn.line, fn.column});
+      if (request.view != View::calls) {
+        continue;
+      }
+      const auto id = static_cast<std::uint32_t>(graph.functions.size());
+      ids.emplace(&fn, id);
+      for (const auto &call : fn.calls) {
+        graph.calls.push_back({id, 0, call.callee, {}, call.line, call.column});
+      }
+    }
+  }
+  // visit_links emits exactly one resolution per call in snapshot order,
+  // including calls with no arguments. Other views only need site counts.
+  if (!graph.calls.empty()) {
+    std::size_t index = 0;
+    visit_links(snapshot, {}, [&](const Call &, const CallResolution &target) {
+      auto &call = graph.calls.at(index++);
+      call.to = target.function ? ids.at(target.function) : 0;
+      call.status = target.status;
+    });
+    if (index != graph.calls.size()) {
+      throw QueryError("Incomplete graph target index.");
+    }
+  }
+  return graph_page(graph, request);
 }
 } // namespace sq
