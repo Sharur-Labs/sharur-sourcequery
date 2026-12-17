@@ -368,23 +368,30 @@ Result query_snapshot_graph(const std::vector<SourceFile> &snapshot, std::string
   if (snapshot.size() > max_id) {
     throw QueryError("Code graph capacity exceeded.");
   }
-  if (request.view == View::calls) {
-    std::size_t count = 0;
-    for (const auto &source : snapshot) {
+  std::size_t function_count = 0, call_count = 0;
+  for (const auto &source : snapshot) {
+    if (source.functions.size() > max_id - function_count) {
+      throw QueryError("Code graph capacity exceeded.");
+    }
+    function_count += source.functions.size();
+    if (request.view == View::calls) {
       for (const auto &fn : source.functions) {
-        count += fn.calls.size();
+        call_count += fn.calls.size();
       }
     }
-    graph.calls.reserve(count);
+  }
+  if (request.view != View::files) {
+    graph.functions.reserve(function_count);
+  }
+  if (request.view == View::calls) {
+    ids.reserve(function_count);
+    graph.calls.reserve(call_count);
   }
   graph.files.reserve(snapshot.size());
   for (const auto &source : snapshot) {
     const auto file_id = static_cast<std::uint32_t>(graph.files.size() + 1);
     auto &file = graph.files.emplace_back(GraphFile{source.path, source.language, source.has_errors});
     file.functions = source.functions.size();
-    if (file.functions > max_id - graph.functions.size()) {
-      throw QueryError("Code graph capacity exceeded.");
-    }
     for (const auto &fn : source.functions) {
       file.calls += fn.calls.size();
       if (request.view == View::files) {
