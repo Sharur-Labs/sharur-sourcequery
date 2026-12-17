@@ -324,9 +324,6 @@ handoffs and cannot establish runtime execution. It has no `LIMIT` or
 
 ## Follow data lineage from source to sink
 
-For a worked example with two sinks and a negative control, see
-[Taint and sink analysis](#taint-and-sink-analysis).
-
 Suppose the question is whether the agenda title supplies the card label.
 The source is the `title` parameter of `buildCard` at `agenda.js:4:27`.
 The sink is the receiving `label` parameter of `makeCard` at `board.js:1:26`.
@@ -384,88 +381,6 @@ sequence, start with `BUILTIN = 'LIFECYCLE'` and use `KIND` for events,
 for example `KIND = 'assignment' THEN KIND = 'argument'`. Hops begin at
 zero for this command. Inspect the table for destination evidence and use
 the separate status call for structured labels.
-
-## Taint and sink analysis
-
-Which image uses the album cover? Treat `cover` as the **source**.
-Here **taint** means tracking that value through assignments and calls.
-Each image's `src` binding is a **sink**, a place that consumes a value.
-You choose what to track. Sourcequery models possible paths through syntax
-and makes no judgment about the value's trustworthiness.
-
-Save this as `gallery.tsx` in an empty directory. Set the
-[reference adapter](#reference-adapter) root to that directory.
-
-```tsx
-function Gallery(cover, badge) {
-  const preview = cover;
-  return <div>
-    <img src={preview} />
-    <img src={badge} />
-  </div>
-}
-```
-
-### Find the sinks and trace the source
-
-Send each request separately. Check that coverage is complete before
-interpreting the trace.
-
-```json
-{"op":"coverage"}
-```
-
-```json
-{"op":"calls_from","file":"gallery.tsx","caller":"Gallery"}
-```
-
-```json
-{"op":"trace_tree","file":"gallery.tsx","caller":"Gallery","parameter":"cover","callee":"src"}
-```
-
-`calls_from` lists two `src` sites. The trace from `cover` shows one handoff.
-
-```text
-gallery.tsx:1:1 Gallery(cover)
-   parameter cover at gallery.tsx:1:18
-└─ src ← argument 1: preview [sink]
-   at gallery.tsx:4:10  via preview
-   assigned preview at gallery.tsx:2:9
-   argument at gallery.tsx:4:15
-```
-
-The attribute name starts at column 10. Use **column 15** for the
-destination because that is where the argument expression starts.
-
-### Check the path against a negative control
-
-Keep the source fixed. First target `preview`, then target `badge` on the
-next line. Use `lifecycle` to see the event rows.
-
-```json
-{"op":"lifecycle","file":"gallery.tsx","line":1,"column":18,"name":"cover","target":"gallery.tsx","endline":4,"endcolumn":15,"symbol":"preview"}
-```
-
-```json
-{"op":"lifecycle","file":"gallery.tsx","line":1,"column":18,"name":"cover","target":"gallery.tsx","endline":5,"endcolumn":15,"symbol":"badge"}
-```
-
-| Target | Rows | `destination` | Evidence |
-| --- | ---: | --- | --- |
-| `preview` at `4:15` | 4 | `reached` | Event 3 has `status = destination`. Its parent is assignment 1, whose parent is parameter 0. |
-| `badge` at `5:15` | 4 | `not observed` | Event 3 still ends at `preview` with `status = sink`. No event reached `badge`. |
-
-**Read the destination before counting sinks.** Both walks visit the
-same four events. The return event mentions both names, but it is a
-sibling of the argument event. Follow `parent` to reconstruct the path.
-If coverage is incomplete or the walk reports `limited`, report the
-result as inconclusive.
-
-An agent can report “In `gallery.tsx`, `cover` (`1:18`) flows through
-`preview` (`2:9`) to the first image's `src` argument (`4:15`). No path
-to the second image's `badge` argument (`5:15`) was observed within
-32 steps.” This describes the indexed code. It cannot establish which
-values the caller supplies at runtime.
 
 ## Inspect language syntax in v0.4
 
