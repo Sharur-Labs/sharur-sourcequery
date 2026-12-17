@@ -235,6 +235,7 @@ struct CppReceiver {
 
 using CppBindings = std::unordered_map<std::string_view, std::vector<CppReceiver>>;
 using CppTypeShadows = std::unordered_map<std::string_view, ByteOffset>;
+constexpr std::string_view cpp_using_directive = "using namespace";
 
 auto visible_cpp_receiver(const CppBindings &bindings, std::string_view name, ByteOffset offset,
                           bool include_possible_declarations = false)
@@ -532,6 +533,7 @@ private:
   void c_file_symbols(TSNode root) {
     std::unordered_set<std::string> cpp_methods;
     std::unordered_set<std::string> cpp_classes, cpp_local_classes;
+    std::unordered_set<std::string> cpp_class_definitions, cpp_repeated_classes;
     syntax::walk(root, [&](TSNode node, const Nodes &ancestors) {
       const auto kind = type(node);
       if (cpp() && is_one_of(kind, {"function_definition", "declaration", "field_declaration"})) {
@@ -544,6 +546,14 @@ private:
                     (kind == "namespace_definition" && cpp_has_child(node, "inline")))) {
         const auto scope = c_scope(ancestors);
         file_->cpp_return_blocked_factories.push_back(join(scope, scope.size()) + "::");
+      } else if (cpp() && kind == "namespace_definition") {
+        const auto name = field(node, "name");
+        if (type(name) == "nested_namespace_specifier" &&
+            (cpp_has_child(name, "inline") || cpp_has_child(name, "nested_namespace_specifier"))) {
+          auto scope = c_scope(ancestors);
+          scope.emplace_back(text(first_named(name)));
+          file_->cpp_return_blocked_factories.push_back(join(scope, scope.size()) + "::");
+        }
       }
       if (is_class(kind)) {
         auto scope = c_scope(ancestors);
@@ -553,6 +563,10 @@ private:
           const auto full = join(scope, scope.size());
           c_classes_.insert(full);
           if (cpp() && !cpp_unsupported_definition(ancestors)) {
+            if (!ts_node_is_null(field(node, "body")) &&
+                !cpp_class_definitions.insert(full).second) {
+              cpp_repeated_classes.insert(full);
+            }
             const bool local = cpp_file_local(ancestors);
             auto &seen = local ? cpp_local_classes : cpp_classes;
             auto &classes = local ? file_->cpp_local_classes : file_->cpp_classes;
@@ -626,6 +640,14 @@ private:
       }
       return true;
     });
+    auto &typed_fields = file_->cpp_fields;
+    if (!cpp_repeated_classes.empty()) {
+      typed_fields.erase(std::remove_if(typed_fields.begin(), typed_fields.end(),
+                                        [&](const CppField &field) {
+                                          return cpp_repeated_classes.count(field.owner) != 0;
+                                        }),
+                         typed_fields.end());
+    }
   }
 
   auto parameter_nodes(TSNode node) const -> Nodes {
@@ -924,6 +946,14 @@ private:
     if (type(declared) != "placeholder_type_specifier" && !cpp_type_path(declared)) {
       return {};
     }
+    if (std::any_of(ancestors.begin(), ancestors.end(), [&](TSNode parent) {
+          const auto name = field(parent, "name");
+          return type(parent) == "namespace_definition" &&
+                 type(name) == "nested_namespace_specifier" &&
+                 cpp_has_child(name, "nested_namespace_specifier");
+        })) {
+      return {};
+    }
     // The function node is inside any pointer/reference layers of the result.
     // Layers inside it belong to the name or denote a more complex declarator.
     auto declarator = field(definition, "declarator");
@@ -1032,12 +1062,17 @@ private:
            });
   }
 
-  auto cpp_factory_initializer(TSNode value, const CppBindings &bindings) const
+  auto cpp_factory_initializer(TSNode value, const CppBindings &bindings, bool using_directive) const
       -> std::optional<CallSite> {
     while (type(value) == "parenthesized_expression") {
       value = first_named(value);
     }
-    const auto name = plain_target(field(value, "function"));
+    const auto callee = field(value, "function");
+    if (using_directive &&
+        (type(callee) != "qualified_identifier" || !ts_node_is_null(field(callee, "scope")))) {
+      return std::nullopt;
+    }
+    const auto name = plain_target(callee);
     if (!ts_node_is_null(name) &&
         visible_cpp_receiver(bindings, text(name), start(name), true) != nullptr) {
       return std::nullopt;
@@ -1081,10 +1116,10 @@ private:
     const auto owner =
         conditional ? std::string{} : cpp_receiver_type(declaration, shadows, true, &imported_type);
     const auto declared = field(declaration, "type");
-    const auto using_directive = shadows.find("");
+    const auto directive = shadows.find(cpp_using_directive);
+    const bool using_directive = directive != shadows.end() && start(declared) < directive->second;
     const bool deduced = local && !conditional && type(declared) == "placeholder_type_specifier" &&
-                         text(declared) == "auto" &&
-                         (using_directive == shadows.end() || start(declared) >= using_directive->second);
+                         text(declared) == "auto";
     for (const auto declarator : fields(declaration, "declarator")) {
       const bool direct_init = local && cpp_value_initialization(declarator, bindings);
       if (local && !direct_init && c_declares_function(declarator)) {
@@ -1103,7 +1138,8 @@ private:
                                           "reference_declarator", "parenthesized_declarator"});
           }));
       const auto initializer = deduced && simple && type(declarator) == "init_declarator"
-                                   ? cpp_factory_initializer(field(declarator, "value"), bindings)
+                                   ? cpp_factory_initializer(field(declarator, "value"), bindings,
+                                                             using_directive)
                                    : std::nullopt;
       for (const auto name : c_bindings(declarator)) {
         if (ts_node_is_missing(name)) {
@@ -1142,7 +1178,7 @@ private:
       const auto scope = cpp_declaration_end(node, ancestors);
       auto aliases = fields(node, kind == "type_definition" ? "declarator" : "name");
       if (kind == "using_declaration" && cpp_has_child(node, "namespace")) {
-        auto &active_end = shadows[""];
+        auto &active_end = shadows[cpp_using_directive];
         active_end = std::max(active_end, scope);
       } else if (kind == "using_declaration") {
         auto imported = first_named(node);

@@ -138,4 +138,20 @@ struct Panel {
     EXPECT_EQ(link.target, nullptr);
   }
 }
+
+TEST(NativeCppFieldReceivers, KeepsAlternativeClassDefinitionsUnresolved) {
+  const std::vector files{
+      parse("widget.cpp", R"(struct Widget { void draw(int value) {} };
+struct Smart { Widget *operator->(); };
+#if FLAG
+struct Panel { Widget *widget; };
+#else
+struct Panel { Smart widget; };
+#endif
+void repaint(Panel &panel, int value) { panel.widget->draw(value); })"),
+  };
+  const auto result = sq::links(files);
+  ASSERT_EQ(result.size(), 1U);
+  EXPECT_EQ(result[0].target, nullptr);
+}
 } // namespace
