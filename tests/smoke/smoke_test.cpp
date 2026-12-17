@@ -317,6 +317,9 @@ TEST(SmokeExample, AgendaTourRunsInShellAndCi) {
   ASSERT_EQ(trace.exit_status, 0) << trace.output;
   EXPECT_NE(trace.output.find("caption.js:1 formatCaption(text)"), std::string::npos)
       << trace.output;
+  EXPECT_NE(trace.output.find("board.js:1 makeCard(label)"), std::string::npos) << trace.output;
+  EXPECT_NE(trace.output.find("assigned caption at agenda.js:5:11"), std::string::npos)
+      << trace.output;
   EXPECT_NE(trace.output.find("label [caption-handoff]"), std::string::npos) << trace.output;
   EXPECT_NE(trace.output.find("label [caption-sequence]"), std::string::npos) << trace.output;
 

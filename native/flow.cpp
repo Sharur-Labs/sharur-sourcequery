@@ -20,7 +20,10 @@
 
 namespace sq {
 namespace {
-using Origins = std::map<int, std::size_t>;
+// Positive keys denote formal positions. Negative keys identify call results
+// within this function, so each result follows the same lexical alias rules.
+using Origins = std::map<std::int64_t, std::size_t>;
+using ResultSites = std::map<std::pair<ByteOffset, ByteOffset>, std::int64_t>;
 
 struct Alias {
   const Assignment *assignment;
@@ -52,7 +55,8 @@ public:
       }
       for (const auto &[position, alias] : binding->origins) {
         const std::string_view previous_name =
-            alias == 0 ? parameters_.at(position)->name : aliases_[alias].assignment->name;
+            alias == 0 ? parameters_.at(static_cast<int>(position))->name
+                       : aliases_[alias].assignment->name;
         const bool renamed = target != nullptr && !target->name.empty() &&
                              target->name != previous_name;
         const auto length = aliases_[alias].length + static_cast<std::size_t>(renamed);
@@ -67,6 +71,11 @@ public:
       }
     }
     return result;
+  }
+
+  void bind_result(const Assignment &assignment, std::int64_t site, Origins &origins) {
+    aliases_.push_back({&assignment, 0, 1});
+    origins.emplace(site, aliases_.size() - 1);
   }
 
   void assign(const Assignment &assignment, Origins origins) {
@@ -147,7 +156,7 @@ public:
     });
   }
 
-  void advance(std::size_t offset) {
+  void advance(std::size_t offset, const ResultSites *sites = nullptr) {
     while (next_ < assignments_.size() && assignments_[next_]->offset <= offset) {
       // Parallel assignment reads every right-hand side before writing any target.
       const auto assignment_offset = assignments_[next_]->offset;
@@ -155,6 +164,13 @@ public:
       while (next_ < assignments_.size() && assignments_[next_]->offset == assignment_offset) {
         const auto *assignment = assignments_[next_++];
         auto origins = bindings.origins(assignment->identifiers, assignment_offset, assignment);
+        if (sites && assignment->result_call) {
+          const auto span = *assignment->result_call;
+          const auto site = sites->find({span.offset, span.end_offset});
+          if (site != sites->end()) {
+            bindings.bind_result(*assignment, site->second, origins);
+          }
+        }
         updates.emplace_back(assignment, std::move(origins));
       }
       for (auto &[assignment, origins] : updates) {
@@ -1004,31 +1020,81 @@ private:
 };
 } // namespace
 
+bool forwards_argument(const SourceFile &file, const Call &call) {
+  if (file.language != "cpp" || !call.supported || call.arguments.size() != 1 ||
+      call.arguments.front().kind != BindingKind::positional) {
+    return false;
+  }
+  std::string_view name = call.cpp_name ? file.cpp_call_names.at(call.cpp_name - 1) : call.callee;
+  if (name.substr(0, 2) == "::") {
+    name.remove_prefix(2);
+  }
+  return name == "std::move" || name == "std::forward" || name == "std::as_const" ||
+         name == "std::move_if_noexcept" || name == "std::forward_like";
+}
+
 void visit_flows(const Function &function, const FlowVisitor &visit,
-                 const std::function<bool()> &cancelled) {
-  if (function.parameters.empty() || function.calls.empty()) {
+                 const std::function<bool()> &cancelled, const ResultVisitor &results) {
+  if (function.parameters.empty() || (function.calls.empty() &&
+                                      (!results || function.returns.empty()))) {
     return;
   }
-  std::vector<const Argument *> arguments;
+  struct Read {
+    ByteOffset offset;
+    const Identifiers *names;
+    const Argument *argument;
+    CallSite span;
+  };
+  std::vector<Read> reads;
+  ResultSites sites;
   for (const auto &call : function.calls) {
     detail::check_cancelled(cancelled);
+    if (results && !call.arguments.empty() && call.end_offset > call.offset) {
+      sites.emplace(std::make_pair(call.offset, call.end_offset),
+                    -1 - (&call - function.calls.data()));
+    }
     for (const auto &argument : call.arguments) {
-      arguments.push_back(&argument);
+      const auto length = argument.original_text_length != 0
+                              ? argument.original_text_length
+                              : static_cast<ByteOffset>(argument.text.size());
+      reads.push_back({argument.offset, &argument.identifiers, &argument,
+                       {argument.offset, argument.offset + length}});
     }
   }
-  std::stable_sort(arguments.begin(), arguments.end(), [](const auto *left, const auto *right) {
-    return left->offset < right->offset;
+  if (results) {
+    for (const auto &returned : function.returns) {
+      reads.push_back({returned.offset, &returned.identifiers, nullptr,
+                       returned.result_call.value_or(CallSite{})});
+    }
+  }
+  std::stable_sort(reads.begin(), reads.end(), [](const auto &left, const auto &right) {
+    return left.offset < right.offset;
   });
 
   AssignmentWalk walk(function);
   std::vector<const Assignment *> assignments;
-  for (const auto *argument : arguments) {
+  for (const auto &read : reads) {
     detail::check_cancelled(cancelled);
-    walk.advance(argument->offset);
-    for (const auto &[position, alias] :
-         walk.bindings.origins(argument->identifiers, argument->offset)) {
+    walk.advance(read.offset, sites.empty() ? nullptr : &sites);
+    auto origins = walk.bindings.origins(*read.names, read.offset);
+    if (!sites.empty() && read.span.end_offset > read.span.offset) {
+      const auto site = sites.find({read.span.offset, read.span.end_offset});
+      if (site != sites.end()) {
+        origins.emplace(site->second, 0);
+      }
+    }
+    for (const auto &[position, alias] : origins) {
       walk.bindings.alias_assignments(alias, assignments);
-      visit(*walk.bindings.parameter(position), *argument, assignments);
+      if (position < 0) {
+        results(nullptr, &function.calls.at(-1 - position), read.argument, assignments);
+      } else {
+        const auto *parameter = walk.bindings.parameter(static_cast<int>(position));
+        if (read.argument) {
+          visit(*parameter, *read.argument, assignments);
+        } else {
+          results(parameter, nullptr, nullptr, assignments);
+        }
+      }
     }
   }
 }

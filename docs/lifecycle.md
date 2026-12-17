@@ -73,6 +73,11 @@ first column can therefore skip numbers. If even a single complete path
 exceeds the byte budget, the query reports an error.
 
 A walk entering a function through an argument returns to that same call.
+For [recognized C++ forwarding operations](querying.md#follow-a-call-result)
+such as `std::move(value)`, the argument connects directly to the call
+result even when the library implementation is absent. Other unresolved
+calls stop the walk. TRACE can show those speculative continuations as
+`possible`.
 When a walk starts inside a function there is no prior caller context.
 The engine follows the returned value to each statically resolved calling
 site, including calls that pass no arguments. Unresolved and ambiguous

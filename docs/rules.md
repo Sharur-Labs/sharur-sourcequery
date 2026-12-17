@@ -98,7 +98,7 @@ first group. `INPUT` is available only in rules without `THEN`.
 ```sql
 RULE 'caption-sequence'
   WHEN BUILTIN = 'TRACE' AND PATH = 'agenda.js' AND CROSSES_MODULE = TRUE
-  THEN PATH = 'caption.js' AND STATUS = 'terminal'
+  THEN PATH = 'caption.js' AND CALLEE = 'formatCaption'
   EMIT 'The title crosses into the caption module and reaches the formatter';
 
 RULE 'caption-return'
@@ -107,7 +107,7 @@ RULE 'caption-return'
   EMIT 'The caption helper returns the value through a local alias';
 ```
 
-The first rule labels the terminal handoff at `caption.js:7:12` in the
+The first rule labels the formatter handoff at `caption.js:7:12` in the
 [agenda tour](../examples/agenda/README.md). Run the same TRACE with
 `TO 'formatCaption'` and the earlier handoff is omitted, leaving no match
 for the sequence. The second rule labels the return at `layout.js:3:3` in

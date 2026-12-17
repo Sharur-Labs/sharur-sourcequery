@@ -1215,7 +1215,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.2\n";
+    output << "sourcequery 0.3\n";
     return 0;
   }
   try {

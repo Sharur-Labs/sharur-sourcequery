@@ -17,7 +17,7 @@ namespace {
 namespace fs = std::filesystem;
 
 // Bump this for incompatible format, extraction, or language grammar changes.
-constexpr std::string_view format = "SQSC\x04";
+constexpr std::string_view format = "SQSC\x05";
 constexpr std::size_t max_entry_bytes = std::size_t{64} * 1024 * 1024;
 // Keep these static spellings in sync with lifecycle_syntax::branch_arm and
 // Ruby's branch extraction. BranchArm's views outlive the deserialization buffer.

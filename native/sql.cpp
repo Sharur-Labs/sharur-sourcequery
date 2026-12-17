@@ -327,6 +327,10 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
                                         "column, offset) VALUES (?, ?, ?, ?, ?, ?)");
   const auto add_flow =
       prepare(db, "INSERT INTO _flow_edges(parameter_id, argument_id, via) VALUES (?, ?, ?)");
+  const auto add_return_parameter = prepare(db, "INSERT OR IGNORE INTO _return_parameters VALUES (?)");
+  const auto add_return_call = prepare(db, "INSERT OR IGNORE INTO _return_calls VALUES (?)");
+  const auto add_forwarder = prepare(db, "INSERT INTO _forwarders VALUES (?)");
+  const auto add_consumer = prepare(db, "INSERT INTO _result_uses VALUES (?, ?, ?, ?)");
   const auto add_alias_sites = prepare(db, "INSERT INTO _trace_alias_sites VALUES (?, ?)");
   const auto add_use = prepare(db, "INSERT INTO parameter_uses(parameter_id, argument_id, line, "
                                    "column, via) VALUES (?, ?, ?, ?, ?)");
@@ -374,12 +378,16 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
         parameter_ids.push_back({parameters, function.parameters.size(), first_parameter_id});
       }
       const auto prior_arguments = argument_count;
+      const auto prior_calls = call_count;
       for (auto &call : function.calls) {
         detail::check_cancelled(cancelled);
         const auto call_id =
             insert(add_call.get(), function_id, call.callee, call.line, call.column);
-        if (call_graph == CallGraphIndex::enabled && call_id != ++call_count) {
+        if (call_id != ++call_count) {
           throw QueryError("Unexpected call index order.");
+        }
+        if (forwards_argument(file, call)) {
+          insert(add_forwarder.get(), call_id);
         }
         for (auto &argument : call.arguments) {
           detail::check_cancelled(cancelled);
@@ -406,7 +414,20 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
         if (!alias_sites.empty()) {
           insert(add_alias_sites.get(), flow_id, alias_sites);
         }
-      }, cancelled);
+      }, cancelled, [&](const Parameter *parameter, const Call *producer,
+                        const Argument *consumer, const std::vector<const Assignment *> &aliases) {
+        if (parameter) {
+          insert(add_return_parameter.get(), first_parameter_id + (parameter - parameters));
+          return;
+        }
+        const auto call_id = prior_calls + 1 + (producer - function.calls.data());
+        if (!consumer) {
+          insert(add_return_call.get(), call_id);
+          return;
+        }
+        const auto via = alias_path(aliases, alias_sites);
+        insert(add_consumer.get(), call_id, argument_ids.at(consumer), via, alias_sites);
+      });
       // Materialize one path at a time. A long series of assignments can
       // have many shared prefixes and quadratic total path text.
       std::vector<std::uint32_t> path;
@@ -493,7 +514,7 @@ void load_index(sqlite3 *db, std::vector<SourceFile> &files,
   if (argument_count != argument_id) {
     throw QueryError("Incomplete argument index.");
   }
-  if (call_count != call_id) {
+  if (call_graph == CallGraphIndex::enabled && call_count != call_id) {
     throw QueryError("Incomplete call target index.");
   }
 }
@@ -1061,6 +1082,17 @@ QueryEngine::QueryEngine(std::vector<SourceFile> files, const std::function<bool
     }
     execute(db_, "PRAGMA foreign_keys = ON; BEGIN;");
     execute(db_, index_schema);
+    // Direct argument flows stay distinct from consuming a call's result.
+    execute(db_, R"sql(
+CREATE TABLE _return_parameters (id INTEGER PRIMARY KEY);
+CREATE TABLE _return_calls (id INTEGER PRIMARY KEY);
+CREATE TABLE _forwarders (id INTEGER PRIMARY KEY);
+CREATE TABLE _result_uses (
+    producer INTEGER NOT NULL, consumer INTEGER NOT NULL, via TEXT NOT NULL, positions BLOB,
+    UNIQUE(producer, consumer)
+);
+CREATE INDEX result_uses_by_consumer ON _result_uses(consumer);
+)sql");
     // The flow edge rowid identifies a sparse entry only when it has aliases.
     execute(db_, "CREATE TABLE _trace_alias_sites (flow_id INTEGER PRIMARY KEY, "
                  "positions BLOB NOT NULL);");

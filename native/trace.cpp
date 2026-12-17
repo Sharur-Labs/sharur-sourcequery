@@ -89,54 +89,25 @@ constexpr std::string_view exact_trace_origin = R"sql(
     JOIN files AS file ON file.id = definition.file_id
     WHERE parameter.id = :id)sql";
 
-// Deduplicate the parameters reachable from the chosen file before working
-// backward from matches for TO. The filtered path walk then only visits
-// branches that could reach a match and still keeps distinct routes.
-constexpr std::string_view scoped_trace_reachability = R"sql(
-forward_parameters(parameter_id) AS (
-    SELECT id FROM origin
-    WHERE EXISTS (SELECT 1 FROM calls WHERE callee = :callee)
-    UNION
-    SELECT link.target_parameter_id
-    FROM forward_parameters AS forward
-    CROSS JOIN _flow_edges AS edge ON edge.parameter_id = forward.parameter_id
-    CROSS JOIN argument_links AS link ON link.argument_id = edge.argument_id
-    WHERE link.status = 'resolved'
-),
-forward_edges AS (
-    SELECT edge.parameter_id, argument.call_id,
-           CASE WHEN link.status = 'resolved' THEN link.target_parameter_id END AS target_parameter_id
-    FROM forward_parameters AS forward
-    CROSS JOIN _flow_edges AS edge ON edge.parameter_id = forward.parameter_id
-    CROSS JOIN arguments AS argument ON argument.id = edge.argument_id
-    CROSS JOIN argument_links AS link ON link.argument_id = edge.argument_id
-    LIMIT -1
-),
-reachable(parameter_id) AS (
-    SELECT edge.parameter_id
-    FROM forward_edges AS edge
-    CROSS JOIN calls AS site ON site.id = edge.call_id
-    WHERE site.callee = :callee
-    UNION
-    SELECT edge.parameter_id
-    FROM reachable
-    CROSS JOIN forward_edges AS edge ON edge.target_parameter_id = reachable.parameter_id
-),
-)sql";
-
+// A TO filter first finds a conservative set of argument sites in reverse.
+// A consumed result may depend on any input. The forward walk below checks
+// which actual argument reaches a return in its own invocation.
 constexpr std::string_view trace_reachability = R"sql(
-reachable(parameter_id) AS (
-    SELECT edge.parameter_id
-    FROM calls AS site
-    JOIN arguments AS argument ON argument.call_id = site.id
-    JOIN _flow_edges AS edge ON edge.argument_id = argument.id
+reachable(argument_id) AS (
+    SELECT arg.id FROM calls AS site
+    JOIN arguments AS arg ON arg.call_id = site.id
     WHERE site.callee = :callee
     UNION
-    SELECT edge.parameter_id
+    SELECT link.argument_id
     FROM reachable
-    CROSS JOIN argument_links AS link ON link.target_parameter_id = reachable.parameter_id
-    CROSS JOIN _flow_edges AS edge ON edge.argument_id = link.argument_id
+    CROSS JOIN _flow_edges AS edge ON edge.argument_id = reachable.argument_id
+    CROSS JOIN argument_links AS link ON link.target_parameter_id = edge.parameter_id
     WHERE link.status = 'resolved'
+    UNION
+    SELECT arg.id
+    FROM reachable
+    CROSS JOIN _result_uses AS use ON use.consumer = reachable.argument_id
+    CROSS JOIN arguments AS arg ON arg.call_id = use.producer
 ),
 )sql";
 
@@ -170,61 +141,121 @@ origin AS (
   if (scope_function) {
     sql += " AND definition.name = :function_name";
   }
-  if (filter_callee && !scope_file) {
-    sql += " AND parameter.id IN (SELECT parameter_id FROM reachable)";
-  }
-  // Keep the origin lookup independent of the walk and its final projection.
   sql += "\n    LIMIT -1\n),\n";
   if (filter_callee) {
-    sql += scope_file ? scoped_trace_reachability : trace_reachability;
+    sql += trace_reachability;
   }
+  // A negative argument ID is an internal return event, never an output hop.
+  // Frames contain the exact argument IDs to resume. Pop the active formal
+  // on return so repeated calls such as f(f(x)) are not mistaken for cycles.
   sql += R"sql(walk(origin_id, parameter_id, argument_id, hop, visited, breadcrumbs,
-     argument_path, parent_chain, callee_label) AS (
+     argument_path, parent_chain, callee_label, frames, possible, result_use) AS (
     SELECT origin.id, step.parameter_id, step.argument_id, 1,
            ',' || origin.id || ',', )sql";
   sql += location;
   sql += ", CAST(step.argument_id AS TEXT), '', ";
   sql += callee_label;
-  sql += R"sql(
+  sql += R"sql(, '', 0, NULL
     FROM origin
     JOIN flows AS step ON step.parameter_id = origin.id
     JOIN calls AS step_call ON step_call.id = step.call_id)sql";
-  if (filter_callee && scope_file) {
-    sql += "\n    WHERE origin.id IN (SELECT parameter_id FROM reachable)";
+  if (filter_callee) {
+    sql += "\n    WHERE step.argument_id IN reachable";
   }
   sql += R"sql(
     UNION ALL
     SELECT walk.origin_id, step.parameter_id, step.argument_id, walk.hop + 1,
-           walk.visited || step.parameter_id || ',', walk.breadcrumbs || ' -> ' || )sql";
+           ',' || step.parameter_id || walk.visited, walk.breadcrumbs || ' -> ' || )sql";
   sql += location;
   sql += R"sql(,
            walk.argument_path || '/' || step.argument_id,
            CASE WHEN walk.hop = 1 THEN walk.callee_label
                 ELSE walk.parent_chain || ' → ' || walk.callee_label END, )sql";
   sql += callee_label;
-  sql += R"sql(
+  sql += R"sql(,
+           CASE WHEN EXISTS (SELECT 1 FROM _result_uses WHERE producer = input.call_id)
+                      OR (walk.frames <> '' AND input.call_id IN _return_calls)
+                THEN walk.argument_id || ',' || walk.frames ELSE '' END,
+           walk.possible, NULL
     FROM walk
     CROSS JOIN argument_links AS link ON link.argument_id = walk.argument_id
+    CROSS JOIN arguments AS input ON input.id = walk.argument_id
     CROSS JOIN flows AS step ON step.parameter_id = link.target_parameter_id
     JOIN calls AS step_call ON step_call.id = step.call_id
     WHERE link.status = 'resolved'
       AND instr(walk.visited, ',' || link.target_parameter_id || ',') = 0)sql";
   if (filter_callee) {
-    sql += " AND link.target_parameter_id IN (SELECT parameter_id FROM reachable)";
+    sql += R"sql(
+      AND (step.argument_id IN reachable
+           OR EXISTS (SELECT 1 FROM _result_uses WHERE producer = input.call_id)
+           OR (walk.frames <> '' AND input.call_id IN _return_calls)))sql";
+  }
+  sql += R"sql(
+    UNION ALL
+    -- A returned formal or a library forwarder supplies this invocation's
+    -- result. Unknown bodies can only supply a possible continuation.
+    SELECT walk.origin_id, walk.parameter_id, -walk.argument_id, walk.hop,
+           walk.visited, walk.breadcrumbs, walk.argument_path, walk.parent_chain,
+           walk.callee_label, walk.frames,
+           walk.possible OR (link.status = 'unresolved' AND input.call_id NOT IN _forwarders),
+           NULL
+    FROM walk
+    CROSS JOIN arguments AS input ON input.id = walk.argument_id
+    CROSS JOIN argument_links AS link ON link.argument_id = input.id
+    WHERE (EXISTS (SELECT 1 FROM _result_uses WHERE producer = input.call_id)
+           OR (walk.frames <> '' AND input.call_id IN _return_calls))
+      AND (link.status = 'unresolved' OR
+           (link.target_parameter_id IN _return_parameters
+            AND instr(walk.visited, ',' || link.target_parameter_id || ',') = 0))
+    UNION ALL
+    -- Returning a call result resumes the caller, retaining the inner hops.
+    SELECT walk.origin_id,
+           CAST(substr(walk.visited, instr(substr(walk.visited, 2), ',') + 2) AS INTEGER),
+           -CAST(walk.frames AS INTEGER), walk.hop,
+           substr(walk.visited, instr(substr(walk.visited, 2), ',') + 1),
+           walk.breadcrumbs, walk.argument_path, walk.parent_chain, walk.callee_label,
+           substr(walk.frames, instr(walk.frames, ',') + 1), walk.possible, NULL
+    FROM walk
+    CROSS JOIN arguments AS input ON input.id = -walk.argument_id
+    WHERE walk.frames <> '' AND input.call_id IN _return_calls
+    UNION ALL
+    SELECT walk.origin_id, walk.parameter_id, consumer.id, walk.hop + 1,
+           walk.visited, walk.breadcrumbs || ' -> ' || file.path || ':' ||
+           site.line || ':' || site.column || '[argument ' || consumer.position || ']',
+           walk.argument_path || '/' || consumer.id,
+           CASE WHEN walk.hop = 1 THEN walk.callee_label
+                ELSE walk.parent_chain || ' → ' || walk.callee_label END,
+           CASE WHEN length(site.callee) > 60 THEN substr(site.callee, 1, 59) || '…'
+                ELSE substr(site.callee, 1, 60) END,
+           walk.frames, walk.possible, use.rowid
+    FROM walk
+    CROSS JOIN arguments AS input ON input.id = -walk.argument_id
+    CROSS JOIN _result_uses AS use ON use.producer = input.call_id
+    CROSS JOIN arguments AS consumer ON consumer.id = use.consumer
+    CROSS JOIN calls AS site ON site.id = consumer.call_id
+    CROSS JOIN functions AS fn ON fn.id = site.function_id
+    CROSS JOIN files AS file ON file.id = fn.file_id)sql";
+  if (filter_callee) {
+    sql += "\n    WHERE consumer.id IN reachable OR walk.frames <> ''";
   }
   sql += R"sql(
 )
 SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_function,
        origin.line AS origin_line, origin.parameter_name AS origin_parameter,
        step_file.path, step_definition.name AS function_name,
-       step_parameter.name AS parameter, edge.via, step_call.callee,
+       step_parameter.name AS parameter, coalesce(use.via, edge.via) AS via, step_call.callee,
        argument.position AS argument_position, argument.text AS argument,
        step_call.line AS call_line,
        target_file.path AS target_path, target_function.name AS target_function,
        target.name AS target_parameter, target.line AS target_line,
        CASE
+           WHEN walk.possible THEN 'possible'
+           WHEN link.status = 'unresolved' AND step_call.id IN _forwarders THEN 'forwarded'
            WHEN link.status != 'resolved' THEN link.status
            WHEN instr(walk.visited, ',' || link.target_parameter_id || ',') > 0 THEN 'cycle'
+           WHEN target.id IN _return_parameters AND
+                (EXISTS (SELECT 1 FROM _result_uses WHERE producer = step_call.id)
+                 OR (walk.frames <> '' AND step_call.id IN _return_calls)) THEN 'returned'
            WHEN NOT EXISTS (
                SELECT 1 FROM _flow_edges WHERE parameter_id = target.id
            ) THEN 'terminal'
@@ -233,7 +264,7 @@ SELECT walk.hop, origin.path AS origin_path, origin.function_name AS origin_func
        walk.breadcrumbs,
        origin.id, origin.line, origin.column, step_call.column, walk.argument_path, walk.parent_chain,
        origin.parameter_line, origin.parameter_column, argument.line, argument.column, target.column,
-       CASE WHEN edge.via <> '' THEN (
+       CASE WHEN use.rowid IS NOT NULL THEN use.positions WHEN edge.via <> '' THEN (
            SELECT positions FROM _trace_alias_sites WHERE flow_id = edge.rowid
        ) END
 FROM walk
@@ -244,8 +275,10 @@ CROSS JOIN parameters AS step_parameter ON step_parameter.id = walk.parameter_id
 CROSS JOIN functions AS step_definition ON step_definition.id = step_parameter.function_id
 CROSS JOIN files AS step_file ON step_file.id = step_definition.file_id
 -- A composite-index lookup reads the single flow edge for this hop.
-CROSS JOIN _flow_edges AS edge INDEXED BY flows_by_parameter
-    ON edge.parameter_id = walk.parameter_id AND edge.argument_id = walk.argument_id
+LEFT JOIN _flow_edges AS edge INDEXED BY flows_by_parameter
+    ON walk.result_use IS NULL AND edge.parameter_id = walk.parameter_id
+       AND edge.argument_id = walk.argument_id
+LEFT JOIN _result_uses AS use ON use.rowid = walk.result_use
 CROSS JOIN argument_links AS link ON link.argument_id = walk.argument_id
 LEFT JOIN parameters AS target ON target.id = link.target_parameter_id
 LEFT JOIN functions AS target_function ON target_function.id = target.function_id
