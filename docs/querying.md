@@ -196,7 +196,7 @@ ORDER BY files.path, functions.line;
 ## Explore the code graph
 
 Start with the definitions, then follow their IDs. Run the following from
-the project root with a v0.3 build. In the REPL, terminate statements with
+the project root. In the REPL, terminate statements with
 a semicolon.
 
 ```sh

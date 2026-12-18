@@ -6,7 +6,7 @@ arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
 C++, Rust, Go, [Java](docs/languages/java.md), [C#](docs/languages/csharp.md)
 and [Ruby, including Rails application code](docs/languages/rails.md).
 
-## v0.4 development
+## v0.4
 
 The [agent guide](docs/agent-tool.md#inspect-language-syntax-in-v04) lists the
 new language tables, direct property anchors for LIFECYCLE, and Rust

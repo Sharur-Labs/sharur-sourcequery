@@ -1,4 +1,4 @@
-# Installing Sourcequery v0.3
+# Installing Sourcequery v0.4
 
 ## Linux binary
 
@@ -13,9 +13,9 @@ The installer uses Bash and GNU coreutils.
 Verify and unpack the files in the same directory.
 
 ```sh
-sha256sum -c sourcequery-v0.3-linux-x86_64.tar.gz.sha256
-tar -xzf sourcequery-v0.3-linux-x86_64.tar.gz
-cd sourcequery-v0.3-linux-x86_64
+sha256sum -c sourcequery-v0.4-linux-x86_64.tar.gz.sha256
+tar -xzf sourcequery-v0.4-linux-x86_64.tar.gz
+cd sourcequery-v0.4-linux-x86_64
 sudo ./install.sh
 sq --version
 sq examples/forwarding < examples/forwarding/tour.sql
