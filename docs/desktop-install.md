@@ -1,23 +1,22 @@
 # Install Sourcequery Desktop on Linux
 
-The desktop archive is distributed separately from the [Sourcequery command
-line](install.md). It installs `sourcequery-gui` and a **Sharur Sourcequery**
+Sourcequery Desktop 0.4.0 ships alongside the v0.4 CLI as a separate
+Linux archive. It installs `sourcequery-gui` and a **Sharur Sourcequery**
 application menu entry. Each desktop release contains its native query engine.
 
 ## Requirements
 
-Use a Linux build for your machine architecture and distribution or a compatible
-distribution. The executable uses shared libraries from the host, including
-glibc, the C++ runtime, SQLite, and Qt 6 Widgets. Installation uses Python 3.9
-or later and verifies that the application can load those libraries and start
-with Qt's offscreen platform plugin. Use a graphical desktop session with Qt's
-XCB or Wayland platform plugin to open the application.
+The Linux x86-64 build uses shared libraries from the host. It requires
+Qt 6 Widgets (6.8 or later in the Qt 6 series), SQLite 3, glibc 2.35 or
+later, and a C++ runtime providing `GLIBCXX_3.4.32`. The Python 3.9+ installer
+checks that the application can start with Qt's offscreen platform plugin.
+Use a graphical session with Qt's XCB or Wayland plugin to open the application.
 
-On Debian or Ubuntu, install the Qt 6 runtime, base platform plugins, and SQLite.
-Package names can vary by distribution release.
+On Debian 13, the Qt GUI package includes the base platform plugins.
+Install the runtime dependencies with the following command.
 
 ```sh
-sudo apt install python3 libqt6widgets6 qt6-qpa-plugins libsqlite3-0
+sudo apt install python3 libqt6widgets6 libqt6gui6 libsqlite3-0
 # For a native Wayland session, also install qt6-wayland.
 ```
 
@@ -27,18 +26,20 @@ the loader or Qt error.
 
 ## Install and launch
 
-Replace the archive name with the one for your release and architecture. Keep
-the checksum file next to the archive. Use the checksum provided through the
-same trusted release channel.
+Download the desktop archive and the release’s `checksums.txt` into the same
+directory. Verify the desktop entry before unpacking the archive.
 
 ```sh
-sha256sum -c sourcequery-desktop-v0.3.0-linux-x86_64.tar.gz.sha256
-tar -xzf sourcequery-desktop-v0.3.0-linux-x86_64.tar.gz
-cd sourcequery-desktop-v0.3.0-linux-x86_64
+grep -F '  sourcequery-desktop-v0.4.0-linux-x86_64.tar.gz' checksums.txt | sha256sum -c -
+tar -xzf sourcequery-desktop-v0.4.0-linux-x86_64.tar.gz
+cd sourcequery-desktop-v0.4.0-linux-x86_64
 ./install.py check
 ./install.py install
 "$HOME/.local/bin/sourcequery-gui" /path/to/source
 ```
+
+If you downloaded the individual checksum instead, verify the archive with
+`sha256sum -c sourcequery-desktop-v0.4.0-linux-x86_64.tar.gz.sha256` before unpacking.
 
 The default prefix is `$HOME/.local`. Use `--prefix /absolute/path` on every
 management command to use a different prefix. Application menus discover the
@@ -69,14 +70,15 @@ under the installation prefix.
 
 ## Build an archive
 
-Install the [CLI build prerequisites](../README.md#quickstart) plus `pkg-config`,
-`qt6-base-dev`, and `qt6-base-dev-tools` on Debian or Ubuntu. Build on the oldest
+From a source checkout, install the CLI build prerequisites listed in
+`docs/install.md` plus `pkg-config`, `qt6-base-dev` and `qt6-base-dev-tools` on
+Debian or Ubuntu. Build on the oldest
 distribution you intend to support, then check the archive on each target
 distribution.
 
 ```sh
 make -j4 gui
-utils/package-desktop.sh 0.3.0
+utils/package-desktop.sh 0.4.0
 tests/desktop-packaging.sh
 ```
 
