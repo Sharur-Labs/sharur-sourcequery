@@ -129,3 +129,35 @@ class IndexToolsTests(unittest.TestCase):
         self.index.close()
         with self.assertRaisesRegex(QueryError, "closed"):
             self.tools.overview()
+
+    def test_syntax_tables_and_rule_labels(self):
+        (self.root / "math.rs").write_text(
+            "fn f(x: u32) { (x + 1).checked_add(2); }", encoding="utf-8"
+        )
+        (self.root / "math.sq").write_text(
+            "RULE 'add' WHEN ARITHMETIC = 'operator' AND OPERATION = '+' EMIT 'Addition';",
+            encoding="utf-8",
+        )
+        with Index(self.root) as index:
+            tools = IndexTools(index)
+            for table in (
+                "functions", "parameters", "calls", "arguments", "assignments",
+                "python_defaults", "python_decorators", "rust_blocks", "rust_arithmetic",
+                "go_spawns", "go_slices", "controller_macros", "expressions",
+                "bracket_sites", "jsx_bindings", "property_reads", "annotations",
+            ):
+                with self.subTest(table=table):
+                    data = tools.call("syntax", {"table": table, "path": self.path, "limit": 1})
+                    self.assertIn("path", data["columns"])
+                    self.assertLessEqual(len(data["rows"]), 1)
+            self.assertEqual(tools.syntax("arguments", path=self.path)["rows"][0]["text"], "name")
+            with self.assertRaises(ValueError):
+                tools.syntax("calls; SELECT 1")
+            result = tools.arithmetic(path="math.rs")
+            self.assertEqual([r["operation"] for r in result["rows"]], ["+", "checked_add"])
+            self.assertEqual(result["labels"], [{
+                "row": 1, "rule": "add", "message": "Addition",
+                "path": "math.rs", "line": 1, "column": 19,
+            }])
+            self.assertEqual(tools.arithmetic(limit=0)["labels"], [])
+            self.assertEqual(index.query("ARITHMETIC").labels[0].rule, "add")

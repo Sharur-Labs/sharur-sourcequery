@@ -133,6 +133,7 @@ constexpr Part graph_around{"AROUND", Slot::bound_number};
 constexpr Part graph_hops{"HOPS", Slot::bound_number, true};
 
 constexpr Syntax syntax[] = {
+    {{"ARITHMETIC"}, {"FILE", Slot::file, true}, {"LIMIT", Slot::number, true}},
     {{"DEFINITIONS", Slot::function}, {"FILE", Slot::file, true}, {"LIMIT", Slot::number, true}},
     {{"CALL"}, {"TO", Slot::callee}, {"FILE", Slot::file, true}, {"LIMIT", Slot::number, true}},
     {{"CALL"}, {"FROM", Slot::function}, {"FILE", Slot::file, true}, {"LIMIT", Slot::number, true}},

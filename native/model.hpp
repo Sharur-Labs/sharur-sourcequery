@@ -22,7 +22,7 @@ using Names = std::vector<std::string>;
 using ByteOffset = std::uint32_t;
 
 enum class Builtin : std::uint8_t {
-  none, trace, lifecycle, locate, calls_to, calls_from, definitions
+  none, trace, lifecycle, locate, calls_to, calls_from, definitions, arithmetic
 };
 
 struct CallSite {
@@ -38,9 +38,6 @@ struct BranchArm {
 
 using BranchPath = std::vector<BranchArm>;
 
-// Empty defaults on the added collections preserve existing partial aggregate
-// initializers under -Wmissing-field-initializers.
-
 enum class BindingKind : std::uint8_t {
   positional,
   positional_only,
@@ -53,10 +50,13 @@ enum class BindingKind : std::uint8_t {
 
 inline constexpr std::size_t lifecycle_preview_bytes = 160;
 
+// Explicit defaults on trailing fields keep partial aggregate initializers
+// warning-free under -Wmissing-field-initializers.
 struct Parameter {
   std::string name;
   int position = 0, line = 0, column = 0;
   BindingKind kind = BindingKind::positional;
+  std::string preprocessor = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Argument {
   std::string text;
@@ -70,6 +70,8 @@ struct Argument {
   // Nonzero when this record keeps only the prefix needed by lifecycle previews
   // and named-argument binding. The source snapshot or SQL holds the full text.
   ByteOffset original_text_length = 0;
+  std::string keyword_key = {}; // NOLINT(readability-redundant-member-init)
+  std::string splat = {}; // NOLINT(readability-redundant-member-init)
 };
 
 [[nodiscard]] inline std::string_view argument_keyword(const Argument &argument) {
@@ -89,6 +91,15 @@ struct Call {
   std::optional<CallSite> cpp_receiver_initializer = std::nullopt;
   std::uint32_t cpp_field_receiver = 0; // one-based in SourceFile::cpp_field_receivers
   bool cpp_receiver_pointer = false;
+  std::string preprocessor = {}; // NOLINT(readability-redundant-member-init)
+  bool in_unsafe = false;
+  bool boundary_sink = false;
+  // NOLINTBEGIN(readability-redundant-member-init)
+  std::string import_path = {};
+  std::string string_comparison = {};
+  std::string dispatch_kind = {};
+  std::string dispatch_target = {};
+  // NOLINTEND(readability-redundant-member-init)
 };
 struct Assignment {
   std::string name;
@@ -98,6 +109,7 @@ struct Assignment {
   int line = 0, column = 0;
   std::optional<CallSite> result_call = std::nullopt;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
+  std::string preprocessor = {}; // NOLINT(readability-redundant-member-init)
 };
 struct ReturnValue {
   int line, column;
@@ -106,6 +118,7 @@ struct ReturnValue {
   std::optional<CallSite> result_call;
   BranchPath branches;
   ByteOffset end_offset = 0;
+  std::string preprocessor = {}; // NOLINT(readability-redundant-member-init)
 };
 // Each alias step refers to an assignment in its own function. A one-based
 // parent index shares the prefix across uses without copying path strings.
@@ -192,6 +205,12 @@ struct Function {
   bool cpp_template = false; // function template definition
   bool member = false; // method with lexical class evidence
   CppReturnType cpp_return_type = {}; // NOLINT(readability-redundant-member-init)
+  std::string preprocessor = {}; // NOLINT(readability-redundant-member-init)
+  bool in_unsafe = false;
+  std::string return_kind = {}; // NOLINT(readability-redundant-member-init)
+  // Only used while linking syntax rows. The cache stores the resulting owner IDs.
+  ByteOffset syntax_end = 0;
+  std::uint32_t syntax_parent = 0;
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding
@@ -212,6 +231,12 @@ struct CppFieldReceiver {
   std::string type;
   std::vector<CppFieldStep> fields;
   bool pointer = false;
+};
+struct SyntaxFact {
+  std::string table;
+  std::uint32_t owner; // one-based index in functions, zero for file scope
+  int line, column;
+  std::vector<std::optional<std::string>> fields;
 };
 struct SourceFile {
   std::string path, language;
@@ -240,6 +265,7 @@ struct SourceFile {
   Names cpp_return_blocked_factories = {};
   std::vector<CppField> cpp_fields = {};
   std::vector<CppFieldReceiver> cpp_field_receivers = {};
+  std::vector<SyntaxFact> facts = {};
   // NOLINTEND(readability-redundant-member-init)
 };
 } // namespace sq

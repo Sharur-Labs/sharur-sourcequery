@@ -157,7 +157,9 @@ RuleFacts row_facts(Builtin builtin, const Row &row, const Fields &fields,
     input = fields.text(row, "symbol");
   }
   return {builtin, hop, fanout, fields.text(row, "status"), name, fields.text(row, "callee"),
-          crosses, kind, input, path};
+          crosses, kind, input, path,
+          builtin == Builtin::arithmetic ? fields.text(row, "kind") : std::string_view{},
+          builtin == Builtin::arithmetic ? fields.text(row, "operation") : std::string_view{}};
 }
 
 std::size_t trace_fanout(const std::vector<Node> &nodes, std::size_t node) {
@@ -307,6 +309,7 @@ public:
       *output_ << ' ';
       function(*output_, fields_.text(row, "origin_function"),
                fields_.text(row, "origin_parameter"));
+      guard(row, "origin_preprocessor");
       *output_ << '\n';
       if (trace.origin_parameter_line > 0) {
         *output_ << "   parameter " << detail::display_text(fields_.text(row, "origin_parameter"))
@@ -329,6 +332,12 @@ public:
   }
 
 private:
+  void guard(const Row &row, std::string_view field) const {
+    if (const auto text = fields_.text(row, field); !text.empty()) {
+      *output_ << " [" << detail::display_text(text) << ']';
+    }
+  }
+
   void children(const std::vector<Node> &nodes, std::size_t root) {
     struct Frame {
       std::size_t parent;
@@ -405,6 +414,9 @@ private:
       aliases.remove_prefix(end + separator.size());
     }
 
+    if (const auto text = fields_.text(row, "assignment_preprocessor"); !text.empty()) {
+      *output_ << indent << "assignment guards " << detail::display_text(text) << '\n';
+    }
     if (trace.argument_line > 0) {
       *output_ << indent << "argument at ";
       location(*output_, path, trace.argument_line, trace.argument_column);
@@ -428,6 +440,7 @@ private:
       location(*output_, fields_.text(row, "target_path"), fields_.number(row, "target_line"));
       *output_ << ' ';
       function(*output_, target, fields_.text(row, "target_parameter"));
+      guard(row, "target_preprocessor");
     }
     *output_ << " ← argument " << fields_.number(row, "argument_position") << ": "
              << detail::display_text(fields_.text(row, "argument"));
@@ -438,6 +451,7 @@ private:
     *output_ << '\n' << indent << "at ";
     location(*output_, fields_.text(row, "path"), fields_.number(row, "call_line"),
              metadata(*result_, row_index).call_column);
+    guard(row, "preprocessor");
     if (!target.empty() && callee != target) {
       *output_ << "  call " << detail::display_text(callee);
     }

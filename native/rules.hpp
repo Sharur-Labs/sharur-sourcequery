@@ -16,6 +16,8 @@ struct RuleFacts {
   std::string_view status, function, callee;
   std::optional<bool> crosses_module;
   std::string_view kind, input, path;
+  // Keep partial RuleFacts initializers warning-free for non-arithmetic rules.
+  std::string_view arithmetic{}, operation{}; // NOLINT(readability-redundant-member-init)
 };
 
 struct RuleNumber {
@@ -29,6 +31,7 @@ struct RuleStep {
   std::optional<RuleNumber> hop, fanout;
   std::optional<std::string> status, definition, function, callee, kind, input, path;
   std::optional<bool> crosses_module;
+  std::optional<std::string> arithmetic, operation;
 };
 
 struct Rule : RuleStep {

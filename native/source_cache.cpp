@@ -17,7 +17,7 @@ namespace {
 namespace fs = std::filesystem;
 
 // Bump this for incompatible format, extraction, or language grammar changes.
-constexpr std::string_view format = "SQSC\x05";
+constexpr std::string_view format = "SQSC\x06";
 constexpr std::size_t max_entry_bytes = std::size_t{64} * 1024 * 1024;
 // Keep these static spellings in sync with lifecycle_syntax::branch_arm and
 // Ruby's branch extraction. BranchArm's views outlive the deserialization buffer.
@@ -48,6 +48,11 @@ std::string entry_name(std::string_view identity) {
   return name;
 }
 
+template <typename Archive, typename Record>
+void fields(Archive &archive, Record &value, const SyntaxFact *) {
+  archive(value.table, value.owner, value.line, value.column, value.fields);
+}
+
 // These field lists are used by both the writer and the reader. SourceFile's
 // argument_source is recovered from the verified bytes when any argument needs it.
 template <typename Archive, typename Record>
@@ -56,14 +61,15 @@ void fields(Archive &archive, Record &value, const SourceFile *) {
           value.python_bases, value.cpp_call_names, value.cpp_classes, value.cpp_local_classes,
           value.cpp_bases, value.cpp_declared_members, value.cpp_static_members,
           value.cpp_blocked_members, value.cpp_return_blocked_factories, value.cpp_fields,
-          value.cpp_field_receivers);
+          value.cpp_field_receivers, value.facts);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const Function *) {
   archive(value.name, value.line, value.column, value.end_line, value.parameters, value.calls,
           value.assignments, value.eligible, value.file_local, value.static_member, value.scope,
           value.exports, value.returns, value.parameter_uses, value.parameter_use_aliases,
-          value.cpp_template, value.member, value.cpp_return_type);
+          value.cpp_template, value.member, value.cpp_return_type,
+          value.preprocessor, value.in_unsafe, value.return_kind);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const CppReturnType *) {
@@ -91,28 +97,34 @@ void fields(Archive &archive, Record &value, const Import *) {
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const Parameter *) {
-  archive(value.name, value.position, value.line, value.column, value.kind);
+  archive(value.name, value.position, value.line, value.column, value.kind,
+          value.preprocessor);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const Call *) {
   archive(value.callee, value.line, value.column, value.arguments, value.supported, value.offset,
           value.end_offset, value.branches, value.receiver, value.cpp_name,
-          value.cpp_receiver_initializer, value.cpp_field_receiver, value.cpp_receiver_pointer);
+          value.cpp_receiver_initializer, value.cpp_field_receiver, value.cpp_receiver_pointer,
+          value.preprocessor, value.in_unsafe, value.boundary_sink, value.import_path,
+          value.string_comparison, value.dispatch_kind, value.dispatch_target);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const Argument *) {
   archive(value.text, value.position, value.line, value.column, value.offset, value.identifiers,
-          value.kind, value.keyword_offset, value.keyword_length, value.original_text_length);
+          value.kind, value.keyword_offset, value.keyword_length, value.original_text_length,
+          value.keyword_key, value.splat);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const Assignment *) {
   archive(value.name, value.identifiers, value.offset, value.scope_end, value.line, value.column,
-          value.result_call, value.branches);
+          value.result_call, value.branches,
+          value.preprocessor);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const ReturnValue *) {
   archive(value.line, value.column, value.offset, value.identifiers, value.result_call,
-          value.branches, value.end_offset);
+          value.branches, value.end_offset,
+          value.preprocessor);
 }
 template <typename Archive, typename Record>
 void fields(Archive &archive, Record &value, const CallSite *) {
@@ -307,6 +319,11 @@ private:
 };
 
 bool needs_source(const SourceFile &file, std::string_view source) {
+  for (const auto &row : file.facts) {
+    if (row.owner > file.functions.size() || row.line <= 0 || row.column <= 0) {
+      throw InvalidEntry{};
+    }
+  }
   bool needed = false;
   for (const auto &function : file.functions) {
     if (function.cpp_return_type.owner > file.receiver_types.size()) {
