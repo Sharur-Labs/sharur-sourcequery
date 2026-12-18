@@ -1,5 +1,6 @@
 #include "cli.hpp"
 #include "completion.hpp"
+#include "graph_query.hpp"
 #include "line_editor.hpp"
 #include "pack.hpp"
 #include "query_lexer.hpp"
@@ -46,6 +47,8 @@ Query a local source directory. PATH defaults to the current directory.
   --version             Show the program version
 
 Try -q "OVERVIEW" to list files and function signatures, or use .help in the shell.
+Read a page of the code graph with -q "GRAPH CALLS LIMIT 100 JSON".
+With --status-json, standard output contains batch coverage and query statuses.
 Look up an API offline with -q "DANGEROUS 'strcpy'".
 Find uses of an exact formal parameter with -q "LOCATE ':name'".
 )";
@@ -60,6 +63,14 @@ OVERVIEW [LANGUAGE value] [FILE value] [LIMIT n [OFFSET n]]
 OVERVIEW SUMMARY
 List files, function names and parameter names, or show totals by language.
 FILE selects an exact index-relative path. LIMIT and OFFSET paginate the rows.
+
+GRAPH [FILES | FUNCTIONS [FILE value] | CALLS [(FROM|TO|AROUND) function_id [HOPS n]]]
+      [LIMIT n [OFFSET n]] [JSON]
+GRAPH lists files by default. Use function IDs to follow calls from or to a function.
+AROUND follows calls in both directions and shows calls between the functions it reaches.
+HOPS defaults to 1. LIMIT defaults to 100 and accepts up to 1000 rows.
+JSON writes one object per statement. Use its next_offset to read the next page.
+IDs are scoped to the current index. A call without a unique target has a null target_id.
 
 TRACE PARAMETER value [IN value] [FILE value] [TO value]
 Use single-quoted strings or :NAME bindings for values.
@@ -699,27 +710,6 @@ void print_truncation(std::ostream &errors, const Result &result, std::string_vi
   }
 }
 
-void print_result(std::ostream &output, std::ostream &errors, const Result &result,
-                  TraceFormat format, const std::vector<Rule> &rules,
-                  QueryEngine *engine = nullptr, std::string_view label = {}) {
-  if (result.trace && format == TraceFormat::tree) {
-    print_tree(output, result, rules, engine);
-  } else {
-    if (result.trace) {
-      print_hops(output, result);
-    } else {
-      print_table(output, result);
-    }
-    visit_rule_labels(result, rules, [&](const RuleLabel &annotation) {
-      output << detail::display_text(annotation.path) << ':' << annotation.line << ':'
-             << annotation.column << ' ';
-      print_rule_label(output, annotation);
-      output << '\n';
-    });
-  }
-  print_truncation(errors, result, label);
-}
-
 std::string json_string(std::string_view text) {
   constexpr std::string_view hex = "0123456789abcdef";
   const auto valid_text = detail::valid_utf8(text)
@@ -739,6 +729,70 @@ std::string json_string(std::string_view text) {
     }
   }
   return quoted + '"';
+}
+
+void print_graph_json(std::ostream &output, const Result &result) {
+  output << R"({"rows":[)";
+  bool first = true;
+  for (const auto &row : result.rows) {
+    if (!first) {
+      output << ',';
+    }
+    first = false;
+    output << '{';
+    for (std::size_t i = 0; i < result.columns.size(); ++i) {
+      if (i != 0) {
+        output << ',';
+      }
+      const auto &column = result.columns[i];
+      const auto &value = row[i];
+      output << json_string(column) << ':';
+      if (const auto *integer = std::get_if<std::int64_t>(&value)) {
+        if (column == "has_errors") {
+          output << (*integer != 0 ? "true" : "false");
+        } else {
+          output << *integer;
+        }
+      } else if (const auto *string = std::get_if<std::string>(&value)) {
+        output << json_string(*string);
+      } else {
+        output << "null";
+      }
+    }
+    output << '}';
+  }
+  output << R"(],"next_offset":)";
+  if (result.truncated) {
+    output << result.graph_offset + result.rows.size();
+  } else {
+    output << "null";
+  }
+  output << "}\n" << std::flush;
+}
+
+void print_result(std::ostream &output, std::ostream &errors, const Result &result,
+                  TraceFormat format, const std::vector<Rule> &rules,
+                  QueryEngine *engine = nullptr, std::string_view label = {}) {
+  if (result.graph_json) {
+    print_graph_json(output, result);
+    return;
+  }
+  if (result.trace && format == TraceFormat::tree) {
+    print_tree(output, result, rules, engine);
+  } else {
+    if (result.trace) {
+      print_hops(output, result);
+    } else {
+      print_table(output, result);
+    }
+    visit_rule_labels(result, rules, [&](const RuleLabel &annotation) {
+      output << detail::display_text(annotation.path) << ':' << annotation.line << ':'
+             << annotation.column << ' ';
+      print_rule_label(output, annotation);
+      output << '\n';
+    });
+  }
+  print_truncation(errors, result, label);
 }
 
 void print_status_json(std::ostream &output, std::size_t index, const PackQuery &query,
@@ -782,6 +836,22 @@ std::string query_label(std::size_t index, const PackQuery &query) {
   return label;
 }
 
+bool graph_json_requested(std::string_view sql) {
+  using namespace query_syntax;
+  Lexer lexer(sql);
+  auto last = lexer.next();
+  if (!keyword(last, "GRAPH")) {
+    return false;
+  }
+  for (auto token = lexer.next(); token.kind != Kind::end; token = lexer.next()) {
+    if (token.text == ";") {
+      break;
+    }
+    last = token;
+  }
+  return keyword(last, "JSON");
+}
+
 void print_pack_outcome(std::ostream &output, std::ostream &errors, const Options &options,
                         std::size_t index, const PackQuery &query, const PackOutcome &outcome,
                         const std::vector<Rule> &rules, QueryEngine &engine) {
@@ -792,7 +862,9 @@ void print_pack_outcome(std::ostream &output, std::ostream &errors, const Option
     if (result != nullptr) {
       print_truncation(errors, *result, label);
     }
-  } else {
+  } else if (result != nullptr && result->graph_json) {
+    print_graph_json(output, *result);
+  } else if (result != nullptr || !graph_json_requested(query.sql)) {
     if (index != 0) {
       output << '\n';
     }
@@ -1143,7 +1215,7 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
     return 0;
   }
   if (options.version) {
-    output << "sourcequery 0.2\n";
+    output << "sourcequery 0.3\n";
     return 0;
   }
   try {
@@ -1165,7 +1237,16 @@ int run(int argc, char **argv, std::istream &input, std::ostream &output, std::o
       return query_pack(root, options, queries, output, errors);
     }
     std::vector<Rule> rules;
-    auto engine = std::make_unique<QueryEngine>(discover(root, errors, &rules));
+    auto files = discover(root, errors, &rules);
+    if (standalone) {
+      const auto &query = options.queries.front().value;
+      if (query_syntax::keyword(query_syntax::Lexer(query).next(), "GRAPH")) {
+        print_result(output, errors, query_snapshot_graph(files, query, options.bindings),
+                     options.format, rules);
+        return 0;
+      }
+    }
+    auto engine = std::make_unique<QueryEngine>(std::move(files));
     if (standalone) {
       print_result(output, errors, engine->query(options.queries.front().value, options.bindings),
                    options.format, rules, engine.get());

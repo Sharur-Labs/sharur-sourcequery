@@ -23,7 +23,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Build and install the wheel
         run: |
-          MAKEFLAGS=-j2 python -m pip wheel --no-deps . -w "$RUNNER_TEMP/wheels"
+          python -m pip install build
+          python -m build --sdist --outdir "$RUNNER_TEMP/source"
+          MAKEFLAGS=-j2 python -m pip wheel --no-deps "$RUNNER_TEMP"/source/*.tar.gz -w "$RUNNER_TEMP/wheels"
           python -m pip install "$RUNNER_TEMP"/wheels/*.whl
       - name: Test the installed package from the checkout
         run: python -m unittest discover -s tests/python

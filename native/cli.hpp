@@ -1,21 +1,35 @@
 #pragma once
 
+#include "cancellation.hpp"
 #include "model.hpp"
 #include "rules.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <string_view>
 
 namespace sq {
 class LineEditor;
+class SourceCache;
 
 int run(int argc, char **argv);
 int run(int argc, char **argv, std::istream &input, std::ostream &output, std::ostream &errors,
         bool interactive = false, LineEditor *editor = nullptr);
 
+// Runs on discovery workers. Both views expire when the callback returns.
+using SourceObserver = std::function<void(std::string_view relative, std::string_view bytes)>;
+
+struct DiscoveryOptions {
+  SourceCache *cache = nullptr;
+  // Can run concurrently on discovery workers. Once cancelled, keep returning true.
+  std::function<bool()> cancelled;
+};
+
 std::vector<SourceFile> discover(const std::filesystem::path &path, std::ostream &errors,
-                                 std::vector<Rule> *rules = nullptr);
+                                 std::vector<Rule> *rules = nullptr,
+                                 const SourceObserver &observe = {},
+                                 const DiscoveryOptions &options = {});
 
 namespace detail {
 inline constexpr std::size_t display_text_limit = 120;

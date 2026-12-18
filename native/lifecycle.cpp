@@ -546,6 +546,7 @@ void local_edges(Graph &graph, Bindings &bindings, const Spans &spans, std::vect
 
 struct ArgumentPoints {
   Id input, call;
+  bool forwards;
 };
 
 struct ReturnExit {
@@ -581,9 +582,9 @@ class IndexBuilder {
 public:
   explicit IndexBuilder(Graph &graph) : graph_(&graph) {}
 
-  void build(const std::vector<SourceFile> &files) {
+  void build(const std::vector<SourceFile> &files, const LifecycleIndex::TargetVisitor &target) {
     build_points(files);
-    connect(files);
+    connect(files, target);
     graph_->order_anchors();
     graph_->text.freeze();
   }
@@ -597,13 +598,14 @@ private:
       const auto path = graph_->text.intern(file.path);
       const auto first = graph_->points.size();
       for (const auto &function : file.functions) {
-        add_function(path, function, spans, events);
+        add_function(path, file, function, spans, events);
       }
       graph_->index_anchors(graph_->text.get(path), first);
     }
   }
 
-  void add_function(Id path, const Function &function, Spans &spans, std::vector<Event> &events) {
+  void add_function(Id path, const SourceFile &file, const Function &function, Spans &spans,
+                    std::vector<Event> &events) {
     const auto id = index_of(graph_->definitions.size());
     graph_->definitions.push_back({path, graph_->text.intern(function.name)});
     definitions_.emplace(&function, id);
@@ -639,7 +641,7 @@ private:
         const auto symbol = reference.empty() ? std::string_view(preview) : reference;
         const auto point = graph_->add_point(id, Kind::argument, argument.line, argument.column,
                                              symbol, preview, branch, argument.position);
-        arguments_.push_back({point, result});
+        arguments_.push_back({point, result, forwards_argument(file, call)});
         // Only an exact span models the argument as the complete nested call result.
         const auto length = argument.original_text_length != 0
                                 ? argument.original_text_length
@@ -676,7 +678,7 @@ private:
     local_edges(*graph_, bindings, spans, events);
   }
 
-  void connect(const std::vector<SourceFile> &files) {
+  void connect(const std::vector<SourceFile> &files, const LifecycleIndex::TargetVisitor &target) {
     // A resolved call receives a return independently of argument binding.
     // Calls and arguments have the same vector order as visit_links, including
     // observations of f() with no arguments.
@@ -690,15 +692,23 @@ private:
             return;
           }
           if (link.target == nullptr) {
-            graph_->points[argument.input].stop = graph_->text.intern(link.status);
+            if (argument.forwards && link.status == "unresolved") {
+              graph_->add_edge(argument.input, argument.call);
+            } else {
+              graph_->points[argument.input].stop = graph_->text.intern(link.status);
+            }
             return;
           }
           graph_->add_edge(argument.input, parameters_.at(link.target), argument.call);
         },
-        [&](const Call &, const Function *target) {
+        [&](const Call &, const CallResolution &resolution) {
+          if (target) {
+            target(resolution.function ? definitions_.at(resolution.function) + 1 : 0,
+                   resolution.status);
+          }
           const auto call = calls_.at(call_index++);
-          if (target != nullptr && graph_->points[call].active) {
-            graph_->add_receiver(definitions_.at(target), call);
+          if (resolution.function != nullptr && graph_->points[call].active) {
+            graph_->add_receiver(definitions_.at(resolution.function), call);
           }
         });
   }
@@ -940,15 +950,17 @@ private:
 } // namespace
 
 struct LifecycleIndex::Impl {
-  explicit Impl(const std::vector<SourceFile> &files) { IndexBuilder(graph_).build(files); }
+  Impl(const std::vector<SourceFile> &files, const TargetVisitor &target) {
+    IndexBuilder(graph_).build(files, target);
+  }
   [[nodiscard]] const Graph &graph() const { return graph_; }
 
 private:
   Graph graph_;
 };
 
-LifecycleIndex::LifecycleIndex(const std::vector<SourceFile> &files)
-    : impl_(std::make_unique<Impl>(files)) {}
+LifecycleIndex::LifecycleIndex(const std::vector<SourceFile> &files, const TargetVisitor &target)
+    : impl_(std::make_unique<Impl>(files, target)) {}
 
 LifecycleIndex::~LifecycleIndex() = default;
 LifecycleIndex::LifecycleIndex(LifecycleIndex &&) noexcept = default;

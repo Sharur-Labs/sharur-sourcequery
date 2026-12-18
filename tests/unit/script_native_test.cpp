@@ -1,4 +1,5 @@
 #include "parser.hpp"
+#include "flow.hpp"
 
 #include <gtest/gtest.h>
 
@@ -224,4 +225,110 @@ export const show = (label: string, title: string, Card: unknown) => {
   EXPECT_EQ(function.calls[0].arguments[0].identifiers, (sq::Names{"title", "label"}));
   EXPECT_FALSE(function.calls[1].supported);
   EXPECT_FALSE(function.calls[2].supported);
+}
+
+TEST(ScriptNative, PythonMethodCallsBindTheInstanceAndKeepModuleHelpersVisible) {
+  const auto file = sq::parse_file("labels.py", R"(
+def helper(value):
+    return value
+class Render:
+    def show(self, caption):
+        self . paint(caption)
+        helper(caption)
+    def paint(self, value):
+        return value
+class Other:
+    def paint(self, item):
+        return item
+)", "python");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 4U);
+  const auto &show = file.functions[1];
+  ASSERT_EQ(show.calls.size(), 2U);
+  EXPECT_EQ(show.calls[0].callee, "self . paint");
+  const std::vector<sq::SourceFile> files{file};
+  std::vector<const sq::Function *> targets;
+  std::vector<bool> bound;
+  sq::visit_links(files, {}, [&](const sq::Call &, const sq::CallResolution &resolution) {
+    targets.push_back(resolution.function);
+    bound.push_back(resolution.bound_receiver);
+  });
+  EXPECT_EQ(targets, (std::vector<const sq::Function *>{&files[0].functions[2],
+                                                      &files[0].functions[0]}));
+  EXPECT_EQ(bound, (std::vector<bool>{true, false}));
+  for (const auto &link : sq::links(files)) {
+    ASSERT_NE(link.target, nullptr);
+    EXPECT_EQ(link.target->name, "value");
+  }
+}
+
+TEST(ScriptNative, PythonLeavesDecoratedShadowedAndReassignedMethodsUnresolved) {
+  const auto file = sq::parse_file("labels.py", R"(
+def helper(value):
+    return value
+class Render:
+    def show(self, item, helper):
+        helper(item)
+        self.decorated(item)
+        self.mutable(item)
+        self.helper(item)
+    @wrap
+    def decorated(self, item):
+        return item
+    def mutable(self, item):
+        return item
+    def helper(self, item):
+        return item
+    helper = replacement
+    def replace(self, replacement):
+        self.mutable = replacement
+    def rebound(self, item):
+        self.unique(item)
+        self = replacement
+    def unique(self, item):
+        return item
+class Base:
+    def show(self, item):
+        self.unique(item)
+    def unique(self, item):
+        return item
+class Derived(Base):
+    def unique(self, item):
+        return item
+)", "python");
+  ASSERT_FALSE(file.has_errors);
+  std::vector<std::string> unresolved;
+  sq::visit_links({file}, {}, [&](const sq::Call &call, const sq::CallResolution &resolution) {
+    EXPECT_EQ(resolution.function, nullptr) << call.callee;
+    unresolved.push_back(call.callee);
+  });
+  EXPECT_EQ(unresolved, (sq::Names{"helper", "self.decorated", "self.mutable", "self.helper",
+                                   "self.unique", "self.unique"}));
+}
+
+TEST(ScriptNative, JavaScriptResolvesPrivateMethodsAndUnshadowedModuleHelpers) {
+  const auto file = sq::parse_file("labels.js", R"(
+function helper(value) { return value; }
+export class Render {
+  show(item) { this.#paint(item); helper(item); this.publicPaint(item); }
+  #paint(value) { return value; }
+  publicPaint(value) { return value; }
+  shadow(item, helper) { helper(item); }
+  static different(item) { this.#paint(item); }
+  optional(item) { this.#paint?.(item); }
+}
+class Other {
+  #paint(value) { return value; }
+}
+)", "javascript");
+  ASSERT_FALSE(file.has_errors);
+  const std::vector<sq::SourceFile> files{file};
+  std::vector<const sq::Function *> targets;
+  sq::visit_links(files, {}, [&](const sq::Call &, const sq::CallResolution &resolution) {
+    targets.push_back(resolution.function);
+    EXPECT_FALSE(resolution.bound_receiver);
+  });
+  EXPECT_EQ(targets, (std::vector<const sq::Function *>{&files[0].functions[2],
+                                                      &files[0].functions[0], nullptr, nullptr,
+                                                      nullptr, nullptr}));
 }

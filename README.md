@@ -6,6 +6,15 @@ arguments. The native C++ CLI supports Python, JavaScript, TypeScript, TSX, C,
 C++, Rust, Go, [Java](docs/languages/java.md), [C#](docs/languages/csharp.md)
 and [Ruby, including Rails application code](docs/languages/rails.md).
 
+## v0.3 development
+
+The optional [Qt desktop workspace](gui/README.md) adds a repository tree,
+a [zoomable code map](gui/README.md#code-map) and source previews.
+The [GRAPH commands](docs/querying.md#explore-the-code-graph) expose the same
+call relationships as tables or paged JSON. The [Python tools](docs/python.md) expose
+named operations over the native index. See the [integration plan](docs/v0.3.md)
+for current scope and verification.
+
 ## Live demo
 
 [**Open the Sourcequery playground →**](https://sharur.ai/projects/sourcequery/)
@@ -26,7 +35,7 @@ calls. Select a file location in the result to jump to the source.
 TRACE PARAMETER 'name' IN 'greet' FILE 'compose.js';
 ```
 
-The v0.2 CLI shows where each parameter is declared, where a local alias
+The CLI shows where each parameter is declared, where a local alias
 is assigned and which argument reaches the next function.
 
 ```text
@@ -121,12 +130,12 @@ without a JVM, the .NET SDK or a running Rails application.
 
 The [agenda tour](examples/agenda/README.md) follows a title through three
 JavaScript files. This [rule](examples/agenda/rules/navigation.sq) labels the
-formatter when a call crosses files and the next handoff ends that branch.
+formatter when a call crosses files and the next handoff calls `formatCaption`.
 
 ```sql
 RULE 'caption-sequence'
   WHEN BUILTIN = 'TRACE' AND PATH = 'agenda.js' AND CROSSES_MODULE = TRUE
-  THEN PATH = 'caption.js' AND STATUS = 'terminal'
+  THEN PATH = 'caption.js' AND CALLEE = 'formatCaption'
   EMIT 'The title crosses into the caption module and reaches the formatter';
 ```
 

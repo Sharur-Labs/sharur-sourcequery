@@ -13,7 +13,8 @@ build/sourcequery examples/agenda
    `makeCaption`, and `CALLS FROM` lists both calls that `buildCard` makes.
 2. `LOCATE` finds the call and its `title` argument on line 5 of `agenda.js`.
 3. `TRACE` follows `title` into `makeCaption` and then follows the `subject`
-   alias into `formatCaption`.
+   alias into `formatCaption`. The third hop shows `makeCard(caption)` after
+   the result returns through `makeCaption` to `buildCard`.
 4. `LIFECYCLE` follows the value through both helper returns and the local
    `caption` assignment. The destination is `label` in `makeCard`, and its
    row shows `destination` and `reached`.
@@ -26,7 +27,7 @@ is visible. Add `TO 'formatCaption'` to the trace to see the second hop on its
 own with the `caption-handoff` label.
 
 The `agenda-title-input` label describes the `title` parameter of `buildCard`.
-It appears on the first trace hop, on the source parameter in the lifecycle
+It appears on trace hops one and three, on the source parameter in the lifecycle
 query and at the matching parameter use in `LOCATE ':title'`. The
 `FUNCTION` and `PATH` conditions scope it to `buildCard` in `agenda.js`.
 Use `.reload` after editing the rules in an open session.

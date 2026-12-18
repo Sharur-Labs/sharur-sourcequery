@@ -1,4 +1,6 @@
 #include "flow.hpp"
+#include "cancellation.hpp"
+#include "cpp_resolver.hpp"
 #include "csharp.hpp"
 #include "java.hpp"
 
@@ -18,7 +20,10 @@
 
 namespace sq {
 namespace {
-using Origins = std::map<int, std::size_t>;
+// Positive keys denote formal positions. Negative keys identify call results
+// within this function, so each result follows the same lexical alias rules.
+using Origins = std::map<std::int64_t, std::size_t>;
+using ResultSites = std::map<std::pair<ByteOffset, ByteOffset>, std::int64_t>;
 
 struct Alias {
   const Assignment *assignment;
@@ -50,7 +55,8 @@ public:
       }
       for (const auto &[position, alias] : binding->origins) {
         const std::string_view previous_name =
-            alias == 0 ? parameters_.at(position)->name : aliases_[alias].assignment->name;
+            alias == 0 ? parameters_.at(static_cast<int>(position))->name
+                       : aliases_[alias].assignment->name;
         const bool renamed = target != nullptr && !target->name.empty() &&
                              target->name != previous_name;
         const auto length = aliases_[alias].length + static_cast<std::size_t>(renamed);
@@ -65,6 +71,11 @@ public:
       }
     }
     return result;
+  }
+
+  void bind_result(const Assignment &assignment, std::int64_t site, Origins &origins) {
+    aliases_.push_back({&assignment, 0, 1});
+    origins.emplace(site, aliases_.size() - 1);
   }
 
   void assign(const Assignment &assignment, Origins origins) {
@@ -145,7 +156,7 @@ public:
     });
   }
 
-  void advance(std::size_t offset) {
+  void advance(std::size_t offset, const ResultSites *sites = nullptr) {
     while (next_ < assignments_.size() && assignments_[next_]->offset <= offset) {
       // Parallel assignment reads every right-hand side before writing any target.
       const auto assignment_offset = assignments_[next_]->offset;
@@ -153,6 +164,13 @@ public:
       while (next_ < assignments_.size() && assignments_[next_]->offset == assignment_offset) {
         const auto *assignment = assignments_[next_++];
         auto origins = bindings.origins(assignment->identifiers, assignment_offset, assignment);
+        if (sites && assignment->result_call) {
+          const auto span = *assignment->result_call;
+          const auto site = sites->find({span.offset, span.end_offset});
+          if (site != sites->end()) {
+            bindings.bind_result(*assignment, site->second, origins);
+          }
+        }
         updates.emplace_back(assignment, std::move(origins));
       }
       for (auto &[assignment, origins] : updates) {
@@ -327,11 +345,20 @@ Location rust_location(const fs::path &path, const RustRoots &roots) {
 
 class Resolver {
 public:
-  explicit Resolver(const std::vector<SourceFile> &files) : java_(files), csharp_(files) {
+  Resolver(const std::vector<SourceFile> &files, const std::function<bool()> &cancelled)
+      : cpp_(files, cancelled), java_(files, cancelled), csharp_(files, cancelled) {
     RustRoots rust_roots;
     for (const auto &file : files) {
+      detail::check_cancelled(cancelled);
       if (ecmascript(file.language)) {
         files_.emplace(repository_path(file.path), &file);
+      } else if (file.language == "cpp") {
+        for (const auto &name : file.cpp_return_blocked_factories) {
+          detail::check_cancelled(cancelled);
+          if (!name.empty() && name.back() != ':') {
+            cpp_prototypes_.insert(name);
+          }
+        }
       } else if (file.language == "rust") {
         const fs::path path(repository_path(file.path));
         if (rust_crate_root(path)) {
@@ -340,12 +367,90 @@ public:
       }
     }
     for (const auto &file : files) {
-      index(file, rust_roots);
+      detail::check_cancelled(cancelled);
+      index(file, rust_roots, cancelled);
+    }
+    // Imported bases need the complete package and import indexes.
+    for (const auto &file : files) {
+      detail::check_cancelled(cancelled);
+      for (const auto &base : file.python_bases) {
+        const auto parts = name_parts(base, ".");
+        if (parts.empty()) {
+          continue;
+        }
+        const auto candidate = find(imports_, Symbols{file.path, parts.front()});
+        if (!candidate.value || candidate.ambiguous) {
+          continue;
+        }
+        const auto &binding = *candidate.value;
+        auto module = binding.module;
+        if (parts.size() == 2 && !binding.member.empty()) {
+          // from . import base; class Child(base.Parent)
+          if (!module.empty() && module.back() != '.') {
+            module += '.';
+          }
+          module += binding.member;
+        } else if (parts.size() == 1 && binding.member.empty()) {
+          continue;
+        }
+        const auto parent = python_module(file, module);
+        if (parent.value && !parent.ambiguous) {
+          subclassed_.emplace(parent.value->path, parts.size() == 1 ? binding.member : parts.back());
+        }
+      }
     }
   }
 
   [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                    const Call &call) const {
+    if (source.language == "cpp" && call.cpp_receiver_initializer) {
+      return resolve_factory_receiver(source, caller, call);
+    }
+    return resolve_direct(source, caller, call);
+  }
+
+private:
+  [[nodiscard]] CallResolution resolve_direct(const SourceFile &source, const Function &caller,
+                                               const Call &call) const {
+    if (source.language == "cpp") {
+      const bool template_id = call.cpp_name != 0 && call.callee.find('<') != std::string::npos;
+      if (auto method = cpp_.resolve(source, caller, call)) {
+        if (template_id && method->function && !method->function->cpp_template) {
+          return unsupported;
+        }
+        return *method;
+      }
+      if (call.supported && call.cpp_name != 0 && call.cpp_name <= source.cpp_call_names.size()) {
+        const auto &name = source.cpp_call_names[call.cpp_name - 1];
+        const auto normalized = resolve(source, caller, name, true);
+        // A namespace using-declaration may introduce a competing overload.
+        // Never replace an existing local match with an unrelated target.
+        if (template_id) {
+          if (normalized.function && !normalized.function->cpp_template) {
+            return unsupported;
+          }
+        } else {
+          const auto direct = resolve(source, caller, call.callee, true);
+          if (direct.function != nullptr || std::string_view(direct.status) == "ambiguous") {
+            return normalized.function == direct.function ? direct : ambiguous;
+          }
+        }
+        return normalized;
+      }
+    }
+    if (call.receiver != 0 && (source.language == "python" || ecmascript(source.language))) {
+      if (caller.scope.empty() || call.receiver > source.receiver_types.size()) {
+        return unsupported;
+      }
+      if (source.language == "python" &&
+          subclassed_.count({source.path, caller.scope.substr(0, caller.scope.find('@'))})) {
+        return unsupported;
+      }
+      const auto &name = source.receiver_types[call.receiver - 1];
+      auto method = resolve_match(find(script_members_, Member{source.path, caller.scope, name}));
+      method.bound_receiver = method.function != nullptr && source.language == "python";
+      return method;
+    }
     if (source.language == "java") {
       const auto names = name_parts(call.callee, ".");
       if (!call.supported || names.empty()) {
@@ -391,12 +496,65 @@ public:
     return unsupported;
   }
 
-private:
+  // An auto binding stores the initializer's exact byte range. Look it up
+  // among the enclosing function's source-ordered calls, even in argument-only
+  // queries that skip the zero-argument factory when visiting links.
+  [[nodiscard]] CallResolution resolve_factory_receiver(const SourceFile &source,
+                                                        const Function &caller,
+                                                        const Call &call) const {
+    const auto site = *call.cpp_receiver_initializer;
+    if (site.end_offset > call.offset || call.cpp_name == 0 ||
+        call.cpp_name > source.cpp_call_names.size()) {
+      return unsupported;
+    }
+    auto factory = std::lower_bound(caller.calls.begin(), caller.calls.end(), site.offset,
+                                    [](const Call &item, ByteOffset start) {
+                                      return item.offset < start;
+                                    });
+    for (; factory != caller.calls.end() && factory->offset == site.offset; ++factory) {
+      if (factory->end_offset == site.end_offset) {
+        break;
+      }
+    }
+    // Limit this proof to direct, zero-argument factories. No recursive
+    // deduction or argument-dependent lookup is needed for these calls.
+    if (factory == caller.calls.end() || factory->offset != site.offset ||
+        factory->cpp_receiver_initializer || !factory->arguments.empty() ||
+        (factory->callee.compare(0, 2, "::") != 0 && cpp_.imports_names(source, caller.scope))) {
+      return unsupported;
+    }
+    auto [entry, added] = cpp_initializers_.try_emplace(&*factory);
+    if (added) {
+      entry->second = resolve_direct(source, caller, *factory);
+    }
+    const auto &target = entry->second;
+    if (!target.function) {
+      return unsupported;
+    }
+    const auto owner = cpp_factories_.find(target.function);
+    const auto &result = target.function->cpp_return_type;
+    if (owner == cpp_factories_.end() || result.pointer != call.cpp_receiver_pointer) {
+      return unsupported;
+    }
+    // Resolve a relative return type where the factory declared it. The
+    // caller can have an entirely different class with the same spelling.
+    const auto &file = *owner->second;
+    if (&source == &file && !cpp_.is_member(file, *target.function) &&
+        std::tie(target.function->line, target.function->column) >
+            std::tie(factory->line, factory->column)) {
+      return unsupported;
+    }
+    return cpp_.resolve_typed(source, file, result.scope, file.receiver_types[result.owner - 1],
+                              source.cpp_call_names[call.cpp_name - 1]);
+  }
+
   using Symbols = std::pair<std::string_view, std::string>;
+  using Member = std::tuple<std::string_view, std::string_view, std::string_view>;
   using Shared = std::tuple<std::string, std::string, std::string>;
   using Visited = std::set<Symbols>;
 
-  void index(const SourceFile &file, const RustRoots &rust_roots) {
+  void index(const SourceFile &file, const RustRoots &rust_roots,
+             const std::function<bool()> &cancelled) {
     if (file.language == "java" || file.language == "csharp") {
       return;
     }
@@ -425,10 +583,26 @@ private:
       locations_.emplace(&file, location);
     }
     for (const auto &binding : file.imports) {
+      detail::check_cancelled(cancelled);
       add_candidate(imports_[{file.path, binding.local}], &binding);
     }
     for (const auto &function : file.functions) {
-      if (!function.eligible) {
+      detail::check_cancelled(cancelled);
+      if (function.member && (file.language == "python" || ecmascript(file.language))) {
+        add_candidate(script_members_[{file.path, function.scope, function.name}], &function);
+        continue;
+      }
+      const bool cpp_method = file.language == "cpp" && cpp_.is_member(file, function);
+      const auto type = function.cpp_return_type.owner;
+      if (file.language == "cpp" && type != 0 && type <= file.receiver_types.size() &&
+          !function.cpp_template) {
+        const auto name = function.scope.empty() ? function.name
+                                                 : function.scope + "::" + function.name;
+        if (cpp_method || !cpp_prototypes_.count(name)) {
+          cpp_factories_.emplace(&function, &file);
+        }
+      }
+      if (!function.eligible || cpp_method) {
         continue;
       }
       if (file.language == "ruby") {
@@ -765,12 +939,18 @@ private:
     return from_module(source, binding.module, rest, std::move(visited));
   }
 
+  CppResolver cpp_;
+  std::set<std::string_view> cpp_prototypes_;
+  std::unordered_map<const Function *, const SourceFile *> cpp_factories_;
+  mutable std::unordered_map<const Call *, CallResolution> cpp_initializers_;
   JavaResolver java_;
   CSharpResolver csharp_;
   std::map<std::string, const SourceFile *> files_;
   std::map<const SourceFile *, Location> locations_;
   std::map<Names, Candidates<SourceFile>> python_modules_, python_src_modules_;
   std::map<std::string, std::set<std::string>> go_packages_;
+  std::set<Symbols> subclassed_;
+  std::map<Member, Candidates<Function>> script_members_;
   std::map<Symbols, Candidates<Function>> local_, exports_;
   std::map<Symbols, Candidates<Import>> imports_;
   std::map<Shared, Candidates<Function>> shared_;
@@ -794,7 +974,7 @@ public:
     }
   }
 
-  std::vector<const Parameter *> bind(const Call &call) const {
+  std::vector<const Parameter *> bind(const Call &call, bool bound_receiver) const {
     std::vector<const Parameter *> parameters;
     parameters.reserve(call.arguments.size());
     std::unordered_map<const Parameter *, int> supplied;
@@ -805,11 +985,14 @@ public:
                  (argument.kind == BindingKind::variadic_positional && argument.text == "...");
         });
     bool expanded = false;
-    int position = 0;
+    int position = bound_receiver ? 1 : 0;
     for (const auto &argument : call.arguments) {
       const Parameter *parameter = nullptr;
       if (named_ && !expanded_keywords && argument.kind == BindingKind::keyword) {
         parameter = find(keywords_, argument_keyword(argument));
+        if (bound_receiver && parameter != nullptr && parameter->position == 1) {
+          parameter = nullptr;
+        }
       } else if (argument.kind == BindingKind::variadic_positional) {
         expanded = true;
       } else if (argument.kind == BindingKind::positional && !expanded) {
@@ -837,28 +1020,81 @@ private:
 };
 } // namespace
 
-void visit_flows(const Function &function, const FlowVisitor &visit) {
-  if (function.parameters.empty() || function.calls.empty()) {
+bool forwards_argument(const SourceFile &file, const Call &call) {
+  if (file.language != "cpp" || !call.supported || call.arguments.size() != 1 ||
+      call.arguments.front().kind != BindingKind::positional) {
+    return false;
+  }
+  std::string_view name = call.cpp_name ? file.cpp_call_names.at(call.cpp_name - 1) : call.callee;
+  if (name.substr(0, 2) == "::") {
+    name.remove_prefix(2);
+  }
+  return name == "std::move" || name == "std::forward" || name == "std::as_const" ||
+         name == "std::move_if_noexcept" || name == "std::forward_like";
+}
+
+void visit_flows(const Function &function, const FlowVisitor &visit,
+                 const std::function<bool()> &cancelled, const ResultVisitor &results) {
+  if (function.parameters.empty() || (function.calls.empty() &&
+                                      (!results || function.returns.empty()))) {
     return;
   }
-  std::vector<const Argument *> arguments;
+  struct Read {
+    ByteOffset offset;
+    const Identifiers *names;
+    const Argument *argument;
+    CallSite span;
+  };
+  std::vector<Read> reads;
+  ResultSites sites;
   for (const auto &call : function.calls) {
+    detail::check_cancelled(cancelled);
+    if (results && !call.arguments.empty() && call.end_offset > call.offset) {
+      sites.emplace(std::make_pair(call.offset, call.end_offset),
+                    -1 - (&call - function.calls.data()));
+    }
     for (const auto &argument : call.arguments) {
-      arguments.push_back(&argument);
+      const auto length = argument.original_text_length != 0
+                              ? argument.original_text_length
+                              : static_cast<ByteOffset>(argument.text.size());
+      reads.push_back({argument.offset, &argument.identifiers, &argument,
+                       {argument.offset, argument.offset + length}});
     }
   }
-  std::stable_sort(arguments.begin(), arguments.end(), [](const auto *left, const auto *right) {
-    return left->offset < right->offset;
+  if (results) {
+    for (const auto &returned : function.returns) {
+      reads.push_back({returned.offset, &returned.identifiers, nullptr,
+                       returned.result_call.value_or(CallSite{})});
+    }
+  }
+  std::stable_sort(reads.begin(), reads.end(), [](const auto &left, const auto &right) {
+    return left.offset < right.offset;
   });
 
   AssignmentWalk walk(function);
   std::vector<const Assignment *> assignments;
-  for (const auto *argument : arguments) {
-    walk.advance(argument->offset);
-    for (const auto &[position, alias] :
-         walk.bindings.origins(argument->identifiers, argument->offset)) {
+  for (const auto &read : reads) {
+    detail::check_cancelled(cancelled);
+    walk.advance(read.offset, sites.empty() ? nullptr : &sites);
+    auto origins = walk.bindings.origins(*read.names, read.offset);
+    if (!sites.empty() && read.span.end_offset > read.span.offset) {
+      const auto site = sites.find({read.span.offset, read.span.end_offset});
+      if (site != sites.end()) {
+        origins.emplace(site->second, 0);
+      }
+    }
+    for (const auto &[position, alias] : origins) {
       walk.bindings.alias_assignments(alias, assignments);
-      visit(*walk.bindings.parameter(position), *argument, assignments);
+      if (position < 0) {
+        results(nullptr, &function.calls.at(-1 - position), read.argument, assignments);
+      } else {
+        const auto *parameter = walk.bindings.parameter(static_cast<int>(position));
+        if (read.argument) {
+          visit(*parameter, *read.argument, assignments);
+        } else {
+          results(parameter, nullptr, nullptr, assignments);
+        }
+      }
     }
   }
 }
@@ -956,20 +1192,24 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
 
 void visit_links(const std::vector<SourceFile> &files,
                  const std::function<void(const Link &)> &visit,
-                 const CallTargetVisitor &target) {
-  const Resolver resolver(files);
+                 const CallTargetVisitor &target,
+                 const std::function<bool()> &cancelled) {
+  const Resolver resolver(files, cancelled);
   std::unordered_map<const Function *, Signature> signatures;
   for (const auto &file : files) {
+    detail::check_cancelled(cancelled);
     for (const auto &caller : file.functions) {
+      detail::check_cancelled(cancelled);
       for (const auto &call : caller.calls) {
+        detail::check_cancelled(cancelled);
         if (call.arguments.empty() && !target) {
           continue;
         }
         const auto resolution = resolver.resolve(file, caller, call);
         if (target) {
-          target(call, resolution.function);
+          target(call, resolution);
         }
-        if (call.arguments.empty()) {
+        if (!visit || call.arguments.empty()) {
           continue;
         }
         if (resolution.function == nullptr) {
@@ -980,7 +1220,7 @@ void visit_links(const std::vector<SourceFile> &files,
         }
         const auto signature = signatures.try_emplace(resolution.function, *resolution.function,
                                                       file.language);
-        const auto parameters = signature.first->second.bind(call);
+        const auto parameters = signature.first->second.bind(call, resolution.bound_receiver);
         for (std::size_t index = 0; index < call.arguments.size(); ++index) {
           const auto *parameter = parameters[index];
           visit(

@@ -101,16 +101,135 @@ TEST(CompiledNative, ReadsCppScopeAndExcludesNestedLambdaCalls) {
   const auto &show = file.functions[2];
   EXPECT_EQ(show.scope, "studio::detail::Gallery");
   EXPECT_FALSE(show.eligible);
+  EXPECT_TRUE(show.member);
   ASSERT_EQ(show.calls.size(), 2U);
   EXPECT_EQ(show.calls[0].callee, "studio::detail::paint");
   EXPECT_TRUE(show.calls[0].supported);
   EXPECT_FALSE(show.calls[1].supported);
+  ASSERT_NE(show.calls[1].receiver, 0U);
+  EXPECT_EQ(file.receiver_types.at(show.calls[1].receiver - 1), "this");
   const auto copy = std::find_if(show.assignments.begin(), show.assignments.end(),
                                  [](const sq::Assignment &item) { return item.name == "copy"; });
   ASSERT_NE(copy, show.assignments.end());
   EXPECT_EQ(copy->identifiers, (sq::Names{"x"}));
   EXPECT_LT(show.calls[0].arguments[0].offset, copy->scope_end);
   EXPECT_GT(show.calls[1].arguments[0].offset, copy->scope_end);
+}
+
+TEST(CompiledNative, ExtractsCppReceiversFromExplicitLexicalBindings) {
+  const auto file = sq::parse_file("panel.cpp", R"(
+        namespace scene {
+        struct Widget {
+            Widget(int);
+            void show();
+        };
+        void Widget::show() {}
+        void paint(Widget &reference, ::scene::Widget *pointer, int value) {
+            Widget obj{value}, from_value(value);
+            from_value.show();
+            reference.show();
+            pointer->show();
+            obj.show();
+            {
+                auto obj = get();
+                obj.show();
+            }
+            {
+                using Widget = AnotherWidget;
+                Widget obj{value};
+                obj.show();
+            }
+            for (auto &obj : widgets) {
+                obj.show();
+            }
+            {
+                Widget *obj = pointer;
+                obj->show();
+            }
+            obj.show();
+            auto inferred = obj;
+            inferred.show();
+        }
+        }
+    )",
+                                   "cpp");
+  ASSERT_FALSE(file.has_errors);
+  EXPECT_EQ(file.cpp_classes, (sq::Names{"scene::Widget"}));
+  ASSERT_EQ(file.functions.size(), 2U);
+  EXPECT_TRUE(file.functions[0].member);
+  const auto &paint = file.functions[1];
+  ASSERT_EQ(paint.calls.size(), 11U);
+  sq::Names owners;
+  for (const auto &call : paint.calls) {
+    const auto id = call.receiver;
+    owners.push_back(id == 0 ? "" : file.receiver_types.at(id - 1));
+    if (id != 0) {
+      ASSERT_NE(call.cpp_name, 0U);
+      EXPECT_EQ(file.cpp_call_names.at(call.cpp_name - 1), "show");
+    }
+  }
+  EXPECT_EQ(owners, (sq::Names{"Widget", "Widget", "::scene::Widget", "Widget", "", "", "",
+                              "", "Widget", "Widget", ""}));
+}
+
+TEST(CompiledNative, RecordsCppDispatchBlockersAndAnonymousOwners) {
+  const auto file = sq::parse_file("panel.hpp", R"(
+        namespace scene {
+        class Widget {
+            virtual void update();
+            void show();
+            void show(int);
+            static void hide() {}
+        };
+        struct Panel : Widget {
+            void update();
+            void hide() {}
+        };
+        namespace {
+        struct Temporary {};
+        }
+        }
+    )",
+                                   "cpp");
+  ASSERT_FALSE(file.has_errors);
+  EXPECT_EQ(file.cpp_classes, (sq::Names{"scene::Widget", "scene::Panel"}));
+  EXPECT_EQ(file.cpp_local_classes, (sq::Names{"scene::Temporary"}));
+  EXPECT_EQ(file.cpp_blocked_members,
+            (sq::Names{"scene::Widget::update", "scene::Widget::show"}));
+  ASSERT_EQ(file.cpp_bases.size(), 1U);
+  EXPECT_EQ(file.cpp_bases.front().owner, "scene::Panel");
+  EXPECT_EQ(file.cpp_bases.front().base, "Widget");
+  EXPECT_EQ(file.cpp_static_members, (sq::Names{"scene::Widget::hide"}));
+  ASSERT_EQ(file.functions.size(), 2U);
+  EXPECT_TRUE(file.functions[0].member);
+  EXPECT_TRUE(file.functions[0].static_member);
+  EXPECT_FALSE(file.functions[0].file_local);
+}
+
+TEST(CompiledNative, BlocksAliasShadowsInRelativeCppQualifiers) {
+  const auto file = sq::parse_file("panel.cpp", R"(
+        namespace scene {
+        using ::ui::Widget;
+        void draw(int value) {
+            Widget::show(value);
+            ::Widget::show(value);
+            {
+                using Panel = AnotherPanel;
+                Panel::show(value);
+            }
+            Panel::show(value);
+        }
+        }
+    )",
+                                   "cpp");
+  ASSERT_FALSE(file.has_errors);
+  ASSERT_EQ(file.functions.size(), 1U);
+  const auto &calls = file.functions[0].calls;
+  ASSERT_EQ(calls.size(), 4U);
+  EXPECT_FALSE(calls[0].supported);
+  EXPECT_TRUE(calls[1].supported);
+  EXPECT_FALSE(calls[2].supported);
+  EXPECT_TRUE(calls[3].supported);
 }
 
 TEST(CompiledNative, TracksRustPatternsAndUseAliases) {

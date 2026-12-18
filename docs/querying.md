@@ -193,6 +193,79 @@ WHERE functions.name = 'greet'
 ORDER BY files.path, functions.line;
 ```
 
+## Explore the code graph
+
+Start with the definitions, then follow their IDs. Run the following from
+the project root with a v0.3 build. In the REPL, terminate statements with
+a semicolon.
+
+```sh
+build/sourcequery examples/forwarding -q "GRAPH FUNCTIONS JSON"
+build/sourcequery examples/forwarding -q "GRAPH CALLS FROM 1 HOPS 2"
+```
+
+In this fixture, `greet` in `compose.js` has ID 1. It calls `addSalutation`
+in `salutation.js`, which calls `frame` in `frame.js`. A second `greet`
+in `preview.js` has a different ID. IDs are one-based and local to the
+indexed snapshot. Refresh the lookup after a reload or source edit.
+
+```sql
+GRAPH FILES;
+GRAPH FUNCTIONS FILE 'compose.js';
+GRAPH CALLS;
+GRAPH CALLS FROM 1 HOPS 2;
+GRAPH CALLS TO 2 HOPS 2;
+GRAPH CALLS AROUND 4 HOPS 2 JSON;
+```
+
+| View | Returned records |
+| --- | --- |
+| `GRAPH` or `GRAPH FILES` | One per indexed file, including files with no definitions. Includes file ID, relative path, language, function and call counts and a parse error flag. |
+| `GRAPH FUNCTIONS` | A definition ID, file ID, relative path, name and one-based source coordinates. Optional `FILE` matches an exact index-relative path. Methods and functions share this view. |
+| `GRAPH CALLS` | One row per call site with caller and target function IDs, callee spelling, relative path, line, UTF-8 byte column, resolution status and hop. Unfocused rows have hop 1. |
+| `GRAPH CALLS FROM id` or `TO id` | Outgoing or incoming sites in breadth-first order. Cycles terminate. Repeated calls at distinct coordinates stay separate. |
+| `GRAPH CALLS AROUND id` | The [Code map](../gui/README.md#code-map) neighborhood. Follow links in either direction, then return directed sites between the reached functions in snapshot order. A call's hop is the larger endpoint distance, with a minimum of one. |
+
+The three focused forms take `HOPS n` with a default of one. Calls that
+lack a unique static definition have a null target and a status of
+`unresolved`, `ambiguous` or `unsupported`. They are present in unfocused
+and forward output and for reached callers in `AROUND`, where their hop
+uses the caller's distance. They do not introduce a guessed edge.
+Zero-argument calls can be resolved. Use `TRACE` to follow the value of
+a parameter through handoffs.
+
+### Read a graph from an agent
+
+Append `JSON` for one JSON object per successful statement. The following
+command requests one site from a two-hop walk.
+
+```sh
+build/sourcequery examples/forwarding -q "GRAPH CALLS FROM :id HOPS 2 LIMIT 1 JSON" --param id=1
+```
+
+```json
+{"rows":[{"caller_id":1,"target_id":4,"callee":"addSalutation","path":"compose.js","line":5,"column":12,"status":"resolved","hop":1}],"next_offset":1}
+```
+
+- Every view accepts `LIMIT n [OFFSET n]` before `JSON`. The default page
+  size is 100, with a maximum of 1,000. Offset is zero-based. Repeat the
+  same query using the returned `next_offset` until it is null. For this
+  example, the second page uses `LIMIT 1 OFFSET 1 JSON`.
+- Join `caller_id` and non-null `target_id` to `function_id`. Keep isolated
+  definitions and files even when no call refers to them. A full export
+  uses all pages of the three unfocused views on the same snapshot.
+- Use integer bindings for IDs, page sizes, offsets and hop counts. Pass
+  paths as text. A mixed pack can also produce human-readable output.
+  Use all-JSON graph statements for a stream of JSON objects. Check stderr
+  and the exit status for errors.
+- `--status-json` emits query status records instead of graph rows. A page
+  with more results has truncated status and counts as incomplete under
+  `--strict`. Leave strict mode off when intentionally paging.
+- A single standalone CLI `-q 'GRAPH ...'` reads the parsed snapshot directly.
+  Query packs and interactive sessions share the indexed snapshot. Both paths
+  parse the full checkout. Page limits only bound output and leave TRACE depth
+  unchanged.
+
 ## Follow a named parameter into call arguments
 
 For a specific variable, argument or return location, use the [lifecycle query](lifecycle.md).
@@ -233,12 +306,34 @@ WHERE parameter = :parameter AND function_name = :caller
 ORDER BY path, call_line, argument_position;
 ```
 
+### Trace a method parameter
+
+Use the method's declared name in `IN`. Select the file relative to the
+indexed directory. For example, run this from the checkout.
+
+```sh
+build/sourcequery examples/java \
+  -q "TRACE PARAMETER 'name' IN 'greet' FILE 'demo/app/Greeter.java'"
+```
+
+In [Greeter.java](../examples/java/demo/app/Greeter.java), `greet` assigns
+`name` to `person` and passes it to `this.render(person)`. The trace follows
+`render(text)` into `Formatter.display(text)`, where `label` receives the
+value. The last call to `System.out.println` is visible, but the example
+contains no matching implementation to follow.
+
+A call can appear in the call graph without forwarding a parameter.
+If you add `this.reset()` to `greet`, for example, `CALLS FROM 'greet'`
+will show the call. It has no explicit arguments, so the trace of `name`
+will skip it. See the
+[language coverage](#scope-of-the-index) for static resolution limits.
+
 ### Follow calls across files
 
 `TRACE` follows statically resolved calls and their argument-to-parameter
 bindings for as many hops as the graph permits. The origin's local calls
-count as hop 1. Each branch ends when forwarding stops, resolution fails,
-or the branch reaches a parameter already on its path. Separate branches
+count as hop 1. An argument that reaches a return can continue at the
+matching call site. An active parameter reached recursively ends that branch. Separate branches
 can reach the same parameter. The default output shows a tree rooted at
 each origin parameter, with arguments, receiving parameters when resolved,
 call locations, local aliases and hop statuses.
@@ -293,6 +388,9 @@ queries use tables in either mode.
 | Status | Meaning |
 | --- | --- |
 | `resolved` | The destination parameter has tracked forwarding and the trace can continue |
+| `forwarded` | A recognized C++ library operation preserves its argument in the result |
+| `returned` | The indexed function returns a value derived from this parameter to a tracked use |
+| `possible` | The path crossed an unresolved call whose result was consumed. Its input may have been discarded |
 | `terminal` | The destination parameter has no tracked forwarding |
 | `cycle` | The destination parameter already appears on this path |
 | `ambiguous` | More than one target matched |
@@ -314,10 +412,33 @@ source order within each function. This includes direct arguments and alias
 chains such as `label = name` followed by `display(label)`. Branches and
 loops can lead to extra or missing matches because the tracer works from
 source order. Recognized Rust `match` arm pattern bindings shadow outer
-names in that arm's guard and body. The tracer does not infer parameter
-references through return values, runtime dispatch, destructuring, member or subscript mutation,
-or the results of calls. Calls nested inside an argument get their own call
-rows. Macro expansion is outside the trace.
+names in that arm's guard and body.
+
+### Follow a call result
+
+For `publish(convert(std::move(x)))`, TRACE visits `std::move` first, then
+`convert`. If `convert` returns its argument or a tracked expression derived
+from it, the next hop is `publish`. If it returns a constant, the branch ends.
+The result may also pass through a local assignment or another return.
+Nested calls must occupy the tracked expression span. Each invocation
+resumes at its own caller, including repeated calls such as `f(f(x))`.
+
+The single-argument C++ operations `std::move`, `std::forward`, `std::as_const`,
+`std::move_if_noexcept` and `std::forward_like` preserve the input when
+their library bodies are absent. GRAPH still reports an absent definition
+as unresolved. For other unresolved calls TRACE marks downstream hops
+`possible`, including in filtered output. LIFECYCLE stops at an unknown
+implementation. Ambiguous targets and unsupported dispatch remain stops.
+
+For C and C++, the extractor recognizes file-local single-line macros
+that wrap a call, and a single top-level invocation that substitutes the
+name of a complete function definition. Locations point into the macro
+body. Conditional definitions, redefinitions, variadic macros, token
+pasting, stringification and general preprocessing are outside this model.
+No build scripts or project code run during extraction.
+
+Runtime dispatch, destructuring, and member or subscript mutation can
+still hide paths.
 
 For example, in C++ `send(buffer.data(), buffer.size())`, both uses of
 `buffer` are method receivers. If these are the only reads of a parameter,
@@ -332,6 +453,8 @@ their availability depends on the condition.
 JavaScript and TypeScript follow supported static imports with relative
 paths and named, default or namespace bindings. C and C++ use eligible
 free-function definitions and account for file-local names and ambiguity.
+C++ can also follow direct function-template calls and selected namespace
+`using` declarations. The graph preserves the written call expression.
 Rust supports selected module paths and `use` bindings. For cross-file
 module hops, it looks for the nearest enclosing directory containing
 `main.rs` or `lib.rs` and skips hops whose crate ownership is ambiguous,
@@ -339,6 +462,38 @@ such as modules beside both roots. Cargo target metadata is outside this
 model. Go resolves same-package functions and supported directory-relative
 package imports. Dynamic calls, arbitrary package resolution, overload
 selection and type inference are outside this model.
+
+### Method targets
+
+GRAPH, TRACE and LIFECYCLE use the same static call targets. A resolved
+target identifies an indexed definition. It cannot guarantee runtime
+dispatch. TRACE also requires the argument to bind to a tracked parameter.
+
+- In C++, a named local or parameter of explicit class type can establish
+  the receiver for `obj.run(x)` or `ptr->run(x)`. The resolver considers
+  implicit calls inside a class, `this->run(x)` and qualified static
+  methods, including definitions in a separate source file. It uses
+  declarations to block known overloads and virtual dispatch.
+- For `auto engine = snapshot(); engine.query(text);`, the resolver can
+  follow a uniquely resolved zero-argument factory with an explicit return
+  type. It looks up the return type at its declaration, including a trailing
+  return type. A call with arguments, a deduced factory return type, or a
+  competing declaration can prevent inference.
+- Named member fields can supply a receiver type, as in `panel.writer.save(x)`
+  and `this->writer_->save(x)`. Each step needs a visible declaration and
+  matching value or pointer access. Shadowed fields, arrays, smart pointers,
+  indirect calls and incomplete inheritance information can stop lookup.
+  Full C++ type deduction is outside the resolver.
+- Python can follow `self.paint(x)` inside a simple module-level class.
+  The implicit receiver supplies the first parameter. Known subclasses,
+  decorators, rebinding and other signs of dynamic dispatch can prevent
+  a match. The checks cover the defining file and selected direct imports.
+  Dynamic modifications, re-exports and unindexed subclasses can change
+  runtime behavior.
+- JavaScript and TypeScript can follow direct private method calls such
+  as `this.#paint(x)` in supported classes. Public, computed and optional
+  method dispatch can remain unsupported. Direct method bodies can also
+  call unshadowed module helpers.
 
 The [Java](languages/java.md), [C#](languages/csharp.md) and
 [Ruby/Rails](languages/rails.md) guides describe which method calls resolve

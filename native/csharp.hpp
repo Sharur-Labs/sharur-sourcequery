@@ -8,7 +8,8 @@
 namespace sq {
 class CSharpResolver {
 public:
-  explicit CSharpResolver(const std::vector<SourceFile> &files);
+  explicit CSharpResolver(const std::vector<SourceFile> &files,
+                          const std::function<bool()> &cancelled = {});
   [[nodiscard]] CallResolution resolve(const Function &caller, const Call &call) const;
 
 private:

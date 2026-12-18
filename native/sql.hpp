@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cancellation.hpp"
 #include "model.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 struct sqlite3;
 
 namespace sq {
+struct CodeGraph;
 using Blob = std::vector<unsigned char>;
 using Value = std::variant<std::monostate, std::int64_t, double, std::string, Blob>;
 using Bindings = std::map<std::string, Value>;
@@ -47,6 +49,8 @@ struct Result {
   std::vector<TraceRow> trace_rows; // Aligned with rows for TRACE commands.
   Builtin builtin = Builtin::none;
   bool full_text = false; // Preserve complete text cells when rendering navigation output.
+  bool graph_json = false;
+  std::size_t graph_offset = 0;
 };
 struct QueryError : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -56,12 +60,17 @@ enum class CompletionName;
 struct CompletionMatches;
 }
 struct CompletionResult;
+enum class CallGraphIndex { disabled, enabled };
+
 class QueryEngine {
 public:
-  explicit QueryEngine(std::vector<SourceFile> files);
+  explicit QueryEngine(std::vector<SourceFile> files,
+                       const std::function<bool()> &cancelled = {},
+                       CallGraphIndex call_graph = CallGraphIndex::disabled);
   ~QueryEngine();
   // Create readers before dispatch. Give each worker its own connection.
   [[nodiscard]] std::unique_ptr<QueryEngine> reader() const;
+  [[nodiscard]] std::shared_ptr<const CodeGraph> code_graph() const;
   QueryEngine(const QueryEngine &) = delete;
   QueryEngine &operator=(const QueryEngine &) = delete;
   QueryEngine(QueryEngine &&) = delete;
@@ -70,6 +79,8 @@ public:
   [[nodiscard]] static std::optional<Result> reference(std::string_view input,
                                                        const Bindings &parameters = {});
   Result query(std::string_view sql, const Bindings &parameters = {});
+  // Follow one indexed parameter, independent of same-named overloads.
+  [[nodiscard]] Result trace_parameter(std::int64_t id);
   // Direct call arguments resolved to a TRACE origin, in source order.
   [[nodiscard]] std::vector<TraceCallerSite> trace_callers(std::int64_t origin_id);
   [[nodiscard]] static std::string schema();

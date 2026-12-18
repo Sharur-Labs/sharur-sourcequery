@@ -83,6 +83,12 @@ struct Call {
   bool supported = true; // false for dynamic calls or locally shadowed callees
   ByteOffset offset = 0, end_offset = 0;
   BranchPath branches = {}; // NOLINT(readability-redundant-member-init)
+  std::uint32_t receiver = 0; // one-based index in SourceFile::receiver_types, zero if unknown
+  std::uint32_t cpp_name = 0; // optional one-based canonical name, preserves callee for display
+  // A factory result refers to one exact initializer in this function.
+  std::optional<CallSite> cpp_receiver_initializer = std::nullopt;
+  std::uint32_t cpp_field_receiver = 0; // one-based in SourceFile::cpp_field_receivers
+  bool cpp_receiver_pointer = false;
 };
 struct Assignment {
   std::string name;
@@ -163,6 +169,12 @@ private:
   std::vector<char> bytes_;
 };
 
+struct CppReturnType {
+  std::uint32_t owner = 0; // one-based in the declaring file's receiver_types
+  std::string scope;
+  bool pointer = false;
+};
+
 struct Function {
   std::string name;
   int line = 0, column = 0, end_line = 0;
@@ -177,9 +189,29 @@ struct Function {
   std::vector<ReturnValue> returns = {}; // NOLINT(readability-redundant-member-init)
   ParameterUses parameter_uses = {}; // NOLINT(readability-redundant-member-init)
   std::vector<ParameterAlias> parameter_use_aliases = {}; // NOLINT(readability-redundant-member-init)
+  bool cpp_template = false; // function template definition
+  bool member = false; // method with lexical class evidence
+  CppReturnType cpp_return_type = {}; // NOLINT(readability-redundant-member-init)
 };
 struct Import {
   std::string local, module, member; // member empty denotes module binding
+};
+struct CppBase {
+  std::string owner, base;
+  bool final_class = false;
+};
+struct CppField {
+  std::string owner, name, type;
+  bool pointer = false, file_local = false;
+};
+struct CppFieldStep {
+  std::string name;
+  bool pointer = false;
+};
+struct CppFieldReceiver {
+  std::string type;
+  std::vector<CppFieldStep> fields;
+  bool pointer = false;
 };
 struct SourceFile {
   std::string path, language;
@@ -190,5 +222,24 @@ struct SourceFile {
   // For cropped arguments, use their offsets and original lengths to read the
   // full expression until it has been inserted into SQL.
   std::shared_ptr<const std::string> argument_source = nullptr;
+  // Explicit defaults keep partial aggregate initializers warning-free.
+  // NOLINTBEGIN(readability-redundant-member-init)
+  // Interned C++ receiver types or lexical script member names, by language.
+  Names receiver_types = {};
+  Names python_bases = {}; // direct base expressions for imported subclass checks
+  Names cpp_call_names = {};
+  Names cpp_classes = {};
+  Names cpp_local_classes = {};
+  std::vector<CppBase> cpp_bases = {};
+  // Qualified declarations preserve member hiding and staticness across files.
+  Names cpp_declared_members = {};
+  Names cpp_static_members = {};
+  Names cpp_blocked_members = {};
+  // Free prototypes and class using-declarations use qualified names.
+  // A trailing :: marks a scope with an inline namespace or using-directive.
+  Names cpp_return_blocked_factories = {};
+  std::vector<CppField> cpp_fields = {};
+  std::vector<CppFieldReceiver> cpp_field_receivers = {};
+  // NOLINTEND(readability-redundant-member-init)
 };
 } // namespace sq

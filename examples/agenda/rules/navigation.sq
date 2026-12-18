@@ -8,7 +8,7 @@ RULE 'caption-handoff'
 
 RULE 'caption-sequence'
   WHEN BUILTIN = 'TRACE' AND PATH = 'agenda.js' AND CROSSES_MODULE = TRUE
-  THEN PATH = 'caption.js' AND STATUS = 'terminal'
+  THEN PATH = 'caption.js' AND CALLEE = 'formatCaption'
   EMIT 'The title crosses into the caption module and reaches the formatter';
 
 RULE 'agenda-title-input'

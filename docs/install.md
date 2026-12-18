@@ -1,10 +1,11 @@
-# Installing Sourcequery v0.2
+# Installing Sourcequery v0.3
 
 ## Linux binary
 
 Download the archive and its matching checksum from the same GitHub release.
-The x86-64 release targets Linux with glibc. Check the archive's
-`GLIBC_MINIMUM` against the version printed by `getconf GNU_LIBC_VERSION`.
+The x86-64 release targets Linux with glibc. For dynamically linked builds,
+check the archive's `GLIBC_MINIMUM` against the version printed by
+`getconf GNU_LIBC_VERSION`.
 The CLI includes
 SQLite, libedit, its terminal support libraries and the GCC C++ runtime.
 You can install offline without installing those libraries on the host.
@@ -12,9 +13,9 @@ The installer uses Bash and GNU coreutils.
 Verify and unpack the files in the same directory.
 
 ```sh
-sha256sum -c sourcequery-v0.2-linux-x86_64.tar.gz.sha256
-tar -xzf sourcequery-v0.2-linux-x86_64.tar.gz
-cd sourcequery-v0.2-linux-x86_64
+sha256sum -c sourcequery-v0.3-linux-x86_64.tar.gz.sha256
+tar -xzf sourcequery-v0.3-linux-x86_64.tar.gz
+cd sourcequery-v0.3-linux-x86_64
 sudo ./install.sh
 sq --version
 sq examples/forwarding < examples/forwarding/tour.sql

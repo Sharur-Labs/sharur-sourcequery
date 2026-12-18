@@ -8,7 +8,8 @@ namespace sq {
 
 class JavaResolver {
 public:
-  explicit JavaResolver(const std::vector<SourceFile> &files);
+  explicit JavaResolver(const std::vector<SourceFile> &files,
+                        const std::function<bool()> &cancelled = {});
   [[nodiscard]] CallResolution resolve(const SourceFile &source, const Function &caller,
                                        const Call &call, const Names &names) const;
 

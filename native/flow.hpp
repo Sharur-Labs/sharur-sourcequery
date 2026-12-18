@@ -11,6 +11,7 @@ namespace sq {
 struct CallResolution {
   const Function *function = nullptr;
   const char *status = "unresolved";
+  bool bound_receiver = false; // Python instance supplies the first formal
 };
 
 struct Flow {
@@ -28,7 +29,14 @@ std::vector<Flow> flows(const Function &function);
 // The alias chain is in origin-to-argument order and valid during the callback.
 using FlowVisitor = std::function<void(const Parameter &, const Argument &,
                                        const std::vector<const Assignment *> &)>;
-void visit_flows(const Function &function, const FlowVisitor &visit);
+// Exactly one producer is set. A null consumer denotes a return from this
+// function. These edges are separate from the direct argument flows.
+using ResultVisitor = std::function<void(const Parameter *, const Call *, const Argument *,
+                                         const std::vector<const Assignment *> &)>;
+void visit_flows(const Function &function, const FlowVisitor &visit,
+                 const std::function<bool()> &cancelled = {}, const ResultVisitor &results = {});
+// A single argument supplies the result even without an indexed library body.
+bool forwards_argument(const SourceFile &file, const Call &call);
 struct ReferenceSite {
   std::string_view name;
   ByteOffset offset;
@@ -40,10 +48,12 @@ void resolve_parameter_uses(Function &function, const std::vector<ReferenceSite>
 // One callback per argument, in file/function/call/argument vector order.
 // The Link itself is valid only for the duration of the callback.
 // Optional per-call observation runs once in the same order, including calls
-// without arguments. A missing or ambiguous target is reported as nullptr.
-using CallTargetVisitor = std::function<void(const Call &, const Function *)>;
+// without arguments, and reports the resolution before argument binding.
+// Pass an empty argument visitor to skip signature binding for graph-only work.
+using CallTargetVisitor = std::function<void(const Call &, const CallResolution &)>;
 void visit_links(const std::vector<SourceFile> &files,
                  const std::function<void(const Link &)> &visit,
-                 const CallTargetVisitor &target = {});
+                 const CallTargetVisitor &target = {},
+                 const std::function<bool()> &cancelled = {});
 std::vector<Link> links(const std::vector<SourceFile> &files);
 } // namespace sq

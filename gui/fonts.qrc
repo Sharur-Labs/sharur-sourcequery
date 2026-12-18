@@ -1,0 +1,11 @@
+<RCC>
+  <qresource prefix="/">
+    <file>fonts/BricolageGrotesque.ttf</file>
+    <file>fonts/IBMPlexSans.ttf</file>
+    <file>fonts/IBMPlexMono-Regular.ttf</file>
+    <file>fonts/IBMPlexMono-Medium.ttf</file>
+    <file>fonts/OFL-bricolagegrotesque.txt</file>
+    <file>fonts/OFL-ibmplexsans.txt</file>
+    <file>fonts/OFL-ibmplexmono.txt</file>
+  </qresource>
+</RCC>
